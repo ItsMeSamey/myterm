@@ -1,0 +1,153 @@
+--- a/src/terminal/compress/Page.zig
++++ b/src/terminal/compress/Page.zig
+@@ -49,6 +49,9 @@
+ /// Exact raw LZ4 block for `page.memory`.
+ encoded: []u8,
+ 
++/// Cold-only encoding; resident memory and cell layout remain untouched.
++codec: enum { raw, shuffled } = .raw,
++
+ /// Allocator which owns `encoded`.
+ ///
+ /// The allocator's backing state must outlive this compressed page. Storing
+@@ -102,6 +105,18 @@
+     scratch: []u8,
+     table: *lz4.HashTable,
+ ) (Allocator.Error || lz4.CompressError)!?Page {
++    return initWithScratchUsed(alloc, source, scratch, table, null);
++}
++
++/// Track the original encoder's scratch prefix even if a shorter alternate
++/// representation is chosen. The candidate uses separate temporary storage.
++pub fn initWithScratchUsed(
++    alloc: Allocator,
++    source: *const TerminalPage,
++    scratch: []u8,
++    table: *lz4.HashTable,
++    scratch_used: ?*usize,
++) (Allocator.Error || lz4.CompressError)!?Page {
+     const required = try requiredScratch(source.memory.len);
+     if (scratch.len < required) return error.OutputTooSmall;
+     if (required == 0) return null;
+@@ -127,17 +142,37 @@
+         error.InputTooLarge => return err,
+     };
+ 
++    if (scratch_used) |used| used.* = encoded_len;
++
+     // requiredScratch already accounts for the representation structs. The
+     // retained virtual range contributes no resident bytes after PageList
+     // decommits it.
+     assert(@sizeOf(Page) + encoded_len <
+         @sizeOf(TerminalPage) + source.memory.len);
+ 
+-    return .{
++    var result: Page = .{
+         .page = source.*,
+         .encoded = try alloc.dupe(u8, scratch[0..encoded_len]),
+         .alloc = alloc,
+     };
++
++    // Dense opaque 8-byte cells leave interleaved low-entropy byte lanes.
++    // Only try a second lossless candidate for pages with substantial room
++    // for savings. These scratch allocations are transient, never retained.
++    if (encoded_len > source.memory.len / 16 and encoded_len > 8192) attempt: {
++        const transformed = alloc.alloc(u8, source.memory.len) catch break :attempt;
++        defer alloc.free(transformed);
++        const cap = encoded_len - @max(@as(usize, 4096), encoded_len / 10);
++        const candidate = alloc.alloc(u8, cap) catch break :attempt;
++        defer alloc.free(candidate);
++        shuffle(source.memory, transformed);
++        const n = lz4.compress(transformed, candidate, table) catch break :attempt;
++        const chosen = alloc.dupe(u8, candidate[0..n]) catch break :attempt;
++        alloc.free(result.encoded);
++        result.encoded = chosen;
++        result.codec = .shuffled;
++    }
++    return result;
+ }
+ 
+ /// Free the encoded block.
+@@ -159,6 +194,7 @@
+ pub fn restore(self: *const Page) lz4.DecompressError!TerminalPage {
+     const result = self.page;
+     _ = try lz4.decompress(self.encoded, result.memory);
++    if (self.codec == .shuffled) unshuffle(result.memory);
+     return result;
+ }
+ 
+@@ -180,9 +216,44 @@
+     var result = self.page;
+     result.memory = memory[0..self.page.memory.len];
+     _ = try lz4.decompress(self.encoded, result.memory);
++    if (self.codec == .shuffled) unshuffle(result.memory);
+     return result;
+ }
+ 
++const tile = 1024;
++const lanes = 8;
++
++fn shuffle(src: []const u8, dst: []u8) void {
++    assert(src.len == dst.len);
++    var off: usize = 0;
++    while (off + tile <= src.len) : (off += tile) {
++        for (0..lanes) |l| for (0..tile / lanes) |i| {
++            dst[off + l * (tile / lanes) + i] = src[off + i * lanes + l];
++        };
++    }
++    @memcpy(dst[off..], src[off..]);
++}
++
++fn unshuffle(buf: []u8) void {
++    var tmp: [tile]u8 = undefined;
++    var off: usize = 0;
++    while (off + tile <= buf.len) : (off += tile) {
++        @memcpy(&tmp, buf[off..][0..tile]);
++        for (0..tile / lanes) |i| for (0..lanes) |l| {
++            buf[off + i * lanes + l] = tmp[l * (tile / lanes) + i];
++        };
++    }
++}
++
++test "MyTerm byte-lane shuffle exact with partial tail" {
++    var src: [3 * tile + 17]u8 = undefined;
++    for (&src, 0..) |*b, i| b.* = @truncate(i * 197 + i / 11);
++    var transformed: [src.len]u8 = undefined;
++    shuffle(&src, &transformed);
++    unshuffle(&transformed);
++    try std.testing.expectEqualSlices(u8, &src, &transformed);
++}
++
+ test "compressed Page retained mapping round trip" {
+     const testing = std.testing;
+ 
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -5929,22 +5929,25 @@
+         // The encoder writes at most `required` bytes and reports exactly
+         // how many on success. Track that so returning the scratch only
+         // clears the prefix it dirtied instead of the whole item.
++        // The initial raw encode can write a longer prefix than the chosen
++        // cold representation; track its exact size rather than clear the
++        // entire scratch or the alternate encoding's shorter length.
+         var dirty_len: usize = required;
+         defer scratch.deinit(&self.pool, dirty_len);
+ 
+         var table: compression.lz4.HashTable = undefined;
+-        const result = compression.Page.init(
++        const result = compression.Page.initWithScratchUsed(
+             self.pool.alloc,
+             page,
+             scratch.bytes()[0..required],
+             &table,
++            &dirty_len,
+         ) catch |err| switch (err) {
+             error.OutOfMemory,
+             error.InputTooLarge,
+             error.OutputTooSmall,
+             => return false,
+         };
+-        if (result) |compressed| dirty_len = compressed.encoded.len;
+         break :candidate result;
+     };
+ 

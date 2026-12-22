@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MyTerm
+Comment=Lightweight native terminal emulator
+Exec=myterm
+Icon=myterm
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupNotify=true

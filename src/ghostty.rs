@@ -1,0 +1,1601 @@
+use super::{
+    MytermCell, MytermSnapshot, RESPONSE_LIMIT, Shared, Size, default_color, dim, history_cap,
+    mutex,
+};
+use crate::ghostty_ffi::*;
+use std::{
+    ffi::c_void,
+    io,
+    mem::{MaybeUninit, size_of},
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+const IMAGE_BUDGET: u64 = 8 * 1024 * 1024;
+const GLOBAL_IMAGE_BUDGET: u64 = 64 * 1024 * 1024;
+static IMAGE_TOTAL: AtomicU64 = AtomicU64::new(0);
+const HOLD_TIMEOUT: Duration = Duration::from_millis(150);
+fn mode_new(value: u16, ansi: bool) -> GhosttyMode {
+    (value & 0x7fff) | ((ansi as u16) << 15)
+}
+fn checked(rc: GhosttyResult) -> io::Result<()> {
+    if rc == GHOSTTY_SUCCESS {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("Ghostty VT error {rc}")))
+    }
+}
+fn out<T>(f: impl FnOnce(*mut c_void) -> GhosttyResult) -> Option<T> {
+    let mut v = MaybeUninit::<T>::uninit();
+    if f(v.as_mut_ptr().cast()) == GHOSTTY_SUCCESS {
+        Some(unsafe { v.assume_init() })
+    } else {
+        None
+    }
+}
+fn rgb(v: u32) -> GhosttyColorRgb {
+    GhosttyColorRgb {
+        r: (v >> 16) as u8,
+        g: (v >> 8) as u8,
+        b: v as u8,
+    }
+}
+fn rgb32(v: GhosttyColorRgb) -> u32 {
+    ((v.r as u32) << 16) | ((v.g as u32) << 8) | (v.b as u32)
+}
+fn set<T>(t: GhosttyTerminal, key: GhosttyTerminalOption, v: &T) -> io::Result<()> {
+    checked(unsafe { ghostty_terminal_set(t, key, (v as *const T).cast()) })
+}
+fn term_get<T>(t: GhosttyTerminal, key: GhosttyTerminalData) -> Option<T> {
+    out(|p| unsafe { ghostty_terminal_get(t, key, p) })
+}
+unsafe extern "C" fn write_pty(
+    _: GhosttyTerminal,
+    userdata: *mut c_void,
+    data: *const u8,
+    len: usize,
+) {
+    if data.is_null() || userdata.is_null() || len == 0 || len > RESPONSE_LIMIT {
+        return;
+    }
+    let shared = unsafe { &*userdata.cast::<Shared>() };
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    shared.enqueue(bytes, RESPONSE_LIMIT);
+}
+unsafe extern "C" fn query_size(
+    _: GhosttyTerminal,
+    userdata: *mut c_void,
+    out: *mut GhosttySizeReportSize,
+) -> bool {
+    if userdata.is_null() || out.is_null() {
+        return false;
+    }
+    let s = unsafe { &*userdata.cast::<Shared>() };
+    let size = *mutex(&s.size);
+    let (w, h) = s.cell_pixels();
+    unsafe {
+        out.write(GhosttySizeReportSize {
+            rows: size.rows as u16,
+            columns: size.cols as u16,
+            cell_width: w,
+            cell_height: h,
+        })
+    };
+    true
+}
+unsafe extern "C" fn render_hold(_: GhosttyTerminal, userdata: *mut c_void, held: bool) {
+    if userdata.is_null() {
+        return;
+    }
+    let s = unsafe { &*userdata.cast::<Shared>() };
+    *mutex(&s.hold) = held.then(|| Instant::now() + HOLD_TIMEOUT);
+    if !held {
+        s.ready.signal();
+    }
+}
+struct Render {
+    state: GhosttyRenderState,
+    rows: GhosttyRenderStateRowIterator,
+    cells: GhosttyRenderStateRowCells,
+    images: GhosttyRenderStateImageIterator,
+    generation: u64,
+    placements: Vec<Placement>,
+    placements_revision: u64,
+}
+impl Render {
+    fn new() -> io::Result<Self> {
+        let mut r = Self {
+            state: ptr::null_mut(),
+            rows: ptr::null_mut(),
+            cells: ptr::null_mut(),
+            images: ptr::null_mut(),
+            generation: 0,
+            placements: vec![],
+            placements_revision: 0,
+        };
+        unsafe {
+            checked(ghostty_render_state_new(ptr::null(), &mut r.state))?;
+            checked(ghostty_render_state_row_iterator_new(
+                ptr::null(),
+                &mut r.rows,
+            ))?;
+            checked(ghostty_render_state_row_cells_new(
+                ptr::null(),
+                &mut r.cells,
+            ))?;
+        }
+        Ok(r)
+    }
+    fn cell<T>(&self, key: GhosttyRenderStateRowCellsData) -> Option<T> {
+        out(|p| unsafe { ghostty_render_state_row_cells_get(self.cells, key, p) })
+    }
+}
+impl Drop for Render {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.images.is_null() {
+                ghostty_render_state_image_iterator_free(self.images);
+            }
+            if !self.cells.is_null() {
+                ghostty_render_state_row_cells_free(self.cells);
+            }
+            if !self.rows.is_null() {
+                ghostty_render_state_row_iterator_free(self.rows);
+            }
+            if !self.state.is_null() {
+                ghostty_render_state_free(self.state);
+            }
+        }
+    }
+}
+pub(super) struct Backend {
+    term: GhosttyTerminal,
+    shared: Arc<Shared>,
+    render: Option<Render>,
+    keyboard: Option<Keyboard>,
+    generation: u64,
+    history: u32,
+    size: Size,
+    activity: u64,
+    compression_due: Option<Instant>,
+    compression_steps: u8,
+    last_image_generation: u64,
+    last_image_screen: Option<GhosttyTerminalScreen>,
+    trailing_escape: bool,
+    image_bytes: u64,
+    visible: bool,
+    started: Instant,
+    animation_due: Option<Instant>,
+}
+unsafe impl Send for Backend {}
+impl Backend {
+    pub fn new(size: Size, history: u32, shared: Arc<Shared>) -> io::Result<Self> {
+        crate::ghostty_png::install()?;
+        let mut term = ptr::null_mut();
+        unsafe {
+            checked(ghostty_terminal_new(
+                ptr::null(),
+                &mut term,
+                size.cols as u16,
+                size.rows as u16,
+            ))?;
+        }
+        let mut t = Self {
+            term,
+            shared,
+            render: None,
+            keyboard: None,
+            generation: 1,
+            history,
+            size,
+            activity: 0,
+            compression_due: None,
+            compression_steps: 0,
+            last_image_generation: 0,
+            last_image_screen: None,
+            trailing_escape: false,
+            image_bytes: 0,
+            visible: true,
+            started: Instant::now(),
+            animation_due: None,
+        };
+        unsafe {
+            checked(ghostty_terminal_set(
+                term,
+                GHOSTTY_TERMINAL_OPT_USERDATA,
+                Arc::as_ptr(&t.shared).cast(),
+            ))?;
+            checked(ghostty_terminal_set(
+                term,
+                GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                write_pty as *const () as *const c_void,
+            ))?;
+            checked(ghostty_terminal_set(
+                term,
+                GHOSTTY_TERMINAL_OPT_SIZE,
+                query_size as *const () as *const c_void,
+            ))?;
+            checked(ghostty_terminal_set(
+                term,
+                GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
+                render_hold as *const () as *const c_void,
+            ))?;
+            checked(ghostty_terminal_set(
+                term,
+                GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                ptr::null(),
+            ))?;
+        }
+        set(term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &false)?;
+        set(
+            term,
+            GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+            &false,
+        )?;
+        set(
+            term,
+            GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+            &IMAGE_BUDGET,
+        )?;
+        set(term, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES, &(64usize * 1024))?;
+        set(
+            term,
+            GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY,
+            &(256usize * 1024),
+        )?;
+        set(term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &rgb(0xe0e0e0))?;
+        set(term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &rgb(0x121212))?;
+        let palette: [GhosttyColorRgb; 256] = std::array::from_fn(|i| rgb(default_color(i)));
+        set(term, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, &palette)?;
+        let name = b"xterm-256color";
+        set(
+            term,
+            GHOSTTY_TERMINAL_OPT_TERMINFO_NAME,
+            &GhosttyString {
+                ptr: name.as_ptr(),
+                len: name.len(),
+            },
+        )?;
+        t.limits(size.cols)?;
+        t.resize(size)?;
+        Ok(t)
+    }
+    fn limits(&self, cols: u32) -> io::Result<()> {
+        let lines = history_cap(self.history, cols);
+        set(self.term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines)?;
+        // Ghostty cells are 8 bytes before page metadata. Allow 12 per logical
+        // cell plus page rounding room; never reserve a per-pane unbounded history.
+        let bytes = if lines == 0 {
+            0
+        } else {
+            lines
+                .saturating_mul(cols as usize)
+                .saturating_mul(12)
+                .saturating_add(512 * 1024)
+                .min(24 * 1024 * 1024)
+        };
+        set(self.term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes)
+    }
+    fn dirty(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+    }
+    pub fn write(&mut self, bytes: &[u8]) -> bool {
+        unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
+        self.dirty();
+        self.observe_activity();
+        let command_finished = (self.trailing_escape && bytes.first() == Some(&b'\\'))
+            || bytes.windows(2).any(|v| v == b"\x1b\\")
+            || bytes.contains(&0x9c);
+        self.trailing_escape = bytes.last() == Some(&0x1b);
+        self.account_images(command_finished);
+        mutex(&self.shared.hold).is_none()
+    }
+    pub fn resize(&mut self, size: Size) -> io::Result<()> {
+        let (w, h) = self.shared.cell_pixels();
+        self.limits(size.cols)?;
+        unsafe {
+            checked(ghostty_terminal_resize(
+                self.term,
+                size.cols as u16,
+                size.rows as u16,
+                w,
+                h,
+            ))?;
+        };
+        self.size = size;
+        self.dirty();
+        self.observe_activity();
+        self.account_images(false);
+        Ok(())
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        [
+            *mutex(&self.shared.hold),
+            self.compression_due,
+            self.animation_due,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+    pub fn release_hold(&mut self) {
+        let pending = mutex(&self.shared.hold).take();
+        if pending.is_some() {
+            let mode = GhosttyTerminalModeConfig {
+                mode: mode_new(2026, false),
+                value: false,
+            };
+            let _ = set(self.term, GHOSTTY_TERMINAL_OPT_MODE, &mode);
+            self.dirty();
+            self.shared.ready.signal();
+        }
+    }
+    pub fn scroll(&mut self, lines: Option<i32>) {
+        let mut behavior: GhosttyTerminalScrollViewport = unsafe { std::mem::zeroed() };
+        match lines {
+            Some(v) => {
+                behavior.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
+                behavior.value.delta = -(v as isize);
+            }
+            None => behavior.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
+        }
+        unsafe {
+            let _ = ghostty_terminal_scroll_viewport(self.term, behavior);
+        };
+        self.dirty();
+        self.observe_activity();
+        self.account_images(false);
+    }
+    pub fn release_render(&mut self) {
+        self.render = None;
+        self.visible = false;
+        self.animation_due = None;
+    }
+    fn update_render(&mut self) -> io::Result<()> {
+        if self.render.is_none() {
+            self.render = Some(Render::new()?);
+        }
+        let r = self.render.as_mut().unwrap();
+        let mut updated = false;
+        if r.generation != self.generation {
+            if r.generation == 0 || mutex(&self.shared.hold).is_none() {
+                unsafe {
+                    checked(ghostty_render_state_update(r.state, self.term))?;
+                }
+                r.generation = self.generation;
+                updated = true;
+            }
+        }
+        if updated {
+            self.observe_activity();
+        }
+        Ok(())
+    }
+    fn mode(&self, num: u16) -> bool {
+        let mut m = GhosttyTerminalModeConfig {
+            mode: mode_new(num, false),
+            value: false,
+        };
+        unsafe {
+            ghostty_terminal_get(
+                self.term,
+                GHOSTTY_TERMINAL_DATA_MODE,
+                (&mut m as *mut GhosttyTerminalModeConfig).cast(),
+            ) == GHOSTTY_SUCCESS
+                && m.value
+        }
+    }
+    fn modes(&self) -> u32 {
+        let alt = term_get::<GhosttyTerminalScreen>(self.term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN)
+            == Some(GHOSTTY_TERMINAL_SCREEN_ALTERNATE);
+        let flags = [
+            self.mode(1),
+            self.mode(66),
+            self.mode(2004),
+            alt,
+            self.mode(9) || self.mode(1000),
+            self.mode(1002),
+            self.mode(1003),
+            self.mode(1006),
+            self.mode(1004),
+        ];
+        flags
+            .into_iter()
+            .enumerate()
+            .fold(0, |m, (i, v)| m | ((v as u32) << i))
+    }
+    pub unsafe fn snapshot(
+        &mut self,
+        cells: *mut MytermCell,
+        capacity: usize,
+        meta: *mut MytermSnapshot,
+    ) -> usize {
+        let cols = self.size.cols;
+        let rows = self.size.rows;
+        let required = (cols * rows) as usize;
+        let sb = term_get::<GhosttyTerminalScrollbar>(self.term, GHOSTTY_TERMINAL_DATA_SCROLLBAR)
+            .unwrap_or(GhosttyTerminalScrollbar {
+                total: rows as u64,
+                offset: 0,
+                len: rows as u64,
+            });
+        let history = sb.total.saturating_sub(sb.len);
+        let offset = history.saturating_sub(sb.offset);
+        let mut m = MytermSnapshot {
+            cols,
+            rows,
+            history_size: history.min(u32::MAX as u64) as u32,
+            display_offset: offset.min(u32::MAX as u64) as u32,
+            mode: self.modes(),
+            exited: self.shared.exited.load(Ordering::Acquire) as u32,
+            exit_code: self.shared.exit_code.load(Ordering::Acquire),
+            ..Default::default()
+        };
+        if !cells.is_null() && capacity >= required {
+            if !self.visible {
+                self.visible = true;
+                self.tick_animation(false);
+                self.shared.command.signal();
+            }
+            if self.update_render().is_ok() {
+                let r = self.render.as_mut().unwrap();
+                let mut cursor: GhosttyRenderStateCursor = unsafe { std::mem::zeroed() };
+                cursor.size = size_of::<GhosttyRenderStateCursor>();
+                if unsafe {
+                    ghostty_render_state_get(
+                        r.state,
+                        GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                        (&mut cursor as *mut GhosttyRenderStateCursor).cast(),
+                    )
+                } == GHOSTTY_SUCCESS
+                    && cursor.visible
+                    && cursor.viewport_has_value
+                {
+                    m.cursor_col =
+                        (cursor.viewport_x as u32).saturating_sub(cursor.wide_tail as u32);
+                    m.cursor_row = cursor.viewport_y as u32;
+                    m.cursor_shape = match cursor.visual_style {
+                        GHOSTTY_CURSOR_STYLE_BAR => 3,
+                        GHOSTTY_CURSOR_STYLE_UNDERLINE => 2,
+                        GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => 4,
+                        _ => 1,
+                    };
+                }
+                let mut colors: GhosttyRenderStateColors = unsafe { std::mem::zeroed() };
+                colors.size = size_of::<GhosttyRenderStateColors>();
+                if unsafe {
+                    ghostty_render_state_get(
+                        r.state,
+                        GHOSTTY_RENDER_STATE_DATA_COLORS,
+                        (&mut colors as *mut GhosttyRenderStateColors).cast(),
+                    )
+                } != GHOSTTY_SUCCESS
+                {
+                    colors.foreground = rgb(0xe0e0e0);
+                    colors.background = rgb(0x121212);
+                    colors.palette = std::array::from_fn(|i| rgb(default_color(i)));
+                }
+                let blank = MytermCell {
+                    fg: rgb32(colors.foreground),
+                    bg: rgb32(colors.background),
+                    flags: 128,
+                    ..Default::default()
+                };
+                for i in 0..required {
+                    unsafe { cells.add(i).write(blank) }
+                }
+                if unsafe {
+                    ghostty_render_state_get(
+                        r.state,
+                        GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                        (&mut r.rows as *mut GhosttyRenderStateRowIterator).cast(),
+                    )
+                } == GHOSTTY_SUCCESS
+                {
+                    let mut y = 0usize;
+                    while y < rows as usize
+                        && unsafe { ghostty_render_state_row_iterator_next(r.rows) }
+                    {
+                        let raw = out::<GhosttyCellsView>(|p| unsafe {
+                            ghostty_render_state_row_get(
+                                r.rows,
+                                GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
+                                p,
+                            )
+                        });
+                        if let Some(raw) =
+                            raw.filter(|v| !v.ptr.is_null() && v.len == cols as usize)
+                        {
+                            // The render state owns the row view until the next
+                            // update; the Session mutex serializes all access.
+                            let row = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
+                            let mut selected = false;
+                            for (x, &cell) in row.iter().enumerate() {
+                                // The caller's buffer was initialized to default blanks.
+                                if cell == 0 {
+                                    continue;
+                                }
+                                if let Some(v) = simple_cell(cell, &colors) {
+                                    unsafe { cells.add(y * cols as usize + x).write(v) };
+                                    continue;
+                                }
+                                if !selected {
+                                    selected = unsafe {
+                                        ghostty_render_state_row_get(
+                                            r.rows,
+                                            GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                            (&mut r.cells as *mut GhosttyRenderStateRowCells)
+                                                .cast(),
+                                        )
+                                    } == GHOSTTY_SUCCESS;
+                                    if !selected {
+                                        break;
+                                    }
+                                }
+                                if unsafe {
+                                    ghostty_render_state_row_cells_select(r.cells, x as u16)
+                                } == GHOSTTY_SUCCESS
+                                {
+                                    unsafe {
+                                        cells
+                                            .add(y * cols as usize + x)
+                                            .write(read_cell_full(r, &colors, cell))
+                                    }
+                                }
+                            }
+                        } else if unsafe {
+                            ghostty_render_state_row_get(
+                                r.rows,
+                                GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                (&mut r.cells as *mut GhosttyRenderStateRowCells).cast(),
+                            )
+                        } == GHOSTTY_SUCCESS
+                        {
+                            let mut x = 0usize;
+                            while x < cols as usize
+                                && unsafe { ghostty_render_state_row_cells_next(r.cells) }
+                            {
+                                unsafe {
+                                    cells
+                                        .add(y * cols as usize + x)
+                                        .write(read_cell(r, &colors))
+                                }
+                                x += 1;
+                            }
+                        }
+                        y += 1;
+                    }
+                }
+            } else {
+                let blank = MytermCell {
+                    fg: 0xe0e0e0,
+                    bg: 0x121212,
+                    flags: 128,
+                    ..Default::default()
+                };
+                for i in 0..required {
+                    unsafe { cells.add(i).write(blank) }
+                }
+            }
+        }
+        if !meta.is_null() {
+            unsafe { meta.write(m) }
+        };
+        required
+    }
+    pub fn visit_images(
+        &mut self,
+        layer: u32,
+        callback: unsafe extern "C" fn(*mut c_void, *const MytermImage),
+        userdata: *mut c_void,
+    ) -> usize {
+        if layer > 2 || self.storage_generation() == 0 || self.update_render().is_err() {
+            return 0;
+        }
+        let Some(storage) = self.storage() else {
+            return 0;
+        };
+        let r = self.render.as_mut().unwrap();
+        if r.placements_revision != r.generation {
+            r.placements.clear();
+            if r.images.is_null()
+                && unsafe { ghostty_render_state_image_iterator_new(ptr::null(), &mut r.images) }
+                    != GHOSTTY_SUCCESS
+            {
+                return 0;
+            }
+            if unsafe {
+                ghostty_render_state_get(
+                    r.state,
+                    GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR,
+                    (&mut r.images as *mut GhosttyRenderStateImageIterator).cast(),
+                )
+            } != GHOSTTY_SUCCESS
+            {
+                return 0;
+            }
+            while unsafe { ghostty_render_state_image_iterator_next(r.images) } {
+                if let Some(p) = read_placement(r.images) {
+                    r.placements.push(p);
+                    if r.placements.len() >= 4096 {
+                        break;
+                    }
+                }
+            }
+            r.placements.sort_unstable_by_key(|p| (p.layer, p.z, p.id));
+            r.placements_revision = r.generation;
+        }
+        let mut n = 0;
+        for p in r.placements.iter().filter(|p| p.layer == layer) {
+            let image = unsafe { ghostty_kitty_graphics_image(storage, p.id) };
+            if image.is_null() {
+                continue;
+            }
+            let get = |key| -> Option<u32> {
+                out(|v| unsafe { ghostty_kitty_graphics_image_get(image, key, v) })
+            };
+            let (Some(width), Some(height), Some(format)) = (
+                get(GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH),
+                get(GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT),
+                get(GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT),
+            ) else {
+                continue;
+            };
+            let current = out::<u64>(|v| unsafe {
+                ghostty_kitty_graphics_image_get(
+                    image,
+                    GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
+                    v,
+                )
+            });
+            if current != Some(p.generation) {
+                continue;
+            }
+            let Some(pixels) = out::<GhosttyString>(|v| unsafe {
+                ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS, v)
+            }) else {
+                continue;
+            };
+            let bpp = match format {
+                0 => 3,
+                1 => 4,
+                3 => 2,
+                4 => 1,
+                _ => continue,
+            };
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|v| v.checked_mul(bpp));
+            if pixels.ptr.is_null()
+                || expected != Some(pixels.len)
+                || pixels.len > IMAGE_BUDGET as usize
+                || width > 8192
+                || height > 8192
+            {
+                continue;
+            }
+            if p.src_x.checked_add(p.src_w).is_none_or(|x| x > width)
+                || p.src_y.checked_add(p.src_h).is_none_or(|y| y > height)
+                || p.dest_w == 0
+                || p.dest_h == 0
+            {
+                continue;
+            }
+            let view = MytermImage {
+                pixels: pixels.ptr,
+                len: pixels.len,
+                width,
+                height,
+                format,
+                layer: p.layer,
+                z: p.z,
+                col: p.col,
+                row: p.row,
+                offset_x: p.offset_x,
+                offset_y: p.offset_y,
+                dest_w: p.dest_w,
+                dest_h: p.dest_h,
+                src_x: p.src_x,
+                src_y: p.src_y,
+                src_w: p.src_w,
+                src_h: p.src_h,
+            };
+            unsafe { callback(userdata, &view) };
+            n += 1;
+        }
+        n
+    }
+    fn observe_activity(&mut self) {
+        let mut activity = 0;
+        if unsafe { ghostty_terminal_compression_activity(self.term, &mut activity) }
+            == GHOSTTY_SUCCESS
+            && activity != self.activity
+        {
+            self.activity = activity;
+            self.compression_steps = 0;
+            let rows =
+                term_get::<usize>(self.term, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS).unwrap_or(0);
+            self.compression_due = (rows > 0).then(|| Instant::now() + Duration::from_millis(500));
+            if self.compression_due.is_some() {
+                self.shared.command.signal();
+            }
+        }
+    }
+    pub fn run_timeouts(&mut self) {
+        let now = Instant::now();
+        let release = mutex(&self.shared.hold).is_some_and(|t| t <= now);
+        if release {
+            self.release_hold();
+        }
+        if self.compression_due.is_some_and(|t| t <= now) {
+            self.compression_due = None;
+            let mut result = GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED;
+            if unsafe {
+                ghostty_terminal_compress(
+                    self.term,
+                    GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL,
+                    &mut result,
+                )
+            } == GHOSTTY_SUCCESS
+                && result == GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING
+            {
+                self.compression_steps = self.compression_steps.saturating_add(1);
+                if self.compression_steps < 64 {
+                    self.compression_due = Some(now + Duration::from_millis(10));
+                }
+            }
+        }
+        if self.animation_due.is_some_and(|t| t <= now) {
+            self.tick_animation(true);
+        }
+    }
+    fn storage(&self) -> Option<GhosttyKittyGraphics> {
+        term_get::<GhosttyKittyGraphics>(self.term, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS)
+            .filter(|p| !p.is_null())
+    }
+    fn storage_generation(&self) -> u64 {
+        self.storage()
+            .and_then(|s| {
+                out::<u64>(|v| unsafe {
+                    ghostty_kitty_graphics_get(s, GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION, v)
+                })
+            })
+            .unwrap_or(0)
+    }
+    fn raw_memory(&self) -> Option<GhosttyTerminalMemoryUsage> {
+        let mut m: GhosttyTerminalMemoryUsage = unsafe { std::mem::zeroed() };
+        m.size = size_of::<GhosttyTerminalMemoryUsage>();
+        (unsafe {
+            ghostty_terminal_get(
+                self.term,
+                GHOSTTY_TERMINAL_DATA_MEMORY_USAGE,
+                (&mut m as *mut GhosttyTerminalMemoryUsage).cast(),
+            )
+        } == GHOSTTY_SUCCESS)
+            .then_some(m)
+    }
+    pub fn memory(&self) -> Option<MytermMemory> {
+        let m = self.raw_memory()?;
+        Some(MytermMemory {
+            resident_bytes: m
+                .primary_resident_bytes
+                .saturating_add(m.alternate_resident_bytes),
+            virtual_bytes: m
+                .primary_virtual_bytes
+                .saturating_add(m.alternate_virtual_bytes),
+            compressed_bytes: m
+                .primary_compressed_bytes
+                .saturating_add(m.alternate_compressed_bytes),
+            compressed_pages: m
+                .primary_compressed_pages
+                .saturating_add(m.alternate_compressed_pages),
+            image_bytes: m
+                .primary_image_bytes
+                .saturating_add(m.alternate_image_bytes),
+            compression_supported: m.compression_supported as u32,
+        })
+    }
+    fn account_images(&mut self, force: bool) {
+        let generation = self.storage_generation();
+        let screen =
+            term_get::<GhosttyTerminalScreen>(self.term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN);
+        if !force && generation == self.last_image_generation && screen == self.last_image_screen {
+            return;
+        }
+        self.last_image_generation = generation;
+        self.last_image_screen = screen;
+        if let Some(m) = self.memory() {
+            let previous = self.image_bytes;
+            self.image_bytes = m.image_bytes;
+            let total = if self.image_bytes >= previous {
+                IMAGE_TOTAL
+                    .fetch_add(self.image_bytes - previous, Ordering::AcqRel)
+                    .saturating_add(self.image_bytes - previous)
+            } else {
+                IMAGE_TOTAL
+                    .fetch_sub(previous - self.image_bytes, Ordering::AcqRel)
+                    .saturating_sub(previous - self.image_bytes)
+            };
+            if total > GLOBAL_IMAGE_BUDGET
+                && set(
+                    self.term,
+                    GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                    &0u64,
+                )
+                .is_ok()
+            {
+                let _ = set(
+                    self.term,
+                    GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                    &IMAGE_BUDGET,
+                );
+                IMAGE_TOTAL.fetch_sub(self.image_bytes, Ordering::AcqRel);
+                self.image_bytes = 0;
+                self.last_image_generation = self.storage_generation();
+                self.dirty();
+            }
+        }
+        self.tick_animation(false);
+    }
+    fn tick_animation(&mut self, notify: bool) {
+        self.animation_due = None;
+        if !self.visible {
+            return;
+        }
+        let Some(storage) = self.storage() else {
+            return;
+        };
+        let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let mut next_ms = 0;
+        if unsafe { ghostty_kitty_graphics_animation_tick(storage, now_ms, &mut next_ms) }
+            == GHOSTTY_SUCCESS
+        {
+            self.animation_due = Instant::now()
+                .checked_add(Duration::from_millis(next_ms.saturating_sub(now_ms).max(1)));
+            self.dirty();
+            if notify {
+                self.shared.ready.signal();
+            } else {
+                self.shared.command.signal();
+            }
+        }
+    }
+}
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.render = None;
+        IMAGE_TOTAL.fetch_sub(self.image_bytes, Ordering::AcqRel);
+        unsafe {
+            ghostty_terminal_free(self.term);
+        }
+    }
+}
+fn read_cell(r: &Render, colors: &GhosttyRenderStateColors) -> MytermCell {
+    let Some(raw) = r.cell::<GhosttyCell>(GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW) else {
+        return read_cell_full(r, colors, 0);
+    };
+    simple_cell(raw, colors).unwrap_or_else(|| read_cell_full(r, colors, raw))
+}
+fn simple_cell(raw: GhosttyCell, colors: &GhosttyRenderStateColors) -> Option<MytermCell> {
+    // The pinned build's zero cell is verified as a plain default blank by
+    // public API in the converter tests. No raw bitfield decoding.
+    if raw == 0 {
+        return Some(MytermCell {
+            fg: rgb32(colors.foreground),
+            bg: rgb32(colors.background),
+            flags: 128,
+            ..Default::default()
+        });
+    }
+    let mut tag: GhosttyCellContentTag = 0;
+    let mut style: GhosttyStyleId = 0;
+    let mut wide: GhosttyCellWide = 0;
+    let mut code: u32 = 0;
+    let keys = [
+        GHOSTTY_CELL_DATA_CONTENT_TAG,
+        GHOSTTY_CELL_DATA_STYLE_ID,
+        GHOSTTY_CELL_DATA_WIDE,
+        GHOSTTY_CELL_DATA_CODEPOINT,
+    ];
+    let mut values = [
+        (&mut tag as *mut GhosttyCellContentTag).cast(),
+        (&mut style as *mut GhosttyStyleId).cast(),
+        (&mut wide as *mut GhosttyCellWide).cast(),
+        (&mut code as *mut u32).cast(),
+    ];
+    let mut written = 0;
+    if unsafe {
+        ghostty_cell_get_multi(
+            raw,
+            keys.len(),
+            keys.as_ptr(),
+            values.as_mut_ptr(),
+            &mut written,
+        )
+    } == GHOSTTY_SUCCESS
+        && written == keys.len()
+        && tag == GHOSTTY_CELL_CONTENT_CODEPOINT
+        && style == 0
+    {
+        let spacer = matches!(
+            wide,
+            GHOSTTY_CELL_WIDE_SPACER_TAIL | GHOSTTY_CELL_WIDE_SPACER_HEAD
+        );
+        return Some(MytermCell {
+            ch: if spacer || code == 32 { 0 } else { code },
+            fg: rgb32(colors.foreground),
+            bg: rgb32(colors.background),
+            flags: 128 | (((wide == GHOSTTY_CELL_WIDE_WIDE) as u32) << 4) | ((spacer as u32) << 5),
+            combining: [0; 2],
+        });
+    }
+    None
+}
+fn read_cell_full(r: &Render, colors: &GhosttyRenderStateColors, raw: GhosttyCell) -> MytermCell {
+    let wide =
+        out::<GhosttyCellWide>(|p| unsafe { ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, p) })
+            .unwrap_or(GHOSTTY_CELL_WIDE_NARROW);
+    let spacer = matches!(
+        wide,
+        GHOSTTY_CELL_WIDE_SPACER_TAIL | GHOSTTY_CELL_WIDE_SPACER_HEAD
+    );
+    let styled = r
+        .cell::<bool>(GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING)
+        .unwrap_or(false);
+    let style: GhosttyStyle = if styled {
+        r.cell(GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE)
+            .unwrap_or_else(|| unsafe { std::mem::zeroed() })
+    } else {
+        unsafe { std::mem::zeroed() }
+    };
+    let flags = style.flags;
+    let bold = flags & 1 != 0;
+    let faint = flags & 4 != 0;
+    let inverse = flags & 16 != 0;
+    let invisible = flags & 32 != 0;
+    let mut fg = r
+        .cell::<GhosttyColorRgb>(GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR)
+        .map(rgb32)
+        .unwrap_or(rgb32(colors.foreground));
+    if bold && !faint && style.fg_color.tag as u32 == GHOSTTY_STYLE_COLOR_PALETTE as u32 {
+        let idx = unsafe { style.fg_color.value.palette };
+        if idx < 8 {
+            fg = rgb32(colors.palette[idx as usize + 8]);
+        }
+    }
+    if faint {
+        fg = dim(fg);
+    }
+    let own_bg = r.cell::<GhosttyColorRgb>(GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR);
+    let mut bg = own_bg.map(rgb32).unwrap_or(rgb32(colors.background));
+    if inverse {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    let mut code = [0u32; 3];
+    if !spacer && !invisible {
+        let mut buf = GhosttyCodepointBuffer {
+            ptr: code.as_mut_ptr(),
+            cap: code.len(),
+            len: 0,
+        };
+        let status = unsafe {
+            ghostty_render_state_row_cells_get(
+                r.cells,
+                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                (&mut buf as *mut GhosttyCodepointBuffer).cast(),
+            )
+        };
+        if status != GHOSTTY_SUCCESS && status != GHOSTTY_OUT_OF_SPACE {
+            code = [0; 3];
+        }
+    }
+    let style_flags = (bold as u32)
+        | (((flags & 2 != 0) as u32) << 1)
+        | (((flags & 0x700 != 0) as u32) << 2)
+        | (((flags & 64 != 0) as u32) << 3)
+        | (((wide == GHOSTTY_CELL_WIDE_WIDE) as u32) << 4)
+        | ((spacer as u32) << 5)
+        | ((faint as u32) << 6)
+        | (((own_bg.is_none() && !inverse) as u32) << 7);
+    MytermCell {
+        ch: if code[0] == 32 { 0 } else { code[0] },
+        fg,
+        bg,
+        flags: style_flags,
+        combining: [code[1], code[2]],
+    }
+}
+#[repr(C)]
+pub struct MytermImage {
+    pub pixels: *const u8,
+    pub len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub layer: u32,
+    pub z: i32,
+    pub col: i32,
+    pub row: i32,
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub dest_w: u32,
+    pub dest_h: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+}
+#[repr(C)]
+pub struct MytermMemory {
+    pub resident_bytes: u64,
+    pub virtual_bytes: u64,
+    pub compressed_bytes: u64,
+    pub compressed_pages: u64,
+    pub image_bytes: u64,
+    pub compression_supported: u32,
+}
+struct Placement {
+    id: u32,
+    generation: u64,
+    layer: u32,
+    z: i32,
+    col: i32,
+    row: i32,
+    offset_x: u32,
+    offset_y: u32,
+    dest_w: u32,
+    dest_h: u32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+}
+fn image_get<T>(i: GhosttyRenderStateImageIterator, key: GhosttyRenderStateImageData) -> Option<T> {
+    out(|p| unsafe { ghostty_render_state_image_get(i, key, p) })
+}
+fn read_placement(i: GhosttyRenderStateImageIterator) -> Option<Placement> {
+    if image_get::<GhosttyImageProtocol>(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL)?
+        != GHOSTTY_IMAGE_PROTOCOL_KITTY
+    {
+        return None;
+    }
+    Some(Placement {
+        id: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID)?,
+        generation: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION)?,
+        layer: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER)?,
+        z: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_Z)?,
+        col: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL)?,
+        row: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW)?,
+        offset_x: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X)?,
+        offset_y: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y)?,
+        dest_w: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH)?,
+        dest_h: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT)?,
+        src_x: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X)?,
+        src_y: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y)?,
+        src_w: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH)?,
+        src_h: image_get(i, GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT)?,
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn backend() -> Backend {
+        let size = Size::new(80, 25).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        Backend::new(size, 2000, shared).unwrap()
+    }
+    #[derive(Default, Debug)]
+    struct Observed {
+        count: usize,
+        row: i32,
+        col: i32,
+        pixels: Vec<u8>,
+        format: u32,
+    }
+    unsafe extern "C" fn capture(p: *mut c_void, img: *const MytermImage) {
+        let o = unsafe { &mut *p.cast::<Observed>() };
+        let i = unsafe { &*img };
+        o.count += 1;
+        o.row = i.row;
+        o.col = i.col;
+        o.format = i.format;
+        if i.len <= 16 && !i.pixels.is_null() {
+            o.pixels
+                .extend_from_slice(unsafe { std::slice::from_raw_parts(i.pixels, i.len) })
+        }
+    }
+    fn images(b: &mut Backend) -> Observed {
+        let mut o = Observed::default();
+        b.visit_images(2, capture, (&mut o as *mut Observed).cast());
+        o
+    }
+    #[test]
+    fn actual_kitty_query_render_scroll_alt_and_delete() {
+        let mut b = backend();
+        b.write(b"\x1b_Ga=q,t=d,f=24,s=1,v=1,i=7;AAAA\x1b\\");
+        let reply: Vec<_> = mutex(&b.shared.commands).input.drain(..).collect();
+        assert!(
+            String::from_utf8_lossy(&reply).contains("i=7;OK"),
+            "query {reply:?}"
+        );
+        b.write(b"\x1b[3;2H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2;/wAA/w==\x1b\\");
+        let o = images(&mut b);
+        assert_eq!(o.count, 1, "{o:?}");
+        assert_eq!((o.row, o.col), (2, 1));
+        assert_eq!(o.format, 1);
+        assert_eq!(o.pixels, [255, 0, 0, 255]);
+        b.write(b"\x1b[25;1H\n");
+        assert_eq!(images(&mut b).row, 1);
+        b.write(b"\x1b[?1049h");
+        assert_eq!(images(&mut b).count, 0);
+        b.write(b"\x1b[?1049l");
+        assert_eq!(images(&mut b).count, 1);
+        b.write(b"\x1b_Ga=d,d=I,i=42,q=2;\x1b\\");
+        assert_eq!(images(&mut b).count, 0);
+        assert_eq!(b.memory().unwrap().image_bytes, 0);
+    }
+    #[test]
+    fn memory_and_hidden_render_cache() {
+        let mut b = backend();
+        let mut cells = vec![MytermCell::default(); 80 * 25];
+        unsafe { b.snapshot(cells.as_mut_ptr(), cells.len(), ptr::null_mut()) };
+        assert!(b.render.is_some());
+        b.release_render();
+        assert!(b.render.is_none());
+        for _ in 0..3000 {
+            b.write(b"a repeated sparse line\r\n");
+        }
+        let before = b.memory().unwrap();
+        for _ in 0..64 {
+            if b.compression_due.is_none() {
+                break;
+            }
+            b.compression_due = Some(Instant::now());
+            b.run_timeouts();
+        }
+        let after = b.memory().unwrap();
+        eprintln!(
+            "before resident={} after={} compressed_pages={} virtual={} supported={}",
+            before.resident_bytes,
+            after.resident_bytes,
+            after.compressed_pages,
+            after.virtual_bytes,
+            after.compression_supported
+        );
+        assert!(b.render.is_none());
+        assert_eq!(after.image_bytes, 0);
+        assert!(after.virtual_bytes > 0);
+        if after.compressed_pages > 0 {
+            assert!(after.resident_bytes < before.resident_bytes);
+        }
+    }
+    fn base64(bytes: &[u8]) -> String {
+        const MAP: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for ch in bytes.chunks(3) {
+            let v = (ch[0] as u32) << 16
+                | (ch.get(1).copied().unwrap_or(0) as u32) << 8
+                | ch.get(2).copied().unwrap_or(0) as u32;
+            out.push(MAP[((v >> 18) & 63) as usize] as char);
+            out.push(MAP[((v >> 12) & 63) as usize] as char);
+            out.push(if ch.len() > 1 {
+                MAP[((v >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if ch.len() > 2 {
+                MAP[(v & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+    #[test]
+    fn png_rgba_is_actually_decoded() {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+        }
+        let mut b = backend();
+        let cmd = format!(
+            "\x1b_Ga=T,f=100,i=43,c=1,r=1,C=1,q=2;{}\x1b\\",
+            base64(&bytes)
+        );
+        b.write(cmd.as_bytes());
+        let o = images(&mut b);
+        assert_eq!(o.count, 1, "{o:?}");
+        assert_eq!(o.pixels, [1, 2, 3, 255]);
+    }
+}
+
+struct Keyboard {
+    encoder: GhosttyKeyEncoder,
+    event: GhosttyKeyEvent,
+}
+impl Keyboard {
+    fn new() -> io::Result<Self> {
+        let mut k = Self {
+            encoder: ptr::null_mut(),
+            event: ptr::null_mut(),
+        };
+        unsafe {
+            checked(ghostty_key_encoder_new(ptr::null(), &mut k.encoder))?;
+            checked(ghostty_key_event_new(ptr::null(), &mut k.event))?;
+        }
+        Ok(k)
+    }
+    fn encode(
+        &mut self,
+        terminal: GhosttyTerminal,
+        action: u32,
+        key: u32,
+        mods: u16,
+        consumed: u16,
+        unshifted: u32,
+        text: &[u8],
+        send: impl FnOnce(&[u8]) -> bool,
+    ) -> i32 {
+        let result = (|| unsafe {
+            checked(ghostty_key_encoder_set_from_terminal(
+                self.encoder,
+                terminal,
+            ))?;
+            checked(ghostty_key_event_set_action(
+                self.event,
+                action as GhosttyKeyAction,
+            ))?;
+            checked(ghostty_key_event_set_key(self.event, key as GhosttyKey))?;
+            checked(ghostty_key_event_set_mods(self.event, mods))?;
+            checked(ghostty_key_event_set_consumed_mods(
+                self.event,
+                consumed & mods,
+            ))?;
+            checked(ghostty_key_event_set_composing(self.event, false))?;
+            checked(ghostty_key_event_set_unshifted_codepoint(
+                self.event, unshifted,
+            ))?;
+            checked(ghostty_key_event_set_utf8(
+                self.event,
+                GhosttyString {
+                    ptr: if text.is_empty() {
+                        ptr::null()
+                    } else {
+                        text.as_ptr()
+                    },
+                    len: text.len(),
+                },
+            ))?;
+            let mut n = 0;
+            let mut buf = [0u8; 128];
+            let rc = ghostty_key_encoder_encode(
+                self.encoder,
+                self.event,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut n,
+            );
+            if rc == GHOSTTY_OUT_OF_SPACE && n > buf.len() && n <= 8192 {
+                let mut large = vec![0; n];
+                checked(ghostty_key_encoder_encode(
+                    self.encoder,
+                    self.event,
+                    large.as_mut_ptr(),
+                    large.len(),
+                    &mut n,
+                ))?;
+                if n > large.len() {
+                    return Err(io::Error::other("key encoder length"));
+                }
+                Ok(send(&large[..n]) as i32)
+            } else {
+                checked(rc)?;
+                if n > buf.len() {
+                    return Err(io::Error::other("key encoder length"));
+                }
+                Ok(send(&buf[..n]) as i32)
+            }
+        })();
+        unsafe {
+            let _ = ghostty_key_event_set_utf8(
+                self.event,
+                GhosttyString {
+                    ptr: ptr::null(),
+                    len: 0,
+                },
+            );
+        }
+        result.unwrap_or(-1)
+    }
+}
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.event.is_null() {
+                ghostty_key_event_free(self.event);
+            }
+            if !self.encoder.is_null() {
+                ghostty_key_encoder_free(self.encoder);
+            }
+        }
+    }
+}
+impl Backend {
+    pub fn key_input(
+        &mut self,
+        action: u32,
+        key: u32,
+        mods: u16,
+        consumed: u16,
+        unshifted: u32,
+        text: &[u8],
+    ) -> i32 {
+        if action > 2
+            || key > GHOSTTY_KEY_PASTE as u32
+            || text.len() > 1024
+            || std::str::from_utf8(text).is_err()
+            || text.iter().any(|b| *b < 0x20 || *b == 0x7f)
+            || unshifted != 0 && char::from_u32(unshifted).is_none()
+        {
+            return -1;
+        }
+        if self.keyboard.is_none() {
+            let Ok(k) = Keyboard::new() else {
+                return -1;
+            };
+            self.keyboard = Some(k);
+        }
+        let kitty =
+            term_get::<u8>(self.term, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS).unwrap_or(0);
+        let shared = &self.shared;
+        let mut had_bytes = false;
+        let rc = self.keyboard.as_mut().unwrap().encode(
+            self.term,
+            action,
+            key,
+            mods,
+            consumed,
+            unshifted,
+            text,
+            |bytes| {
+                had_bytes = !bytes.is_empty();
+                bytes.is_empty()
+                    || shared.enqueue(
+                        bytes,
+                        if action == GHOSTTY_KEY_ACTION_RELEASE as u32 {
+                            RESPONSE_LIMIT
+                        } else {
+                            0
+                        },
+                    )
+            },
+        );
+        if rc == 1 && had_bytes && action != GHOSTTY_KEY_ACTION_RELEASE as u32 {
+            self.scroll(None);
+            self.shared.ready.signal();
+            self.shared.command.signal();
+        }
+        if rc == 1 && had_bytes && action != GHOSTTY_KEY_ACTION_RELEASE as u32 && kitty & 2 != 0 {
+            2
+        } else {
+            rc
+        }
+    }
+}
+#[cfg(test)]
+mod converter_bench {
+    use super::*;
+    fn walk(b: &mut Backend, fast: bool) -> Vec<MytermCell> {
+        b.update_render().unwrap();
+        let r = b.render.as_mut().unwrap();
+        let mut colors = GhosttyRenderStateColors::default();
+        colors.size = size_of::<GhosttyRenderStateColors>();
+        checked(unsafe {
+            ghostty_render_state_get(
+                r.state,
+                GHOSTTY_RENDER_STATE_DATA_COLORS,
+                (&mut colors as *mut GhosttyRenderStateColors).cast(),
+            )
+        })
+        .unwrap();
+        let mut v = Vec::with_capacity((b.size.cols * b.size.rows) as usize);
+        checked(unsafe {
+            ghostty_render_state_get(
+                r.state,
+                GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                (&mut r.rows as *mut GhosttyRenderStateRowIterator).cast(),
+            )
+        })
+        .unwrap();
+        while unsafe { ghostty_render_state_row_iterator_next(r.rows) } {
+            checked(unsafe {
+                ghostty_render_state_row_get(
+                    r.rows,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                    (&mut r.cells as *mut GhosttyRenderStateRowCells).cast(),
+                )
+            })
+            .unwrap();
+            while unsafe { ghostty_render_state_row_cells_next(r.cells) } {
+                let cell = if fast {
+                    read_cell(r, &colors)
+                } else {
+                    read_cell_full(
+                        r,
+                        &colors,
+                        r.cell::<GhosttyCell>(GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW)
+                            .unwrap(),
+                    )
+                };
+                v.push(cell);
+            }
+        }
+        v
+    }
+    #[test]
+    fn fast_converter_matches_reference() {
+        let size = Size::new(200, 50).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut b = Backend::new(size, 0, shared).unwrap();
+        b.write("abc\r\n\x1b[31mred\x1b[0m\x1b[7minverse\x1b[0m 漢 é\x1b[48;2;1;2;3m \x1b[0m\x1b[8mhidden\x1b[0m".as_bytes());
+        for sequence in [
+            b"".as_slice(),
+            b"\x1b[?5h".as_slice(),
+            b"\x1b[?5l".as_slice(),
+        ] {
+            b.write(sequence);
+            let mut fast = vec![MytermCell::default(); (size.cols * size.rows) as usize];
+            unsafe {
+                b.snapshot(fast.as_mut_ptr(), fast.len(), ptr::null_mut());
+            }
+            let reference = walk(&mut b, false);
+            assert_eq!(fast.len(), reference.len());
+            for (a, b) in fast.iter().zip(&reference) {
+                assert_eq!(
+                    (a.ch, a.fg, a.bg, a.flags, a.combining),
+                    (b.ch, b.fg, b.bg, b.flags, b.combining),
+                    "{a:?} != {b:?}"
+                )
+            }
+        }
+        // Dense text, styled backgrounds and long graphemes force both the
+        // row fast path and exact complex-cell fallback in the same viewport.
+        for y in 0..45 {
+            b.write(b"\x1b[0m");
+            let plain = vec![b'a' + (y % 26) as u8; 180];
+            b.write(&plain);
+            b.write("漢é\x1b[48;2;10;20;30m \x1b[0m\r\n".as_bytes());
+        }
+        let reference = walk(&mut b, false);
+        let mut dense = vec![MytermCell::default(); (size.cols * size.rows) as usize];
+        unsafe {
+            b.snapshot(dense.as_mut_ptr(), dense.len(), ptr::null_mut());
+        }
+        for (a, b) in dense.iter().zip(reference.iter()) {
+            assert_eq!(
+                (a.ch, a.fg, a.bg, a.flags, a.combining),
+                (b.ch, b.fg, b.bg, b.flags, b.combining)
+            );
+        }
+        // Return to sparse viewport for the original benchmark.
+        b.write(b"\x1b[2J\x1b[Habc");
+        let mut times = [Vec::new(), Vec::new()];
+        for k in 0..6 {
+            for fast in [k % 2 == 0, k % 2 != 0] {
+                let start = Instant::now();
+                for _ in 0..100 {
+                    if fast {
+                        let mut cells =
+                            vec![MytermCell::default(); (size.cols * size.rows) as usize];
+                        unsafe {
+                            b.snapshot(cells.as_mut_ptr(), cells.len(), ptr::null_mut());
+                        }
+                        std::hint::black_box(cells);
+                    } else {
+                        std::hint::black_box(walk(&mut b, false));
+                    }
+                }
+                times[fast as usize].push(start.elapsed());
+            }
+        }
+        for t in &mut times {
+            t.sort();
+        }
+        eprintln!(
+            "sparse 200x50/full 100 traversals median={:?} optimized={:?}",
+            times[0][3], times[1][3]
+        );
+    }
+}
+
+impl Backend {
+    pub fn kitty_keyboard(&self) -> u32 {
+        term_get::<u8>(self.term, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS).unwrap_or(0) as u32
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+    fn backend() -> Backend {
+        let size = Size::new(80, 25).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        Backend::new(size, 0, shared).unwrap()
+    }
+    #[test]
+    fn key_encoder_follows_real_terminal_modes() {
+        let mut b = backend();
+        let take = |b: &Backend| {
+            mutex(&b.shared.commands)
+                .input
+                .drain(..)
+                .collect::<Vec<u8>>()
+        };
+        assert_eq!(
+            b.key_input(1, GHOSTTY_KEY_C as u32, 2, 0, 'c' as u32, b"c"),
+            1
+        );
+        assert_eq!(take(&b), b"\x03");
+        assert_eq!(
+            b.key_input(1, GHOSTTY_KEY_A as u32, 1, 1, 'a' as u32, b"A"),
+            1
+        );
+        assert_eq!(take(&b), b"A");
+        b.write(b"\x1b[?1h");
+        assert_eq!(b.key_input(1, GHOSTTY_KEY_ARROW_UP as u32, 0, 0, 0, b""), 1);
+        assert_eq!(take(&b), b"\x1bOA");
+        b.write(b"\x1b[>3u");
+        assert_eq!(b.kitty_keyboard(), 3);
+        assert_eq!(
+            b.key_input(1, GHOSTTY_KEY_C as u32, 2, 0, 'c' as u32, b"c"),
+            2
+        );
+        let press = take(&b);
+        assert!(
+            press.starts_with(b"\x1b[99;5") && press.ends_with(b"u"),
+            "{press:?}"
+        );
+        assert_eq!(
+            b.key_input(2, GHOSTTY_KEY_C as u32, 2, 0, 'c' as u32, b"c"),
+            2
+        );
+        let repeat = take(&b);
+        assert!(
+            String::from_utf8_lossy(&repeat).contains(":2u"),
+            "{repeat:?}"
+        );
+        assert_eq!(
+            b.key_input(0, GHOSTTY_KEY_C as u32, 2, 0, 'c' as u32, b""),
+            1
+        );
+        let release = take(&b);
+        assert!(
+            String::from_utf8_lossy(&release).contains(":3u"),
+            "{release:?}"
+        );
+        b.write(b"\x1b[<u");
+        assert_eq!(b.kitty_keyboard(), 0);
+        assert_eq!(
+            b.key_input(0, GHOSTTY_KEY_C as u32, 0, 0, 'c' as u32, b""),
+            1
+        );
+        assert!(take(&b).is_empty());
+        assert_eq!(
+            b.key_input(1, GHOSTTY_KEY_C as u32, 2, 0, 'c' as u32, b"c"),
+            1
+        );
+        assert_eq!(take(&b), b"\x03");
+        assert_eq!(
+            b.key_input(1, GHOSTTY_KEY_X as u32, 4, 0, 'x' as u32, b"x"),
+            1
+        );
+        assert_eq!(take(&b), b"\x1bx");
+    }
+}

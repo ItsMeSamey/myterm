@@ -1,0 +1,8 @@
+/target/
+/.tmp/
+/build/
+/pkg/
+/srcpkg/
+/*.pkg.tar*
+/Makefile
+/.qmake.stash

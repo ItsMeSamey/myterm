@@ -1,0 +1,53 @@
+# Maintainer: ItsMeSamey
+pkgname=myterm
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
+arch=('x86_64')
+license=('custom:Unspecified')
+depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'ncurses')
+makedepends=('rust' 'gcc' 'make' 'pkgconf' 'curl' 'patch' 'tar' 'xz' 'python')
+options=('!debug' '!lto')
+source=()
+sha256sums=()
+
+prepare() {
+    cd "$startdir"
+    ./scripts/build-ghostty.sh --fetch-only
+    cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+    cd "$startdir"
+    CARGO_TARGET_DIR="$srcdir/target" MYTERM_BUILD_DIR="$srcdir/build" ./build.sh --frozen
+}
+
+check() {
+    cd "$startdir"
+    GHOSTTY_VT_PREFIX="$(cat .tmp/ghostty-prefix-path)" CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen -- --test-threads=1
+    local run
+    run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
+    mkdir -m700 "$run/home" "$run/runtime"
+    for panes in 1 4 16; do
+      env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh timeout 10s "$srcdir/build/myterm" --self-test --panes "$panes"
+    done
+}
+
+package() {
+    cd "$startdir"
+    install -Dm755 "$srcdir/build/myterm" "$pkgdir/usr/bin/myterm"
+    install -Dm644 packaging/myterm.desktop "$pkgdir/usr/share/applications/myterm.desktop"
+    install -Dm644 packaging/myterm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
+    install -Dm644 packaging/THIRD_PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY.md"
+    python3 scripts/collect-rust-notices.py "$pkgdir/usr/share/licenses/$pkgname/rust"
+    local prefix ghost_source dep
+    prefix=$(cat .tmp/ghostty-prefix-path)
+    ghost_source="${prefix%/prefix}/libghostty-vt-1.1.0"
+    install -Dm644 "$ghost_source/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/ghostty-MIT"
+    for dep in .tmp/ghostty-bootstrap/libghostty-vt-1.1.0-deps/*; do
+        for notice in "$dep"/LICENSE* "$dep"/NOTICE*; do
+            [ -f "$notice" ] || continue
+            install -Dm644 "$notice" "$pkgdir/usr/share/licenses/$pkgname/ghostty-deps/${dep##*/}/${notice##*/}"
+        done
+    done
+}

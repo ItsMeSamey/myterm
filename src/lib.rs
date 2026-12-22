@@ -1,0 +1,754 @@
+//! Small Linux PTY/event-loop frontend around libghostty-vt's renderer-independent grid.
+//! Qt sees only the current viewport and owns its own reusable paint buffer.
+mod ghostty;
+#[allow(
+    non_upper_case_globals,
+    non_camel_case_types,
+    non_snake_case,
+    dead_code,
+    unused_imports
+)]
+mod ghostty_ffi;
+mod ghostty_png;
+pub use ghostty::{MytermImage, MytermMemory};
+use std::ffi::c_void;
+use std::os::unix::process::ExitStatusExt;
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    ffi::{CStr, CString, c_char, c_int},
+    fs::File,
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::process::CommandExt,
+    },
+    path::PathBuf,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const MAX_COLS: u32 = 512;
+const MAX_ROWS: u32 = 256;
+const MAX_HISTORY: u32 = 10000;
+// Requested history is logical; preserve larger requested histories while
+// bounding raw page capacity. Idle compression addresses actual resident bytes.
+const HISTORY_CELLS: u32 = 2 * 1024 * 1024;
+const INPUT_LIMIT: usize = 64 * 1024;
+const RESPONSE_LIMIT: usize = 8 * 1024;
+const READ_CHUNK: usize = 16 * 1024;
+const UNKNOWN_EXIT: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct MytermCell {
+    pub ch: u32,
+    pub fg: u32,
+    pub bg: u32,
+    pub flags: u32,
+    pub combining: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct MytermSnapshot {
+    pub cols: u32,
+    pub rows: u32,
+    pub cursor_col: u32,
+    pub cursor_row: u32,
+    pub cursor_shape: u32,
+    pub mode: u32,
+    pub history_size: u32,
+    pub display_offset: u32,
+    pub exited: u32,
+    pub exit_code: u32,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct Size {
+    cols: u32,
+    rows: u32,
+}
+impl Size {
+    fn new(cols: u32, rows: u32) -> Option<Self> {
+        (cols >= 2 && cols <= MAX_COLS && rows >= 1 && rows <= MAX_ROWS)
+            .then_some(Self { cols, rows })
+    }
+    fn winsize(self) -> libc::winsize {
+        libc::winsize {
+            ws_row: self.rows as u16,
+            ws_col: self.cols as u16,
+            ws_xpixel: (self.cols * 8).min(u16::MAX as u32) as u16,
+            ws_ypixel: (self.rows * 16).min(u16::MAX as u32) as u16,
+        }
+    }
+}
+
+fn history_cap(requested: u32, cols: u32) -> usize {
+    requested.min(MAX_HISTORY).min(HISTORY_CELLS / cols) as usize
+}
+
+fn mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Wake(OwnedFd);
+impl Wake {
+    fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        }
+    }
+    fn fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+    fn signal(&self) {
+        let value: u64 = 1;
+        loop {
+            let n = unsafe { libc::write(self.fd(), (&value as *const u64).cast(), 8) };
+            if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+    fn drain(&self) {
+        let mut value: u64 = 0;
+        loop {
+            let n = unsafe { libc::read(self.fd(), (&mut value as *mut u64).cast(), 8) };
+            if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Commands {
+    input: VecDeque<u8>,
+    resize: Option<Size>,
+}
+struct Shared {
+    command: Wake,
+    ready: Wake,
+    commands: Mutex<Commands>,
+    size: Mutex<Size>,
+    hold: Mutex<Option<Instant>>,
+    pixels: AtomicU32,
+    stop: AtomicBool,
+    exited: AtomicBool,
+    exit_code: AtomicU32,
+}
+impl Shared {
+    fn new(size: Size) -> io::Result<Self> {
+        Ok(Self {
+            command: Wake::new()?,
+            ready: Wake::new()?,
+            commands: Mutex::new(Commands::default()),
+            size: Mutex::new(size),
+            hold: Mutex::new(None),
+            pixels: AtomicU32::new((8 << 16) | 16),
+            stop: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            exit_code: AtomicU32::new(UNKNOWN_EXIT),
+        })
+    }
+    fn cell_pixels(&self) -> (u32, u32) {
+        let p = self.pixels.load(Ordering::Acquire);
+        (p >> 16, p & 65535)
+    }
+    fn enqueue(&self, bytes: &[u8], extra: usize) -> bool {
+        if self.stop.load(Ordering::Acquire) || self.exited.load(Ordering::Acquire) {
+            return false;
+        }
+        if bytes.is_empty() {
+            return true;
+        }
+        let mut queue = mutex(&self.commands);
+        if bytes.len() > INPUT_LIMIT + extra - queue.input.len().min(INPUT_LIMIT + extra) {
+            return false;
+        }
+        // Reserve exact bounded capacity rather than a geometric paste high-water.
+        if queue.input.capacity() < queue.input.len() + bytes.len() {
+            let additional = bytes.len().max(1024usize.saturating_sub(queue.input.len()));
+            queue.input.reserve_exact(additional);
+        }
+        queue.input.extend(bytes.iter().copied());
+        drop(queue);
+        self.command.signal();
+        true
+    }
+}
+
+pub struct MytermSession {
+    shared: Arc<Shared>,
+    terminal: Arc<Mutex<ghostty::Backend>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+fn spawn_pty(size: Size, cwd: Option<PathBuf>, shell: Option<String>) -> io::Result<(File, Child)> {
+    let master_fd = unsafe {
+        libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK)
+    };
+    if master_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let master = unsafe { File::from_raw_fd(master_fd) };
+    if unsafe { libc::grantpt(master_fd) } != 0 || unsafe { libc::unlockpt(master_fd) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut name = [0 as c_char; 128];
+    let rc = unsafe { libc::ptsname_r(master_fd, name.as_mut_ptr(), name.len()) };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    let slave_fd = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let winsize = size.winsize();
+    if unsafe { libc::ioctl(master_fd, libc::TIOCSWINSZ, &winsize) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let shell = shell
+        .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "/bin/sh".into());
+    let mut command = Command::new(shell);
+    command
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave))
+        .env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .env("TERM_PROGRAM", "MyTerm")
+        .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    // Only async-signal-safe syscalls after fork: no allocations or locks.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok((master, command.spawn()?))
+}
+
+fn pidfd(child: &Child) -> Option<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+fn status_code(status: ExitStatus) -> u32 {
+    status
+        .code()
+        .map(|v| v as u32)
+        .or_else(|| status.signal().map(|s| (128 + s) as u32))
+        .unwrap_or(UNKNOWN_EXIT)
+}
+
+fn shutdown_child(mut child: Child, master: File) -> Option<ExitStatus> {
+    let pid = child.id() as libc::pid_t;
+    if let Ok(Some(status)) = child.try_wait() {
+        return Some(status);
+    }
+    // Signal only our unreaped session leader's process group (the PTY shell).
+    unsafe {
+        libc::kill(-pid, libc::SIGHUP);
+    }
+    drop(master); // HUP to the controlling terminal's foreground process group.
+    let deadline = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    child.wait().ok()
+}
+
+fn publish_exit(shared: &Shared, status: Option<ExitStatus>) {
+    shared.exit_code.store(
+        status.map(status_code).unwrap_or(UNKNOWN_EXIT),
+        Ordering::Release,
+    );
+    shared.exited.store(true, Ordering::Release);
+    shared.ready.signal();
+}
+
+fn worker(
+    mut master: File,
+    mut child: Child,
+    shared: Arc<Shared>,
+    terminal: Arc<Mutex<ghostty::Backend>>,
+    mut size: Size,
+) {
+    let pidfd = pidfd(&child);
+    let mut read_buf = [0_u8; READ_CHUNK];
+    // No periodic idle timer when Linux pidfd is available. Poll only PTY,
+    // commands and child exit; synchronized-output timeout follows VT semantics.
+    let mut result = None;
+    'run: loop {
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        let (resize, has_input) = {
+            let mut commands = mutex(&shared.commands);
+            (commands.resize.take(), !commands.input.is_empty())
+        };
+        if let Some(next) = resize {
+            let mut term = mutex(&terminal);
+            *mutex(&shared.size) = next;
+            if term.resize(next).is_ok() {
+                let mut ws = next.winsize();
+                let (w, h) = shared.cell_pixels();
+                ws.ws_xpixel = (w * next.cols).min(u16::MAX as u32) as u16;
+                ws.ws_ypixel = (h * next.rows).min(u16::MAX as u32) as u16;
+                unsafe {
+                    libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+                }
+                size = next;
+                shared.ready.signal();
+            } else {
+                *mutex(&shared.size) = size;
+            }
+        }
+        let timeout = mutex(&terminal)
+            .deadline()
+            .map(|t| {
+                let ms = t
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .saturating_add(1);
+                ms.min(c_int::MAX as u128) as c_int
+            })
+            .unwrap_or(if pidfd.is_some() { -1 } else { 100 });
+        let mut fds = [
+            libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN | if has_input { libc::POLLOUT } else { 0 },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: shared.command.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if fds[1].revents != 0 {
+            shared.command.drain();
+        }
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        // Limit each burst so input, resizing, and shutdown remain responsive.
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut changed = false;
+            let mut eof = false;
+            for _ in 0..4 {
+                match master.read(&mut read_buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let mut term = mutex(&terminal);
+                        changed |= term.write(&read_buf[..n]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if changed {
+                shared.ready.signal();
+            }
+            if eof {
+                result = child.try_wait().ok().flatten();
+                break 'run;
+            }
+        }
+        if fds[0].revents & libc::POLLOUT != 0 {
+            let mut queue = mutex(&shared.commands);
+            let (a, b) = queue.input.as_slices();
+            let write = if !a.is_empty() {
+                master.write(a)
+            } else if !b.is_empty() {
+                master.write(b)
+            } else {
+                Ok(0)
+            };
+            match write {
+                Ok(n) => {
+                    queue.input.drain(..n);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    ()
+                }
+                Err(_) => break 'run,
+            }
+            // Free exceptionally large paste storage once drained, don't keep
+            // per-pane high-water buffers indefinitely.
+            if queue.input.is_empty() && queue.input.capacity() > 4096 {
+                queue.input = VecDeque::new();
+            }
+        }
+        mutex(&terminal).run_timeouts();
+        if fds[2].revents != 0 || pidfd.is_none() || fds[0].revents & libc::POLLHUP != 0 {
+            if let Ok(Some(status)) = child.try_wait() {
+                result = Some(status);
+                // PTY output produced before exit may still be queued. Drain a
+                // bounded burst, never wait on descendants keeping it open.
+                for _ in 0..16 {
+                    match master.read(&mut read_buf) {
+                        Ok(n) if n > 0 => {
+                            mutex(&terminal).write(&read_buf[..n]);
+                        }
+                        _ => break,
+                    }
+                }
+                break;
+            }
+        }
+    }
+    mutex(&terminal).release_hold();
+    if result.is_none() {
+        result = shutdown_child(child, master);
+    }
+    publish_exit(&shared, result);
+}
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
+}
+fn fail(message: &str) {
+    let safe = message.replace('\0', "?");
+    LAST_ERROR.with(|value| *value.borrow_mut() = CString::new(safe).unwrap());
+}
+unsafe fn optional_string(pointer: *const c_char) -> io::Result<Option<String>> {
+    if pointer.is_null() {
+        Ok(None)
+    } else {
+        unsafe { CStr::from_ptr(pointer) }
+            .to_str()
+            .map(|s| Some(s.to_owned()))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid UTF-8 parameter"))
+    }
+}
+
+impl MytermSession {
+    fn new(
+        size: Size,
+        history: u32,
+        cwd: Option<PathBuf>,
+        shell: Option<String>,
+    ) -> io::Result<Self> {
+        let shared = Arc::new(Shared::new(size)?);
+        let terminal = Arc::new(Mutex::new(ghostty::Backend::new(
+            size,
+            history,
+            shared.clone(),
+        )?));
+        // Keep child in a guarded slot until the worker is successfully spawned.
+        let resources = Arc::new(Mutex::new(Some(spawn_pty(size, cwd, shell)?)));
+        let worker_resources = resources.clone();
+        let s = shared.clone();
+        let t = terminal.clone();
+        match thread::Builder::new()
+            .name("myterm-pty".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (master, child) = mutex(&worker_resources).take().expect("owned PTY");
+                worker(master, child, s, t, size);
+            }) {
+            Ok(handle) => Ok(Self {
+                shared,
+                terminal,
+                worker: Some(handle),
+            }),
+            Err(error) => {
+                if let Some((master, child)) = mutex(&resources).take() {
+                    shutdown_child(child, master);
+                }
+                Err(error)
+            }
+        }
+    }
+}
+impl Drop for MytermSession {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.command.signal();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_new(
+    cols: u32,
+    rows: u32,
+    history: u32,
+    cwd: *const c_char,
+    shell: *const c_char,
+) -> *mut MytermSession {
+    let result = (|| {
+        let size = Size::new(cols, rows).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "terminal dimensions out of bounds",
+            )
+        })?;
+        let cwd = unsafe { optional_string(cwd)? }.map(PathBuf::from);
+        let shell = unsafe { optional_string(shell)? };
+        MytermSession::new(size, history, cwd, shell)
+    })();
+    match result {
+        Ok(session) => Box::into_raw(Box::new(session)),
+        Err(error) => {
+            fail(&error.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn myterm_last_error() -> *const c_char {
+    LAST_ERROR.with(|value| value.borrow().as_ptr())
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_free(session: *mut MytermSession) {
+    if !session.is_null() {
+        drop(unsafe { Box::from_raw(session) });
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_fd(session: *mut MytermSession) -> c_int {
+    unsafe { session.as_ref() }.map_or(-1, |s| s.shared.ready.fd())
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_drain(session: *mut MytermSession) {
+    if let Some(s) = unsafe { session.as_ref() } {
+        s.shared.ready.drain();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_input(
+    session: *mut MytermSession,
+    bytes: *const u8,
+    len: usize,
+) -> c_int {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    if len == 0 {
+        return 1;
+    }
+    if len > INPUT_LIMIT || bytes.is_null() {
+        return 0;
+    }
+    s.shared
+        .enqueue(unsafe { std::slice::from_raw_parts(bytes, len) }, 0) as c_int
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_resize(session: *mut MytermSession, cols: u32, rows: u32) -> c_int {
+    let (Some(s), Some(size)) = (unsafe { session.as_ref() }, Size::new(cols, rows)) else {
+        return 0;
+    };
+    if s.shared.exited.load(Ordering::Acquire) {
+        return 0;
+    }
+    mutex(&s.shared.commands).resize = Some(size);
+    s.shared.command.signal();
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_scroll(session: *mut MytermSession, lines: i32) {
+    if let Some(s) = unsafe { session.as_ref() } {
+        mutex(&s.terminal).scroll(Some(lines.clamp(-2000, 2000)));
+        s.shared.command.signal();
+        s.shared.ready.signal();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_scroll_bottom(session: *mut MytermSession) {
+    if let Some(s) = unsafe { session.as_ref() } {
+        mutex(&s.terminal).scroll(None);
+        s.shared.command.signal();
+        s.shared.ready.signal();
+    }
+}
+
+const BASE: [u32; 16] = [
+    0x161616, 0xc55252, 0x79b66b, 0xd0ae63, 0x628fc5, 0xb181c1, 0x64bfbc, 0xcecece, 0x707070,
+    0xf27777, 0x9ad88b, 0xead08a, 0x89b4e8, 0xd6a3e4, 0x87dcd8, 0xf2f2f2,
+];
+fn dim(rgb: u32) -> u32 {
+    (((rgb >> 16) & 255) * 2 / 3) << 16 | (((rgb >> 8) & 255) * 2 / 3) << 8 | ((rgb & 255) * 2 / 3)
+}
+fn default_color(idx: usize) -> u32 {
+    match idx {
+        0..=15 => BASE[idx],
+        16..=231 => {
+            const LEVEL: [u32; 6] = [0, 95, 135, 175, 215, 255];
+            let i = idx - 16;
+            LEVEL[i / 36] << 16 | LEVEL[(i / 6) % 6] << 8 | LEVEL[i % 6]
+        }
+        232..=255 => (8 + (idx as u32 - 232) * 10) * 0x010101,
+        256 => 0xe0e0e0,
+        257 => 0x121212,
+        258 => 0xe0e0e0,
+        259..=266 => dim(BASE[idx - 259]),
+        267 => 0xf2f2f2,
+        268 => dim(0xe0e0e0),
+        _ => 0xe0e0e0,
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_snapshot(
+    session: *mut MytermSession,
+    cells: *mut MytermCell,
+    capacity: usize,
+    meta: *mut MytermSnapshot,
+) -> usize {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    unsafe { mutex(&s.terminal).snapshot(cells, capacity, meta) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_set_cell_size(
+    session: *mut MytermSession,
+    width: u32,
+    height: u32,
+) -> c_int {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        return 0;
+    }
+    let value = (width << 16) | height;
+    if s.shared.pixels.swap(value, Ordering::AcqRel) != value {
+        let size = *mutex(&s.shared.size);
+        let mut q = mutex(&s.shared.commands);
+        if q.resize.is_none() {
+            q.resize = Some(size);
+        }
+        drop(q);
+        s.shared.command.signal();
+    }
+    1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_release_render_cache(session: *mut MytermSession) {
+    if let Some(s) = unsafe { session.as_ref() } {
+        mutex(&s.terminal).release_render();
+        s.shared.command.signal();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_visit_images(
+    session: *mut MytermSession,
+    layer: u32,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *const MytermImage)>,
+    userdata: *mut c_void,
+) -> usize {
+    let (Some(s), Some(cb)) = (unsafe { session.as_ref() }, callback) else {
+        return 0;
+    };
+    mutex(&s.terminal).visit_images(layer, cb, userdata)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_memory(
+    session: *mut MytermSession,
+    meta: *mut MytermMemory,
+) -> c_int {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    if meta.is_null() {
+        return 0;
+    }
+    if let Some(v) = mutex(&s.terminal).memory() {
+        unsafe { meta.write(v) };
+        1
+    } else {
+        0
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_key(
+    session: *mut MytermSession,
+    action: u32,
+    key: u32,
+    mods: u16,
+    consumed: u16,
+    unshifted: u32,
+    text: *const u8,
+    len: usize,
+) -> c_int {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return -1;
+    };
+    if len > 1024 || (len > 0 && text.is_null()) {
+        return -1;
+    }
+    let text = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(text, len) }
+    };
+    mutex(&s.terminal).key_input(action, key, mods, consumed, unshifted, text)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_kitty_keyboard_flags(session: *mut MytermSession) -> u32 {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    mutex(&s.terminal).kitty_keyboard()
+}
