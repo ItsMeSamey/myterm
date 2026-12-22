@@ -10,6 +10,7 @@ mod ghostty;
 )]
 mod ghostty_ffi;
 mod ghostty_png;
+mod protocol_test;
 pub use ghostty::{MytermImage, MytermMemory};
 use std::ffi::c_void;
 use std::os::unix::process::ExitStatusExt;
@@ -191,6 +192,7 @@ pub struct MytermSession {
     shared: Arc<Shared>,
     terminal: Arc<Mutex<ghostty::Backend>>,
     worker: Option<JoinHandle<()>>,
+    shell_pid: u32,
 }
 
 fn spawn_pty(size: Size, cwd: Option<PathBuf>, shell: Option<String>) -> io::Result<(File, Child)> {
@@ -494,6 +496,7 @@ impl MytermSession {
         )?));
         // Keep child in a guarded slot until the worker is successfully spawned.
         let resources = Arc::new(Mutex::new(Some(spawn_pty(size, cwd, shell)?)));
+        let shell_pid = mutex(&resources).as_ref().unwrap().1.id();
         let worker_resources = resources.clone();
         let s = shared.clone();
         let t = terminal.clone();
@@ -508,6 +511,7 @@ impl MytermSession {
                 shared,
                 terminal,
                 worker: Some(handle),
+                shell_pid,
             }),
             Err(error) => {
                 if let Some((master, child)) = mutex(&resources).take() {
@@ -528,6 +532,84 @@ impl Drop for MytermSession {
     }
 }
 
+// Linux proc stat: do not split the executable name (may contain spaces or ')').
+fn process_groups(pid: u32) -> Option<(u32, u32, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<_> = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .take(6)
+        .collect();
+    Some((
+        fields.get(2)?.parse().ok()?,
+        fields.get(3)?.parse().ok()?,
+        fields.get(5)?.parse().ok()?,
+    ))
+}
+impl MytermSession {
+    fn foreground_group(&self) -> Option<u32> {
+        if self.shared.exited.load(Ordering::Acquire) {
+            return None;
+        }
+        let (_, session, fg) = process_groups(self.shell_pid)?;
+        (session == self.shell_pid && fg != 0).then_some(fg)
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_cwd(s: *mut MytermSession, out: *mut u8, capacity: usize) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(s) = (unsafe { s.as_ref() }) else {
+        return 0;
+    };
+    let Some(fg) = s.foreground_group() else {
+        return 0;
+    };
+    let dir = [fg, s.shell_pid].into_iter().find_map(|pid| {
+        let (_, session, _) = process_groups(pid)?;
+        if session != s.shell_pid {
+            return None;
+        }
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .filter(|p| p.is_dir())
+    });
+    let Some(dir) = dir else {
+        return 0;
+    };
+    let bytes = dir.as_os_str().as_bytes();
+    if !out.is_null() && bytes.len() <= capacity {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+    }
+    bytes.len()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_foreground_codex(s: *mut MytermSession) -> u32 {
+    let Some(s) = (unsafe { s.as_ref() }) else {
+        return 0;
+    };
+    let Some(fg) = s.foreground_group() else {
+        return 0;
+    };
+    let matches = |pid: u32| {
+        process_groups(pid).is_some_and(|(pgrp, session, _)| pgrp == fg && session == s.shell_pid)
+            && std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .is_some_and(|p| p.file_name().is_some_and(|n| n == "codex"))
+    };
+    if matches(fg) {
+        return fg;
+    }
+    // Only on explicit Ctrl+V, never during rendering or an idle poll.
+    std::fs::read_dir("/proc")
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .find(|&pid| matches(pid))
+        .unwrap_or(0)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_new(
     cols: u32,
@@ -623,8 +705,8 @@ pub unsafe extern "C" fn myterm_scroll_bottom(session: *mut MytermSession) {
 }
 
 const BASE: [u32; 16] = [
-    0x161616, 0xc55252, 0x79b66b, 0xd0ae63, 0x628fc5, 0xb181c1, 0x64bfbc, 0xcecece, 0x707070,
-    0xf27777, 0x9ad88b, 0xead08a, 0x89b4e8, 0xd6a3e4, 0x87dcd8, 0xf2f2f2,
+    0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6, 0x666666,
+    0xd54e53, 0xb9ca4a, 0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
 ];
 fn dim(rgb: u32) -> u32 {
     (((rgb >> 16) & 255) * 2 / 3) << 16 | (((rgb >> 8) & 255) * 2 / 3) << 8 | ((rgb & 255) * 2 / 3)
@@ -638,13 +720,13 @@ fn default_color(idx: usize) -> u32 {
             LEVEL[i / 36] << 16 | LEVEL[(i / 6) % 6] << 8 | LEVEL[i % 6]
         }
         232..=255 => (8 + (idx as u32 - 232) * 10) * 0x010101,
-        256 => 0xe0e0e0,
-        257 => 0x121212,
-        258 => 0xe0e0e0,
+        256 => 0xffffff,
+        257 => 0x000000,
+        258 => 0xffffff,
         259..=266 => dim(BASE[idx - 259]),
         267 => 0xf2f2f2,
-        268 => dim(0xe0e0e0),
-        _ => 0xe0e0e0,
+        268 => dim(0xffffff),
+        _ => 0xffffff,
     }
 }
 #[unsafe(no_mangle)]

@@ -88,7 +88,7 @@ fn actual_pty_color_modes_resize_scroll_response_and_exit() {
     s.ready();
     s.input("printf '\\033[31mR\\033[0m漢é\\n\\033[?2004h'\n".as_bytes());
     s.wait("colored", |m, v| {
-        v.iter().any(|c| c.ch == 'R' as u32 && c.fg == 0xc55252)
+        v.iter().any(|c| c.ch == 'R' as u32 && c.fg == 0xcc6666)
             && v.iter().any(|c| c.ch == '漢' as u32 && c.flags & 16 != 0)
             && v.iter()
                 .any(|c| c.ch == 'e' as u32 && c.combining[0] == 0x301)
@@ -234,4 +234,45 @@ fn installed_kitten_detects_stream_graphics() {
         }
     }
     assert!(matched, "kitten's rendered placement not found");
+}
+
+#[test]
+fn active_directory_and_foreground_codex_detection() {
+    let s = Session::new(80, 25, 64);
+    s.ready();
+    s.input(b"cd /usr; printf '\\103\\127\\104\\105\\116\\104\\n'\n");
+    s.wait("cd done", |m, v| text(m, v).contains("CWDEND"));
+    let mut path = [0u8; 4096];
+    let n = unsafe { myterm_cwd(s.0, path.as_mut_ptr(), path.len()) };
+    assert_eq!(&path[..n], b"/usr");
+    assert_eq!(unsafe { myterm_foreground_codex(s.0) }, 0);
+    // Use a stand-in executable with the exact name, never launch a real Codex.
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join(".tmp")
+        .join(format!("codex-fixture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Remove(dir.clone());
+    let fake = dir.join("codex");
+    std::fs::copy("/usr/bin/sleep", &fake).unwrap();
+    let cmd = format!(
+        "'{}' 5\n",
+        fake.display().to_string().replace("'", "'\"'\"'")
+    );
+    s.input(cmd.as_bytes());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { myterm_foreground_codex(s.0) } == 0 {
+        assert!(Instant::now() < deadline, "foreground Codex detection");
+        thread::sleep(Duration::from_millis(10));
+    }
+    s.input(&[3]);
+    s.input(b"printf '\\122\\105\\124\\125\\122\\116\\n'\n");
+    s.wait("shell resumed", |m, v| text(m, v).contains("RETURN"));
+    assert_eq!(unsafe { myterm_foreground_codex(s.0) }, 0);
 }

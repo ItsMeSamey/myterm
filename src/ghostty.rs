@@ -246,8 +246,8 @@ impl Backend {
             GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY,
             &(256usize * 1024),
         )?;
-        set(term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &rgb(0xe0e0e0))?;
-        set(term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &rgb(0x121212))?;
+        set(term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &rgb(0xffffff))?;
+        set(term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &rgb(0x000000))?;
         let palette: [GhosttyColorRgb; 256] = std::array::from_fn(|i| rgb(default_color(i)));
         set(term, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, &palette)?;
         let name = b"xterm-256color";
@@ -474,8 +474,8 @@ impl Backend {
                     )
                 } != GHOSTTY_SUCCESS
                 {
-                    colors.foreground = rgb(0xe0e0e0);
-                    colors.background = rgb(0x121212);
+                    colors.foreground = rgb(0xffffff);
+                    colors.background = rgb(0x000000);
                     colors.palette = std::array::from_fn(|i| rgb(default_color(i)));
                 }
                 let blank = MytermCell {
@@ -571,8 +571,8 @@ impl Backend {
                 }
             } else {
                 let blank = MytermCell {
-                    fg: 0xe0e0e0,
-                    bg: 0x121212,
+                    fg: 0xffffff,
+                    bg: 0x000000,
                     flags: 128,
                     ..Default::default()
                 };

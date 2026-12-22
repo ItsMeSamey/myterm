@@ -1,7 +1,7 @@
 # Maintainer: ItsMeSamey
 pkgname=myterm
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 license=('custom:Unspecified')
@@ -25,6 +25,7 @@ build() {
 check() {
     cd "$startdir"
     GHOSTTY_VT_PREFIX="$(cat .tmp/ghostty-prefix-path)" CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen -- --test-threads=1
+    "$srcdir/build/myterm" --protocol-test
     local run
     run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
     mkdir -m700 "$run/home" "$run/runtime"
@@ -36,6 +37,7 @@ check() {
 package() {
     cd "$startdir"
     install -Dm755 "$srcdir/build/myterm" "$pkgdir/usr/bin/myterm"
+    ln -s myterm "$pkgdir/usr/bin/myterm-test"
     install -Dm644 packaging/myterm.desktop "$pkgdir/usr/share/applications/myterm.desktop"
     install -Dm644 packaging/myterm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
     install -Dm644 packaging/THIRD_PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY.md"

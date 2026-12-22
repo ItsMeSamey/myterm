@@ -45,6 +45,9 @@ MytermSession *myterm_new(uint32_t cols, uint32_t rows, uint32_t history,
                           const char *cwd, const char *shell);
 const char *myterm_last_error(void); /* thread local until next call */
 void myterm_free(MytermSession *session);
+size_t myterm_cwd(MytermSession *, uint8_t *out, size_t capacity);
+uint32_t myterm_foreground_codex(MytermSession *);
+int myterm_protocol_test(int visual);
 int myterm_fd(MytermSession *session); /* readable after model changes; not owned */
 void myterm_drain(MytermSession *session);
 /* Returns 1 when accepted, 0 if bounded queue full/stopped. */

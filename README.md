@@ -9,12 +9,29 @@ file, temp-file and shared-memory image transport from clients is disabled.
 
 ## Use
 
+The defaults mirror the Kitty configuration used on the original workstation:
+pure black, white text, the same 16 ANSI colors, JetBrains Mono 13pt (system
+monospace fallback), 93% cell spacing, and no external Python kitten.
+
 - Ctrl+Space: toggle the focused pane and all panes of the current group.
-- Ctrl+Shift+T: new group/tab; Ctrl+Shift+W: close pane/group.
-- Ctrl+Shift+E or Ctrl+Shift+Enter: horizontal split; Ctrl+Shift+O: vertical.
-- Ctrl+Shift+Right: next pane; Ctrl+PageUp/PageDown: switch groups.
-- Ctrl+Shift+C/V: copy/paste; Shift+PageUp/PageDown: scroll history.
-- Ctrl+Plus/Minus: adjust font size.
+- Ctrl+Shift+Space: toggle the initially hidden tab bar.
+- Ctrl+Shift+T: new neighboring group/tab in the active shell's directory;
+  Ctrl+Shift+Q: close tab; Ctrl+Shift+W: close pane.
+- Ctrl+Shift+Right/Left or Ctrl+Tab/Ctrl+Shift+Tab: switch tabs.
+- Ctrl+Shift+]/[: next/previous pane; Ctrl+Shift+1–0: focus numbered pane.
+- Ctrl+Shift+Enter or Ctrl+Shift+E: horizontal split; Ctrl+Shift+O: vertical
+  split (MyTerm extensions, not Kitty's URL/selection hints).
+- Ctrl+Shift+C/V: copy/paste; Ctrl+Shift+V always pastes normally.
+- Ctrl+V: retains ordinary terminal key behavior unless Codex is in the
+  foreground PTY process group; then pastes clipboard text or places a private
+  PNG/JPEG/WebP attachment path in the input. Attachments are deleted when the
+  pane closes, and are individually limited to 32 MiB.
+- Shift+PageUp/PageDown or Ctrl+Shift+PageUp/PageDown: scroll history.
+- Ctrl+Shift+Plus/Minus/Backspace: change/reset all pane font sizes;
+  Ctrl+Plus/Minus also adjusts the focused pane.
+
+This mirrors known bindings rather than attempting to run arbitrary Kitty
+configuration commands or third-party kittens.
 
 `myterm --panes 4 --all-panes --size 900x600` opens a deterministic test
 group. `--focused` starts zoomed. `--history 10000` raises the requested
@@ -66,9 +83,14 @@ Arch package recipe is in `PKGBUILD`.
 ## Verification
 
 `GHOSTTY_VT_PREFIX=/path/to/prefix cargo test --offline` runs actual PTY,
-mode, image, PNG and converter regressions. `myterm --self-test` tests real
-shell output, colored text and rendered Kitty image pixels; with multiple
-panes it also exercises group focus/restoration. `tests/ghostty_scrollback.c`
+mode, image, PNG and converter regressions. `myterm-test` (or `myterm --protocol-test`) runs deterministic automatic checks without a display:
+exact ANSI/truecolor, UTF-8 and combining/wide cells, replies, alternate
+screens, focus/paste/mouse toggles, chunked PNG, multiple image placements,
+image memory release, 1,000 malformed sequences, scrollback and resize.
+`myterm-test --visual` (or `myterm --emit-test`) prints a visual gallery in the current terminal with
+color ramps, Unicode, styles and streamed Kitty PNG.
+`myterm --self-test` tests real shell output, the black background, rendered
+raw RGBA and PNG image pixels, tab bindings and group focus/restoration. `tests/ghostty_scrollback.c`
 benchmarks exact retained cold-page data (sparse and dense) and verifies
 readback hashes. `tests/bench_memory.py` is a private Wayland benchmark;
 RSS/PSS and GPU allocations are separate measurements.

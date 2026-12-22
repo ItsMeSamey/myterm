@@ -4,6 +4,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QByteArray>
+#include <QBuffer>
 #include <QClipboard>
 #include <QCommandLineParser>
 #include <QContextMenuEvent>
@@ -25,7 +26,17 @@
 #include <QSocketNotifier>
 #include <QSplitter>
 #include <QTabWidget>
+#include <QTabBar>
+#include <QTemporaryDir>
+#include <QTemporaryFile>
+#include <QMimeData>
+#include <QDir>
+#include <QProcess>
+#include <QInputDialog>
+#include <QLineEdit>
 #include <QTimer>
+#include <QElapsedTimer>
+#include <QThread>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -37,11 +48,11 @@
 #include <vector>
 
 namespace {
-constexpr int margin = 6;
+constexpr int margin = 0;
 constexpr int maxCols = 512;
 constexpr int maxRows = 256;
 constexpr int maxPasteBytes = 64 * 1024;
-constexpr QRgb background = 0xff121212;
+constexpr QRgb background = 0xff000000;
 enum { MouseLeft = 0, MouseMiddle = 1, MouseRight = 2, MouseRelease = 3 };
 
 QColor rgb(uint32_t value) { return QColor::fromRgb(value & 0xffffffu); }
@@ -66,6 +77,7 @@ void pruneFontSets() {
 }
 std::shared_ptr<const FontSet> sharedFonts(int points, const QPaintDevice *device) {
     QFont normal = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    if (QFontDatabase::families().contains(QStringLiteral("JetBrains Mono"))) normal.setFamily(QStringLiteral("JetBrains Mono"));
     normal.setStyleHint(QFont::Monospace);
     normal.setFixedPitch(true);
     normal.setKerning(false);
@@ -78,8 +90,8 @@ std::shared_ptr<const FontSet> sharedFonts(int points, const QPaintDevice *devic
     auto set = std::make_shared<FontSet>();
     set->normal = normal;
     const QFontMetrics metrics(normal, device);
-    set->cellWidth = std::max(1, metrics.horizontalAdvance(QLatin1Char('M')));
-    set->cellHeight = std::max(1, metrics.height() + 2);
+    set->cellWidth = std::max(1, qRound(metrics.horizontalAdvance(QLatin1Char('M')) * 0.93));
+    set->cellHeight = std::max(1, qRound(metrics.height() * 0.93));
     set->baseline = (set->cellHeight - metrics.height()) / 2 + metrics.ascent();
     for (int i = 0; i < 4; ++i) {
         QFont &font = set->styles[i];
@@ -89,8 +101,7 @@ std::shared_ptr<const FontSet> sharedFonts(int points, const QPaintDevice *devic
         const qreal advance = QFontMetricsF(font, device).horizontalAdvance(QLatin1Char('M'));
         font.setLetterSpacing(QFont::AbsoluteSpacing, set->cellWidth - advance);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
-        font.setFeature(QFont::Tag("liga"), 0);
-        font.setFeature(QFont::Tag("calt"), 0);
+        // Honor JetBrains Mono’s default ligature features.
 #endif
     }
     cache.insert(key, set);
@@ -143,6 +154,33 @@ public:
     bool exited() const { return meta_.exited != 0; }
     const FontSet *fontIdentity() const {return fontSet_.get();}
     void setZoomCallback(std::function<void()> cb) {zoomCallback_=std::move(cb);}
+    QByteArray currentDirectory() const {
+        QByteArray path(4096, Qt::Uninitialized);
+        size_t len = myterm_cwd(session_.get(), reinterpret_cast<uint8_t *>(path.data()), size_t(path.size()));
+        if (!len || len > size_t(path.size())) return {};
+        path.resize(qsizetype(len)); return path;
+    }
+    bool pasteForCodex() {
+        if (!session_ || !myterm_foreground_codex(session_.get())) return false;
+        const auto *mime = QApplication::clipboard()->mimeData();
+        if (!mime) return true;
+        for (const auto &format : {QStringLiteral("image/png"), QStringLiteral("image/jpeg"), QStringLiteral("image/webp")}) {
+            if (!mime->hasFormat(format)) continue;
+            const QByteArray data = mime->data(format);
+            if (data.isEmpty()) continue;
+            if (data.size() > 32 * 1024 * 1024) { QApplication::beep(); return true; }
+            if (!attachmentDir_) attachmentDir_ = std::make_unique<QTemporaryDir>(QDir::tempPath()+"/myterm-codex-XXXXXX");
+            if (!attachmentDir_->isValid()) { QApplication::beep(); return true; }
+            const QString suffix = format.section('/', 1);
+            QTemporaryFile file(attachmentDir_->filePath("image-XXXXXX."+suffix));
+            if (!file.open() || file.write(data)!=data.size() || !file.flush()) { QApplication::beep(); return true; }
+            const auto path = file.fileName().toUtf8();
+            file.close();
+            if (sendInput(path)) file.setAutoRemove(false);
+            return true;
+        }
+        paste(); return true;
+    }
     bool contextMenuAllowed() const { return !reportsMouse(QApplication::keyboardModifiers()); }
     bool sendInput(const QByteArray &bytes, bool returnToBottom = true) {
         if (!ready() || exited() || bytes.isEmpty()) return false;
@@ -201,11 +239,16 @@ public:
     // Only called by --self-test. No ordinary frame is read back or captured.
     bool visibleGraphicsMarker() {
         const QImage image = grab().toImage().convertToFormat(QImage::Format_RGBA8888);
+        // The bottom right is an unused grid cell in this fixture, not chrome.
+        if (image.isNull() || image.pixelColor(image.width()-1,image.height()-1) != QColor(Qt::black)) return false;
+        bool raw=false, png=false;
         for (int y = 0; y < image.height(); ++y) {
             const uchar *row = image.constScanLine(y);
             for (int x = 0; x < image.width(); ++x) {
                 const uchar *px = row + x * 4;
-                if (px[0] == 17 && px[1] == 231 && px[2] == 73 && px[3] == 255) return true;
+                if (px[0] == 17 && px[1] == 231 && px[2] == 73 && px[3] == 255) raw=true;
+                if (px[0] == 111 && px[1] == 39 && px[2] == 219 && px[3] == 255) png=true;
+                if(raw&&png)return true;
             }
         }
         return false;
@@ -247,10 +290,12 @@ public:
         sendInput(bytes);
     }
 
-    void changeFont(int steps) {
-        const int points = std::clamp(fontSize_ + steps, 7, 30);
+    void changeFont(int steps) { setFontPoints(fontSize_ + steps); }
+    void setFontPoints(int requested) {
+        const int points = std::clamp(requested, 7, 30);
         if (points == fontSize_) return;
         fontSize_ = points;
+        if (!isVisible()) return;
         updateMetrics();
         updateGeometry();
         resizeModel();
@@ -415,10 +460,11 @@ protected:
             if (!event->isAutoRepeat()) zoomCallback_();
             event->accept(); return;
         }
+        if (ctrl && !shift && !alt && !mods.testFlag(Qt::MetaModifier) && event->key() == Qt::Key_V && pasteForCodex()) {event->accept(); return;}
         if (ctrl && shift && event->key() == Qt::Key_C) { copy(); event->accept(); return; }
         if (ctrl && shift && event->key() == Qt::Key_V) { paste(); event->accept(); return; }
         if (shift && event->key() == Qt::Key_Insert) { paste(QApplication::clipboard()->supportsSelection() ? QClipboard::Selection : QClipboard::Clipboard); event->accept(); return; }
-        if (shift && !ctrl && !alt && (event->key() == Qt::Key_PageUp || event->key() == Qt::Key_PageDown)) {
+        if (shift && !alt && (event->key() == Qt::Key_PageUp || event->key() == Qt::Key_PageDown)) {
             if (session_) {
                 const int delta = std::max(1, static_cast<int>(meta_.rows) - 1);
                 myterm_scroll(session_.get(), event->key() == Qt::Key_PageUp ? delta : -delta);
@@ -709,11 +755,11 @@ private:
         return index >= first && index <= last;
     }
     QColor effectiveFg(size_t index) const {
-        if (selected(index)) return QColor(250, 250, 250);
+        if (selected(index)) return QColor(255, 255, 255);
         return rgb(cells_[index].fg);
     }
     QColor effectiveBg(size_t index) const {
-        if (selected(index)) return QColor(50, 96, 153);
+        if (selected(index)) return QColor(48, 48, 57);
         return rgb(cells_[index].bg);
     }
     void clearSelection() {
@@ -887,12 +933,13 @@ private:
     }
 
     Session session_;
+    std::unique_ptr<QTemporaryDir> attachmentDir_;
     QSocketNotifier *notifier_ = nullptr;
     QString error_;
     std::shared_ptr<const FontSet> fontSet_;
     std::function<void()> zoomCallback_;
     QColor defaultBg_ = QColor::fromRgba(background);
-    int fontSize_ = 11;
+    int fontSize_ = 13;
     QString run_, glyph_;
     MytermSnapshot meta_{};
     std::vector<MytermCell> cells_;
@@ -916,14 +963,22 @@ public:
         tabs_->setDocumentMode(true);
         tabs_->setTabsClosable(true);
         tabs_->setMovable(true);
-        tabs_->setTabBarAutoHide(true);
+        tabs_->setTabBarAutoHide(false);
+        tabs_->tabBar()->hide();
+        tabs_->setStyleSheet("QTabWidget::pane { border:0; background:black; } QTabBar::tab { background:#101010; color:white; padding:5px 12px; } QTabBar::tab:selected { background:#303039; } QSplitter::handle { background:#303039; }");
         setCentralWidget(tabs_);
         connect(tabs_, &QTabWidget::tabCloseRequested, this, [this](int index) { closeTab(index); });
         connect(tabs_, &QTabWidget::currentChanged, this, [this](int) {
             restoreAllPanes();
             focusCurrent();
         });
-        newTabAction_ = shortcut(QStringLiteral("New tab"), QKeySequence(QStringLiteral("Ctrl+Shift+T")), [this] { newTab(); });
+        newTabAction_ = shortcut(QStringLiteral("New tab"), QKeySequence(QStringLiteral("Ctrl+Shift+T")), [this] { newTab(1, true); });
+        shortcut("Toggle tab bar", QKeySequence("Ctrl+Shift+Space"), [this] { tabBarShown_=!tabBarShown_; tabs_->tabBar()->setVisible(tabBarShown_); });
+        shortcut("Close tab", QKeySequence("Ctrl+Shift+Q"), [this] {closeTab(tabs_->currentIndex());});
+        shortcut("New OS window", QKeySequence("Ctrl+Shift+N"), [this] { QProcess::startDetached(QCoreApplication::applicationFilePath(), {}); });
+        shortcut("Tab title", QKeySequence("Ctrl+Alt+Shift+T"), [this] {bool ok=false; auto title=QInputDialog::getText(this,"Tab title","Title",QLineEdit::Normal,tabs_->tabText(tabs_->currentIndex()),&ok); if(ok)tabs_->setTabText(tabs_->currentIndex(),title);});
+        shortcut("Move tab right", QKeySequence("Ctrl+Shift+."), [this] {int i=tabs_->currentIndex();if(i+1<tabs_->count())tabs_->tabBar()->moveTab(i,i+1);});
+        shortcut("Move tab left", QKeySequence("Ctrl+Shift+,"), [this] {int i=tabs_->currentIndex();if(i>0)tabs_->tabBar()->moveTab(i,i-1);});
         closeAction_ = shortcut(QStringLiteral("Close pane / tab"), QKeySequence(QStringLiteral("Ctrl+Shift+W")), [this] { closePane(); });
         hSplitAction_ = shortcut(QStringLiteral("Split horizontally"), QKeySequence(QStringLiteral("Ctrl+Shift+E")), [this] { split(Qt::Horizontal); });
         vSplitAction_ = shortcut(QStringLiteral("Split vertically"), QKeySequence(QStringLiteral("Ctrl+Shift+O")), [this] { split(Qt::Vertical); });
@@ -933,10 +988,21 @@ public:
         shortcut(QStringLiteral("Previous tab"), QKeySequence(QStringLiteral("Ctrl+PageUp")), [this] {
             if (tabs_->count()) tabs_->setCurrentIndex((tabs_->currentIndex() + tabs_->count() - 1) % tabs_->count());
         });
-        shortcut(QStringLiteral("Next pane"), QKeySequence(QStringLiteral("Ctrl+Shift+Right")), [this] { cyclePane(); });
+        shortcut("Next tab (Kitty)", QKeySequence("Ctrl+Shift+Right"), [this] { if(tabs_->count())tabs_->setCurrentIndex((tabs_->currentIndex()+1)%tabs_->count());});
+        shortcut("Previous tab (Kitty)", QKeySequence("Ctrl+Shift+Left"), [this] { if(tabs_->count())tabs_->setCurrentIndex((tabs_->currentIndex()+tabs_->count()-1)%tabs_->count());});
+        shortcut("Next tab (Ctrl+Tab)", QKeySequence("Ctrl+Tab"), [this] {if(tabs_->count())tabs_->setCurrentIndex((tabs_->currentIndex()+1)%tabs_->count());});
+        shortcut("Previous tab (Ctrl+Shift+Tab)", QKeySequence("Ctrl+Shift+Tab"), [this] {if(tabs_->count())tabs_->setCurrentIndex((tabs_->currentIndex()+tabs_->count()-1)%tabs_->count());});
+        shortcut("Next pane", QKeySequence("Ctrl+Shift+]"), [this] {cyclePane(1);});
+        shortcut("Previous pane", QKeySequence("Ctrl+Shift+["), [this] {cyclePane(-1);});
+        for(int i=0;i<10;++i) shortcut("Focus pane",QKeySequence(QString("Ctrl+Shift+%1").arg((i+1)%10)),[this,i]{restoreAllPanes();auto views=currentViews();if(i<views.size())views[i]->setFocus();});
+        shortcut("Next layout",QKeySequence("Ctrl+Shift+L"),[this]{toggleZoom();});
         zoomAction_ = shortcut(QStringLiteral("Show all panes / focus pane"), QKeySequence(QStringLiteral("Ctrl+Space")), [this] { toggleZoom(); });
         zoomAction_->setAutoRepeat(false);
         shortcut(QStringLiteral("Split pane"), QKeySequence(QStringLiteral("Ctrl+Shift+Return")), [this] { split(Qt::Horizontal); });
+        shortcut("Increase font size",QKeySequence("Ctrl+Shift+="),[this]{changeAllFonts(2);});
+        shortcut("Increase font size (+)",QKeySequence("Ctrl+Shift++"),[this]{changeAllFonts(2);});
+        shortcut("Decrease font size",QKeySequence("Ctrl+Shift+-"),[this]{changeAllFonts(-2);});
+        shortcut("Reset font size",QKeySequence("Ctrl+Shift+Backspace"),[this]{changeAllFonts(0);});
         newTab(initialPanes);
         resize(initialSize);
         if (focused && initialPanes > 1) QTimer::singleShot(0, this, [this] { toggleZoom(); });
@@ -947,6 +1013,38 @@ public:
         auto focused = dynamic_cast<TerminalView *>(QApplication::focusWidget());
         if (focused && views.contains(focused)) return focused;
         return views.isEmpty() ? nullptr : views.front();
+    }
+
+    bool verifyKittyBindings(bool dispatchKeyEvents) {
+        auto *original = activeView(); if(!original) return false;
+        const int before=tabs_->count(), index=tabs_->currentIndex();
+        const auto key=[&](TerminalView *target, int k, Qt::KeyboardModifiers mods) {
+            if(!dispatchKeyEvents) {
+                // Isolated Wayland kiosks may have no input seat. Validate the
+                // registered shortcut and dispatch its action directly there.
+                const QKeySequence shortcut(QKeyCombination(mods,Qt::Key(k)));
+                for (auto *action:actions()) if(action->shortcut()==shortcut) { action->trigger(); return; }
+                return;
+            }
+            QPointer<TerminalView> guard(target);
+            QKeyEvent event(QEvent::KeyPress,k,mods); QApplication::sendEvent(target,&event);
+            if(guard){ QKeyEvent release(QEvent::KeyRelease,k,mods); QApplication::sendEvent(guard,&release); }
+        };
+        const auto mod=Qt::ControlModifier|Qt::ShiftModifier;
+        if(tabs_->tabBar()->isVisible()) {fprintf(stderr,"tab bar initially visible\n");return false;}
+        key(original,Qt::Key_Space,mod);
+        if(!tabs_->tabBar()->isVisible()) {fprintf(stderr,"tab bar toggle failed\n");return false;}
+        key(original,Qt::Key_Space,mod);
+        if(tabs_->tabBar()->isVisible()) {fprintf(stderr,"tab bar hide failed\n");return false;}
+        key(original,Qt::Key_T,mod);
+        if(tabs_->count()!=before+1 || tabs_->currentIndex()!=index+1 || tabs_->tabBar()->isVisible()) {fprintf(stderr,"new tab failed count=%d index=%d visible=%d\n",tabs_->count(),tabs_->currentIndex(),int(tabs_->tabBar()->isVisible()));return false;}
+        auto *added=activeView(); if(!added || added==original) return false;
+        key(added,Qt::Key_Left,mod);
+        if(tabs_->currentIndex()!=index) {fprintf(stderr,"previous tab failed\n");return false;}
+        key(activeView(),Qt::Key_Right,mod);
+        if(tabs_->currentIndex()!=index+1) {fprintf(stderr,"next tab failed\n");return false;}
+        key(added,Qt::Key_Q,mod);
+        return tabs_->count()==before && tabs_->currentIndex()==index;
     }
 
     bool verifyZoom() {
@@ -995,8 +1093,8 @@ private:
         return result;
     }
 
-    TerminalView *makeView(QWidget *parent) {
-        auto *view = new TerminalView(cwd_, shell_, history_, fontSize_, parent);
+    TerminalView *makeView(QWidget *parent, const QByteArray &dir = {}) {
+        auto *view = new TerminalView(dir.isEmpty()?cwd_:dir, shell_, history_, fontSize_, parent);
         view->setZoomCallback([this] {toggleZoom();});
         view->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(view, &QWidget::customContextMenuRequested, this, [this, view](const QPoint &pos) {
@@ -1016,14 +1114,16 @@ private:
         return view;
     }
 
-    void newTab(unsigned panes = 1) {
+    void newTab(unsigned panes = 1, bool inherit = false) {
+        const auto dir = inherit && activeView() ? activeView()->currentDirectory() : QByteArray();
+        const int neighbor = tabs_->currentIndex()+1;
         restoreAllPanes();
         if (tabs_->count() >= 16 || totalViews() + panes > 32) { QApplication::beep(); return; }
         auto *root = new QSplitter(Qt::Horizontal, tabs_);
         root->setChildrenCollapsible(false);
         TerminalView *view = nullptr;
         if (panes == 1) {
-            view = makeView(root);
+            view = makeView(root, dir);
             root->addWidget(view);
         } else {
             unsigned cols = 1;
@@ -1042,7 +1142,8 @@ private:
             }
             root->setSizes(QList<int>(root->count(), 1));
         }
-        const int index = tabs_->addTab(root, QStringLiteral("Terminal %1").arg(++nextTab_));
+        const int index = tabs_->insertTab(inherit ? neighbor : tabs_->count(), root, QStringLiteral("Terminal %1").arg(++nextTab_));
+        tabs_->tabBar()->setVisible(tabBarShown_);
         tabs_->setCurrentIndex(index);
         view->setFocus();
     }
@@ -1051,13 +1152,13 @@ private:
         if (auto *view = activeView()) view->setFocus();
     }
 
-    void cyclePane() {
+    void cyclePane(int offset) {
         restoreAllPanes();
         auto views = currentViews();
         if (views.isEmpty()) return;
         auto *active = activeView();
         auto index = views.indexOf(active);
-        views[(index + 1) % views.size()]->setFocus();
+        views[(index + offset + views.size()) % views.size()]->setFocus();
     }
 
     void split(Qt::Orientation orientation) {
@@ -1093,7 +1194,7 @@ private:
         if (index < 0 || index >= tabs_->count()) return;
         auto *page = tabs_->widget(index);
         tabs_->removeTab(index);
-        delete page;  // Rust owner closes/reaps each shell immediately.
+        page->deleteLater(); // Avoid deleting a shortcut event receiver mid-dispatch.
         if (!tabs_->count()) close();
         else focusCurrent();
     }
@@ -1105,7 +1206,7 @@ private:
         if (currentViews().size() <= 1) { closeTab(tabs_->currentIndex()); return; }
         auto *parent = qobject_cast<QSplitter *>(view->parentWidget());
         if (!parent) return;
-        delete view;
+        view->hide(); view->setParent(this); view->deleteLater();
         // Collapse redundant nested splitters so repeated edits don't leave
         // empty containers or a growing widget hierarchy.
         while (parent && parent != tabs_->currentWidget() && parent->count() <= 1) {
@@ -1124,6 +1225,10 @@ private:
         focusCurrent();
     }
 
+    void changeAllFonts(int step) {
+        fontSize_=unsigned(std::clamp(step ? int(fontSize_)+step : 13,7,30));
+        for(int i=0;i<tabs_->count();++i){ QList<TerminalView*> views;collect(tabs_->widget(i),views);for(auto *view:views)view->setFontPoints(int(fontSize_)); }
+    }
     unsigned totalViews() const {
         unsigned count = 0;
         for (int i = 0; i < tabs_->count(); ++i) {
@@ -1190,12 +1295,22 @@ private:
     QByteArray cwd_, shell_;
     unsigned history_, fontSize_;
     unsigned nextTab_ = 0;
+    bool tabBarShown_ = false;
 };
 
 } // namespace
 
 int main(int argc, char **argv) {
+    if (QByteArray(argv[0]).split('/').last()=="myterm-test") {
+        if(argc==1) return myterm_protocol_test(0);
+        if(argc==2 && QByteArray(argv[1])=="--visual") return myterm_protocol_test(1);
+        fprintf(argc==2 && QByteArray(argv[1])=="--help"?stdout:stderr,"Usage: myterm-test [--visual]\nRun automatic protocol assertions, or print a live terminal gallery.\n");
+        return argc==2 && QByteArray(argv[1])=="--help"?0:2;
+    }
+    if (argc == 2 && QByteArray(argv[1]) == "--protocol-test") return myterm_protocol_test(0);
+    if (argc == 2 && QByteArray(argv[1]) == "--emit-test") return myterm_protocol_test(1);
     QApplication app(argc, argv);
+    QPalette palette=app.palette(); palette.setColor(QPalette::Window,Qt::black); palette.setColor(QPalette::Base,Qt::black); palette.setColor(QPalette::Text,Qt::white); palette.setColor(QPalette::WindowText,Qt::white); app.setPalette(palette);
     QCoreApplication::setApplicationName(QStringLiteral("myterm"));
 #ifdef MYTERM_BUILD_VERSION
     QCoreApplication::setApplicationVersion(QStringLiteral(MYTERM_BUILD_VERSION));
@@ -1215,8 +1330,10 @@ int main(int argc, char **argv) {
     QCommandLineOption focused(QStringLiteral("focused"), QStringLiteral("Start with the focused pane expanded"));
     QCommandLineOption allPanes(QStringLiteral("all-panes"), QStringLiteral("Show all panes initially (default)"));
     QCommandLineOption size(QStringLiteral("size"), QStringLiteral("Initial logical window size WIDTHxHEIGHT"), QStringLiteral("size"), QStringLiteral("900x600"));
-    QCommandLineOption fontSize(QStringLiteral("font-size"), QStringLiteral("Terminal point size (7..30)"), QStringLiteral("points"), QStringLiteral("11"));
-    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize});
+    QCommandLineOption fontSize(QStringLiteral("font-size"), QStringLiteral("Terminal point size (7..30)"), QStringLiteral("points"), QStringLiteral("13"));
+    QCommandLineOption protocolTest("protocol-test","Run deterministic VT and image protocol assertions without a display");
+    QCommandLineOption emitTest("emit-test","Display a color/Unicode/Kitty PNG gallery in the current terminal");
+    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest});
     parser.process(app);
     bool ok = false;
     uint lines = parser.value(history).toUInt(&ok);
@@ -1242,6 +1359,11 @@ int main(int argc, char **argv) {
                   paneCount, parser.isSet(focused), QSize(width, height), points);
     window.show();
     if (testing) {
+        window.activateWindow();
+        QElapsedTimer activation; activation.start();
+        while(!window.isActiveWindow() && activation.elapsed()<200) {app.processEvents(); QThread::msleep(5);}
+        app.processEvents();
+        if (!window.verifyKittyBindings(window.isActiveWindow())) { qCritical("MyTerm Kitty tab bindings self-test failed"); return 1; }
         if (!window.verifyZoom()) { qCritical("MyTerm pane zoom/restore self-test failed"); return 1; }
         auto *view = window.activeView();
         if (!view || !view->ready()) { qCritical("MyTerm self-test could not create shell"); return 1; }
@@ -1249,8 +1371,11 @@ int main(int argc, char **argv) {
         // split the sentinel in the command so PTY echo cannot satisfy it.
         QByteArray pixels;
         for (int n = 0; n < 4; ++n) pixels.append("\x11\xe7\x49\xff", 4);
-        const QString cmd = QStringLiteral("printf '\\033[31m%s%s\\033[0m\\n' MYTERM_UI_ PASS; printf '\\033_Ga=T,f=32,s=2,v=2,c=1,r=1,q=2;%s\\033\\\\' '%1'")
-            .arg(QString::fromLatin1(pixels.toBase64()));
+        QImage fixture(2,2,QImage::Format_RGBA8888); fixture.fill(QColor(111,39,219));
+        QByteArray png; QBuffer buffer(&png); buffer.open(QIODevice::WriteOnly);
+        if(!fixture.save(&buffer,"PNG")) return 1;
+        const QString cmd = QStringLiteral("printf '\\033[31m%s%s\\033[0m\\n' MYTERM_UI_ PASS; printf '\\033_Ga=T,f=32,s=2,v=2,c=1,r=1,q=2;%s\\033\\\\' '%1'; printf '\\033_Ga=T,f=100,c=1,r=1,q=2;%s\\033\\\\' '%2'")
+            .arg(QString::fromLatin1(pixels.toBase64()),QString::fromLatin1(png.toBase64()));
         QTimer::singleShot(50, view, [view, cmd] {
             QKeyEvent text(QEvent::KeyPress, 0, Qt::NoModifier, cmd);
             QApplication::sendEvent(view, &text);
@@ -1263,7 +1388,7 @@ int main(int argc, char **argv) {
             if (view->visibleColoredMarker(QStringView(u"MYTERM_UI_PASS")) && view->visibleGraphicsMarker()) {
                 timer->stop();
                 view->repaint();
-                qInfo("MyTerm graphical/PTY smoke test PASS (colored cells and rendered Kitty RGBA pixel)");
+                qInfo("MyTerm graphical/PTY smoke test PASS (colored cells, pure black and rendered Kitty RGBA/PNG pixels)");
                 QCoreApplication::exit(0);
             }
         });
