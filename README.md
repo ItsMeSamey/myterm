@@ -14,7 +14,10 @@ pure black, white text, the same 16 ANSI colors, JetBrains Mono 12pt
 (Ghostty’s Linux default; system monospace fallback), compact 93% glyph
 width, and no external Python kitten.
 
-- Ctrl+Space: toggle the focused pane and all panes of the current group.
+- Ctrl+Space: show a Ghostty-style live overview of every pane across all
+  groups. Click a preview or navigate with arrows then Enter to select and
+  focus a pane. Ctrl+Space or Escape returns to the previous view. No tab
+  bar, screenshot cache, or extra native surfaces.
 - Groups have no tab bar or tab widgets; use Ctrl+Tab / Ctrl+Shift+Tab to cycle.
 - Ctrl+Shift+T: new neighboring group/tab in the active shell's directory;
   Ctrl+Shift+Q: close tab; Ctrl+Shift+W: close pane.
@@ -96,7 +99,11 @@ Arch package recipe is in `PKGBUILD`.
   is still MyTerm. Multipart OSC 99, response/action reporting, and icon
   protocol negotiation are not advertised.
 - Text selection damages only changed rows and copies Unicode without a
-  temporary string per cell.
+  temporary string per cell. The overview draws directly into the same
+  window buffer, reusing one cell scratch vector and freeing it on close.
+- The terminal uses its own minimal Fusion/black style rather than loading
+  the system GTK3 platform theme. PTY children retain the original desktop
+  environment. Set `MYTERM_DESKTOP_THEME=1` before launch to opt out.
 
 ## Verification
 
