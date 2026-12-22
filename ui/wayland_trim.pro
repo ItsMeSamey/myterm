@@ -1,0 +1,10 @@
+QT += widgets gui-private waylandclient-private
+CONFIG += c++17 release plugin
+CONFIG -= debug
+TEMPLATE = lib
+TARGET = myterm-wayland-trim
+DESTDIR = $$OUT_PWD/..
+SOURCES += $$PWD/wayland_trim.cpp
+LIBS += -lwayland-client
+QMAKE_CXXFLAGS_RELEASE += -ffunction-sections -fdata-sections
+QMAKE_LFLAGS_RELEASE += -Wl,--gc-sections

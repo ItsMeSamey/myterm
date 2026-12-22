@@ -38,6 +38,7 @@ typedef struct MytermSnapshot {
  uint32_t history_size, display_offset;
  uint32_t exited;        /* 1 after child exit, 0 running */
  uint32_t exit_code;     /* 0xffffffff if unavailable */
+ uint32_t has_images;    /* avoid accessing graphics on ordinary text frames */
 } MytermSnapshot;
 /* Null cwd/shell uses inherited cwd and user's shell. 2..512 cols, 1..256 rows;
    history is capped by core. Null on error; inspect myterm_last_error(). */
@@ -48,6 +49,11 @@ void myterm_free(MytermSession *session);
 size_t myterm_cwd(MytermSession *, uint8_t *out, size_t capacity);
 uint32_t myterm_foreground_codex(MytermSession *);
 int myterm_protocol_test(int visual);
+typedef struct MytermNotice {
+ uint32_t kind, title_len, body_len;
+ uint8_t title[256], body[2048];
+} MytermNotice;
+int myterm_take_notification(MytermSession *, MytermNotice *);
 int myterm_fd(MytermSession *session); /* readable after model changes; not owned */
 void myterm_drain(MytermSession *session);
 /* Returns 1 when accepted, 0 if bounded queue full/stopped. */

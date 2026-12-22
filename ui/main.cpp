@@ -1,5 +1,6 @@
 #include "myterm.h"
 #include "keys.hpp"
+#include "wayland_trim.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -25,15 +26,21 @@
 #include <QScrollBar>
 #include <QSocketNotifier>
 #include <QSplitter>
-#include <QTabWidget>
-#include <QTabBar>
+#include <QStackedWidget>
+#include <QWindow>
+#include <QRegion>
+#include <QDBusConnection>
+#include <QDBusPendingCall>
+#include <QDBusVirtualObject>
+#include <QDBusMessage>
+#include <QVariantMap>
+#include <QFontInfo>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QMimeData>
 #include <QDir>
 #include <QProcess>
-#include <QInputDialog>
-#include <QLineEdit>
+
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QThread>
@@ -42,6 +49,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <functional>
 #include <limits>
 #include <cmath>
@@ -81,7 +89,11 @@ std::shared_ptr<const FontSet> sharedFonts(int points, const QPaintDevice *devic
     normal.setStyleHint(QFont::Monospace);
     normal.setFixedPitch(true);
     normal.setKerning(false);
+    // Ghostty's Linux default is 12pt. Match its widest visible ASCII
+    // advance and line-height rounding. Stretch the glyph itself, not only
+    // its advance, for the workstation's compact 93% Kitty preference.
     normal.setPointSize(points);
+    normal.setStretch(93);
     const QString key = normal.key() + QStringLiteral("|%1/%2/%3")
         .arg(device->logicalDpiX()).arg(device->logicalDpiY()).arg(device->devicePixelRatioF(), 0, 'g', 10);
     pruneFontSets();
@@ -89,10 +101,12 @@ std::shared_ptr<const FontSet> sharedFonts(int points, const QPaintDevice *devic
     if (auto existing = cache.value(key).lock()) return existing;
     auto set = std::make_shared<FontSet>();
     set->normal = normal;
-    const QFontMetrics metrics(normal, device);
-    set->cellWidth = std::max(1, qRound(metrics.horizontalAdvance(QLatin1Char('M')) * 0.93));
-    set->cellHeight = std::max(1, qRound(metrics.height() * 0.93));
-    set->baseline = (set->cellHeight - metrics.height()) / 2 + metrics.ascent();
+    const QFontMetricsF metrics(normal, device);
+    qreal maxAdvance=0;
+    for(int ch=32;ch<127;++ch)maxAdvance=std::max(maxAdvance,metrics.horizontalAdvance(QChar(ch)));
+    set->cellWidth=std::max(1,qRound(maxAdvance));
+    set->cellHeight=std::max(1,qRound(metrics.ascent()+metrics.descent()+metrics.leading()));
+    set->baseline=qRound(metrics.ascent()+metrics.leading()/2+(set->cellHeight-metrics.height()-metrics.leading())/2);
     for (int i = 0; i < 4; ++i) {
         QFont &font = set->styles[i];
         font = normal;
@@ -136,6 +150,7 @@ public:
                 // Drain the edge even for hidden panes. Hidden panes retain the
                 // terminal model/PTY, but allocate no UI grid.
                 myterm_drain(session_.get());
+                dispatchNotices();
                 if (isVisible()) { resizeModel(); refresh(); }
             });
         } else {
@@ -153,12 +168,81 @@ public:
     bool ready() const { return session_ != nullptr && error_.isEmpty(); }
     bool exited() const { return meta_.exited != 0; }
     const FontSet *fontIdentity() const {return fontSet_.get();}
+    void reportFont() const {if(fontSet_)fprintf(stderr,"MyTerm font %s %dpt, grid %dx%d, DPI %d\n",QFontInfo(fontSet_->normal).family().toUtf8().constData(),fontSize_,cellWidth_,cellHeight_,logicalDpiY());}
     void setZoomCallback(std::function<void()> cb) {zoomCallback_=std::move(cb);}
+    void setGroupCallback(std::function<void(int)> cb){groupCallback_=std::move(cb);}
+    void dispatchNotices() {
+        MytermNotice notice{};
+        while(session_ && myterm_take_notification(session_.get(), &notice)) {
+            if(notice.kind==2 && !myterm_foreground_codex(session_.get())) continue;
+            QString title=QString::fromUtf8(reinterpret_cast<const char*>(notice.title),notice.title_len);
+            QString body=QString::fromUtf8(reinterpret_cast<const char*>(notice.body),notice.body_len);
+            if(notice.kind==2){title="Codex";body="Codex needs attention.";}
+            if(title.isEmpty())title="MyTerm";
+            QDBusMessage message=QDBusMessage::createMethodCall("org.freedesktop.Notifications","/org/freedesktop/Notifications","org.freedesktop.Notifications","Notify");
+            message.setArguments({QString("MyTerm"),QVariant::fromValue(quint32(0)),QString("myterm"),title.toHtmlEscaped(),body.toHtmlEscaped(),QStringList{},QVariantMap{{"desktop-entry",QString("myterm")}},int(-1)});
+            QDBusConnection::sessionBus().asyncCall(message);
+        }
+    }
+    void setDamageCallback(std::function<void(const QRegion &)> cb) {damageCallback_=std::move(cb);}
+    void schedulePaint(const QRegion &damage) {
+        if(damage.isEmpty())return;
+        if(damageCallback_)damageCallback_(damage);else update(damage);
+    }
+    void schedulePaint() {schedulePaint(QRegion(rect()));}
     QByteArray currentDirectory() const {
         QByteArray path(4096, Qt::Uninitialized);
         size_t len = myterm_cwd(session_.get(), reinterpret_cast<uint8_t *>(path.data()), size_t(path.size()));
         if (!len || len > size_t(path.size())) return {};
         path.resize(qsizetype(len)); return path;
+    }
+    bool verifySelectionMarker(QStringView marker) {
+        if(!meta_.cols || marker.isEmpty())return false;
+        const size_t n=size_t(marker.size());
+        for(size_t start=0;start+n<=cells_.size();++start) {
+            if(start/meta_.cols!=(start+n-1)/meta_.cols)continue;
+            bool match=true;
+            for(size_t i=0;i<n;++i)if(cells_[start+i].ch!=marker[qsizetype(i)].unicode()){match=false;break;}
+            if(!match)continue;
+            const auto point=[this](size_t index){return QPointF((index%meta_.cols)*cellWidth_+cellWidth_/2,(index/meta_.cols)*cellHeight_+cellHeight_/2);};
+            const auto a=point(start),b=point(start+n-1);
+            QMouseEvent press(QEvent::MouseButtonPress,a,mapToGlobal(a.toPoint()),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&press);
+            QMouseEvent move(QEvent::MouseMove,b,mapToGlobal(b.toPoint()),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&move);
+            QMouseEvent release(QEvent::MouseButtonRelease,b,mapToGlobal(b.toPoint()),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&release);
+            const bool exact=selectionActive_ && selectionRange()==std::make_pair(start,start+n-1);
+            if(exact && QGuiApplication::platformName()=="offscreen"){
+                copy();
+                if(QApplication::clipboard()->text()!=marker){clearSelection();return false;}
+            }
+            clearSelection();schedulePaint();return exact;
+        }
+        return false;
+    }
+    bool verifySelectionPerformance() {
+        if(!meta_.rows || !meta_.cols || cells_.empty())return false;
+        const int steps=std::min<int>(60,meta_.rows-1);
+        if(steps<4)return false;
+        std::vector<qint64> full,partial;
+        auto run=[&](bool fullPaint,std::vector<qint64> &times) {
+            selectionActive_=true;selecting_=true;selectionAnchor_=selectionEnd_=0;
+            repaint();
+            for(int row=1;row<=steps;++row) {
+                QElapsedTimer timer;timer.start();
+                const size_t next=size_t(row)*meta_.cols+meta_.cols/2;
+                const std::pair<size_t,size_t> changed=std::minmax(selectionEnd_,next);
+                selectionEnd_=next;
+                if(fullPaint)repaint();else repaint(rangeRows(changed));
+                times.push_back(timer.nsecsElapsed());
+            }
+            clearSelection();repaint();
+        };
+        run(true,full);run(false,partial);
+        const auto quantile=[](std::vector<qint64> v,double q) {std::sort(v.begin(),v.end());return v[size_t(q*(v.size()-1))]/1e6;};
+        fprintf(stderr,"MyTerm selection raster benchmark moves=%d full_p50=%.3fms full_p95=%.3fms partial_p50=%.3fms partial_p95=%.3fms\n",steps,quantile(full,.5),quantile(full,.95),quantile(partial,.5),quantile(partial,.95));
+        return true;
     }
     bool pasteForCodex() {
         if (!session_ || !myterm_foreground_codex(session_.get())) return false;
@@ -258,6 +342,7 @@ public:
         if (!selectionActive_ || !meta_.cols || cells_.empty()) return;
         const auto [first, last] = selectionRange();
         QString result;
+        result.reserve(qsizetype(std::min(last-first+1,cells_.size())));
         for (size_t index = first; index <= last && index < cells_.size(); ++index) {
             const MytermCell &cell = cells_[index];
             if (!(cell.flags & MYTERM_SPACER)) appendCell(result, cell);
@@ -299,7 +384,7 @@ public:
         updateMetrics();
         updateGeometry();
         resizeModel();
-        update();
+        schedulePaint();
     }
 
 protected:
@@ -437,7 +522,7 @@ protected:
     void focusInEvent(QFocusEvent *event) override {
         QWidget::focusInEvent(event);
         if (meta_.mode & MYTERM_FOCUS_REPORT) sendInput("\x1b[I", false);
-        update();
+        schedulePaint();
     }
 
     void focusOutEvent(QFocusEvent *event) override {
@@ -446,7 +531,7 @@ protected:
         keysReported.reset();keysDown.reset();
         if (meta_.mode & MYTERM_FOCUS_REPORT) sendInput("\x1b[O", false);
         QWidget::focusOutEvent(event);
-        update();
+        schedulePaint();
     }
 
     bool focusNextPrevChild(bool) override { return false; }
@@ -456,6 +541,10 @@ protected:
         const bool ctrl = mods.testFlag(Qt::ControlModifier);
         const bool shift = mods.testFlag(Qt::ShiftModifier);
         const bool alt = mods.testFlag(Qt::AltModifier);
+        if(ctrl && !alt && !mods.testFlag(Qt::MetaModifier) && (event->key()==Qt::Key_Tab || event->key()==Qt::Key_Backtab) && groupCallback_) {
+            if(!event->isAutoRepeat())groupCallback_(shift || event->key()==Qt::Key_Backtab ? -1 : 1);
+            event->accept(); return;
+        }
         if (ctrl && !shift && !alt && !mods.testFlag(Qt::MetaModifier) && event->key()==Qt::Key_Space && zoomCallback_) {
             if (!event->isAutoRepeat()) zoomCallback_();
             event->accept(); return;
@@ -484,13 +573,13 @@ protected:
         const auto k=termKey(event,keysDown,false);
         if(session_ && (k.key||!k.text.isEmpty())){
             const int rc=myterm_key(session_.get(),event->isAutoRepeat()?2:1,k.key,k.mods,k.consumed,k.base,reinterpret_cast<const uint8_t*>(k.text.constData()),size_t(k.text.size()));
-            if(rc>=0){if(rc>0){if(k.key&&k.key<176){keysDown.set(k.key);keyBases[k.key]=k.base;if(rc==2)keysReported.set(k.key);}clearSelection();update();} else QApplication::beep();event->accept();return;}
+            if(rc>=0){if(rc>0){if(k.key&&k.key<176){keysDown.set(k.key);keyBases[k.key]=k.base;if(rc==2)keysReported.set(k.key);}clearSelection();schedulePaint();} else QApplication::beep();event->accept();return;}
             if(myterm_kitty_keyboard_flags(session_.get())){event->accept();return;}
         }
         const QByteArray bytes = encodeKey(event);
         if (!bytes.isEmpty()) {
             clearSelection();
-            update();
+            schedulePaint();
             sendInput(bytes);
             event->accept();
         } else {
@@ -535,10 +624,13 @@ protected:
             event->accept(); return;
         }
         if (event->button() == Qt::LeftButton && !cells_.empty()) {
+            const auto previous = selectionActive_ ? std::optional(selectionRange()) : std::nullopt;
             selectionAnchor_ = selectionEnd_ = indexAt(event->position());
             selectionActive_ = true;
             selecting_ = true;
-            update();
+            QRegion damage=rangeRows(selectionRange());
+            if(previous)damage+=rangeRows(*previous);
+            schedulePaint(damage);
             event->accept(); return;
         }
         QWidget::mousePressEvent(event);
@@ -552,8 +644,8 @@ protected:
             event->accept(); return;
         }
         if (selecting_ && event->buttons().testFlag(Qt::LeftButton)) {
-            selectionEnd_ = indexAt(event->position());
-            update(); event->accept(); return;
+            moveSelection(indexAt(event->position()));
+            event->accept(); return;
         }
         QWidget::mouseMoveEvent(event);
     }
@@ -569,8 +661,7 @@ protected:
         }
         if (event->button() == Qt::LeftButton && selecting_) {
             selecting_ = false;
-            selectionEnd_ = indexAt(event->position());
-            update();
+            moveSelection(indexAt(event->position()));
             event->accept(); return;
         }
         QWidget::mouseReleaseEvent(event);
@@ -677,7 +768,7 @@ private:
     }
 
     void drawImages(QPainter &painter, uint32_t layer) const {
-        if (!session_ || !meta_.cols || !meta_.rows) return;
+        if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return;
         const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
         painter.save();
         painter.setClipRect(grid, Qt::IntersectClip);
@@ -728,17 +819,18 @@ private:
         for (const auto &cell : cells_) {
             if (cell.flags & MYTERM_DEFAULT_BG) { defaultBg_ = rgb(cell.bg); break; }
         }
-        update();
+        schedulePaint();
     }
 
     static void appendCell(QString &target, const MytermCell &cell) {
-        const char32_t scalars[3] = {
-            static_cast<char32_t>(cell.ch ? cell.ch : ' '),
-            static_cast<char32_t>(cell.combining[0]),
-            static_cast<char32_t>(cell.combining[1])
+        // No temporary QString per cell, including UTF-16 surrogate pairs.
+        const auto appendScalar=[&target](uint32_t cp) {
+            if(cp<=0xffff)target.append(QChar(ushort(cp)));
+            else if(cp<=0x10ffff){target.append(QChar::highSurrogate(cp));target.append(QChar::lowSurrogate(cp));}
+            else target.append(QChar::ReplacementCharacter);
         };
-        const qsizetype len = scalars[2] ? 3 : scalars[1] ? 2 : 1;
-        target.append(QString::fromUcs4(scalars, len));
+        appendScalar(cell.ch?cell.ch:' ');
+        for(auto cp:cell.combining)if(cp)appendScalar(cp);
     }
 
     static bool asciiCell(const MytermCell &cell) {
@@ -761,6 +853,19 @@ private:
     QColor effectiveBg(size_t index) const {
         if (selected(index)) return QColor(48, 48, 57);
         return rgb(cells_[index].bg);
+    }
+    QRegion rangeRows(std::pair<size_t,size_t> range) const {
+        if(!meta_.cols)return {};
+        const int first=int(range.first/meta_.cols),last=int(range.second/meta_.cols);
+        return QRegion(QRect(0,margin+first*cellHeight_,width(),(last-first+1)*cellHeight_));
+    }
+    void moveSelection(size_t end) {
+        if(end==selectionEnd_)return;
+        // Only rows whose selection state can change: the moving endpoint
+        // and intervening rows. No viewport-wide repaint or copy.
+        const std::pair<size_t,size_t> changed=std::minmax(selectionEnd_,end);
+        selectionEnd_=end;
+        schedulePaint(rangeRows(changed));
     }
     void clearSelection() {
         selectionActive_ = false; selecting_ = false;
@@ -932,14 +1037,16 @@ private:
         return bytes;
     }
 
+    std::function<void(const QRegion &)> damageCallback_;
     Session session_;
     std::unique_ptr<QTemporaryDir> attachmentDir_;
     QSocketNotifier *notifier_ = nullptr;
     QString error_;
     std::shared_ptr<const FontSet> fontSet_;
     std::function<void()> zoomCallback_;
+    std::function<void(int)> groupCallback_;
     QColor defaultBg_ = QColor::fromRgba(background);
-    int fontSize_ = 13;
+    int fontSize_ = 12;
     QString run_, glyph_;
     MytermSnapshot meta_{};
     std::vector<MytermCell> cells_;
@@ -953,52 +1060,64 @@ private:
     size_t selectionAnchor_ = 0, selectionEnd_ = 0;
 };
 
+class TestNotificationSink final : public QDBusVirtualObject {
+public:
+    int received=0; bool correct=true;
+    QString introspect(const QString &) const override {
+        return QStringLiteral("<interface name=\"org.freedesktop.Notifications\"><method name=\"Notify\"><arg direction=\"out\" type=\"u\"/></method></interface>");
+    }
+    bool handleMessage(const QDBusMessage &message,const QDBusConnection &connection) override {
+        if(message.member()!="Notify")return false;
+        const auto args=message.arguments();
+        if(args.size()!=8 || args[0].toString()!="MyTerm")correct=false;
+        else if(received==0 && (args[3].toString()!="MyTerm" || args[4].toString()!="fixture-one"))correct=false;
+        else if(received==1 && (args[3].toString()!="Codex" || args[4].toString()!="fixture-two"))correct=false;
+        else if(received==2 && args[3].toString()!="fixture-three")correct=false;
+        ++received;
+        connection.send(message.createReply(QVariant::fromValue(quint32(received))));
+        return true;
+    }
+};
+
 class Window final : public QMainWindow {
 public:
     Window(QByteArray cwd, QByteArray shell, unsigned history, unsigned initialPanes,
            bool focused, QSize initialSize, unsigned fontSize)
         : cwd_(std::move(cwd)), shell_(std::move(shell)), history_(history), fontSize_(fontSize) {
         setWindowTitle(QStringLiteral("MyTerm"));
-        tabs_ = new QTabWidget(this);
-        tabs_->setDocumentMode(true);
-        tabs_->setTabsClosable(true);
-        tabs_->setMovable(true);
-        tabs_->setTabBarAutoHide(false);
-        tabs_->tabBar()->hide();
-        tabs_->setStyleSheet("QTabWidget::pane { border:0; background:black; } QTabBar::tab { background:#101010; color:white; padding:5px 12px; } QTabBar::tab:selected { background:#303039; } QSplitter::handle { background:#303039; }");
+        trimTimer_.setSingleShot(true);
+        connect(&trimTimer_,&QTimer::timeout,this,[this] {
+            myterm_shm::trim(this);
+            if(trimRetry_){trimRetry_=false;trimTimer_.start(400);}
+        });
+        setWindowFlag(Qt::FramelessWindowHint);
+        tabs_ = new QStackedWidget(this);
+        tabs_->setStyleSheet("QStackedWidget { background:black; border:0; } QSplitter::handle { background:#303039; }");
         setCentralWidget(tabs_);
-        connect(tabs_, &QTabWidget::tabCloseRequested, this, [this](int index) { closeTab(index); });
-        connect(tabs_, &QTabWidget::currentChanged, this, [this](int) {
+        connect(tabs_, &QStackedWidget::currentChanged, this, [this](int) {
             restoreAllPanes();
             focusCurrent();
         });
         newTabAction_ = shortcut(QStringLiteral("New tab"), QKeySequence(QStringLiteral("Ctrl+Shift+T")), [this] { newTab(1, true); });
-        shortcut("Toggle tab bar", QKeySequence("Ctrl+Shift+Space"), [this] { tabBarShown_=!tabBarShown_; tabs_->tabBar()->setVisible(tabBarShown_); });
         shortcut("Close tab", QKeySequence("Ctrl+Shift+Q"), [this] {closeTab(tabs_->currentIndex());});
         shortcut("New OS window", QKeySequence("Ctrl+Shift+N"), [this] { QProcess::startDetached(QCoreApplication::applicationFilePath(), {}); });
-        shortcut("Tab title", QKeySequence("Ctrl+Alt+Shift+T"), [this] {bool ok=false; auto title=QInputDialog::getText(this,"Tab title","Title",QLineEdit::Normal,tabs_->tabText(tabs_->currentIndex()),&ok); if(ok)tabs_->setTabText(tabs_->currentIndex(),title);});
-        shortcut("Move tab right", QKeySequence("Ctrl+Shift+."), [this] {int i=tabs_->currentIndex();if(i+1<tabs_->count())tabs_->tabBar()->moveTab(i,i+1);});
-        shortcut("Move tab left", QKeySequence("Ctrl+Shift+,"), [this] {int i=tabs_->currentIndex();if(i>0)tabs_->tabBar()->moveTab(i,i-1);});
         closeAction_ = shortcut(QStringLiteral("Close pane / tab"), QKeySequence(QStringLiteral("Ctrl+Shift+W")), [this] { closePane(); });
-        hSplitAction_ = shortcut(QStringLiteral("Split horizontally"), QKeySequence(QStringLiteral("Ctrl+Shift+E")), [this] { split(Qt::Horizontal); });
-        vSplitAction_ = shortcut(QStringLiteral("Split vertically"), QKeySequence(QStringLiteral("Ctrl+Shift+O")), [this] { split(Qt::Vertical); });
+        hSplitAction_ = shortcut(QStringLiteral("Split horizontally"), QKeySequence(QStringLiteral("Ctrl+Shift+Return")), [this] { split(Qt::Horizontal); });
+        vSplitAction_ = shortcut(QStringLiteral("Split vertically"), QKeySequence(QStringLiteral("Ctrl+Alt+Return")), [this] { split(Qt::Vertical); });
         shortcut(QStringLiteral("Next tab"), QKeySequence(QStringLiteral("Ctrl+PageDown")), [this] {
             if (tabs_->count()) tabs_->setCurrentIndex((tabs_->currentIndex() + 1) % tabs_->count());
         });
         shortcut(QStringLiteral("Previous tab"), QKeySequence(QStringLiteral("Ctrl+PageUp")), [this] {
             if (tabs_->count()) tabs_->setCurrentIndex((tabs_->currentIndex() + tabs_->count() - 1) % tabs_->count());
         });
-        shortcut("Next tab (Kitty)", QKeySequence("Ctrl+Shift+Right"), [this] { if(tabs_->count())tabs_->setCurrentIndex((tabs_->currentIndex()+1)%tabs_->count());});
-        shortcut("Previous tab (Kitty)", QKeySequence("Ctrl+Shift+Left"), [this] { if(tabs_->count())tabs_->setCurrentIndex((tabs_->currentIndex()+tabs_->count()-1)%tabs_->count());});
-        shortcut("Next tab (Ctrl+Tab)", QKeySequence("Ctrl+Tab"), [this] {if(tabs_->count())tabs_->setCurrentIndex((tabs_->currentIndex()+1)%tabs_->count());});
-        shortcut("Previous tab (Ctrl+Shift+Tab)", QKeySequence("Ctrl+Shift+Tab"), [this] {if(tabs_->count())tabs_->setCurrentIndex((tabs_->currentIndex()+tabs_->count()-1)%tabs_->count());});
+        shortcut("Next tab (Ctrl+Tab)", QKeySequence("Ctrl+Tab"), [this] {switchGroup(1);});
+        shortcut("Previous tab (Ctrl+Shift+Tab)", QKeySequence("Ctrl+Shift+Tab"), [this] {switchGroup(-1);});
         shortcut("Next pane", QKeySequence("Ctrl+Shift+]"), [this] {cyclePane(1);});
         shortcut("Previous pane", QKeySequence("Ctrl+Shift+["), [this] {cyclePane(-1);});
         for(int i=0;i<10;++i) shortcut("Focus pane",QKeySequence(QString("Ctrl+Shift+%1").arg((i+1)%10)),[this,i]{restoreAllPanes();auto views=currentViews();if(i<views.size())views[i]->setFocus();});
         shortcut("Next layout",QKeySequence("Ctrl+Shift+L"),[this]{toggleZoom();});
         zoomAction_ = shortcut(QStringLiteral("Show all panes / focus pane"), QKeySequence(QStringLiteral("Ctrl+Space")), [this] { toggleZoom(); });
         zoomAction_->setAutoRepeat(false);
-        shortcut(QStringLiteral("Split pane"), QKeySequence(QStringLiteral("Ctrl+Shift+Return")), [this] { split(Qt::Horizontal); });
         shortcut("Increase font size",QKeySequence("Ctrl+Shift+="),[this]{changeAllFonts(2);});
         shortcut("Increase font size (+)",QKeySequence("Ctrl+Shift++"),[this]{changeAllFonts(2);});
         shortcut("Decrease font size",QKeySequence("Ctrl+Shift+-"),[this]{changeAllFonts(-2);});
@@ -1031,18 +1150,17 @@ public:
             if(guard){ QKeyEvent release(QEvent::KeyRelease,k,mods); QApplication::sendEvent(guard,&release); }
         };
         const auto mod=Qt::ControlModifier|Qt::ShiftModifier;
-        if(tabs_->tabBar()->isVisible()) {fprintf(stderr,"tab bar initially visible\n");return false;}
-        key(original,Qt::Key_Space,mod);
-        if(!tabs_->tabBar()->isVisible()) {fprintf(stderr,"tab bar toggle failed\n");return false;}
-        key(original,Qt::Key_Space,mod);
-        if(tabs_->tabBar()->isVisible()) {fprintf(stderr,"tab bar hide failed\n");return false;}
         key(original,Qt::Key_T,mod);
-        if(tabs_->count()!=before+1 || tabs_->currentIndex()!=index+1 || tabs_->tabBar()->isVisible()) {fprintf(stderr,"new tab failed count=%d index=%d visible=%d\n",tabs_->count(),tabs_->currentIndex(),int(tabs_->tabBar()->isVisible()));return false;}
+        if(tabs_->count()!=before+1 || tabs_->currentIndex()!=index+1) {fprintf(stderr,"new group failed\n");return false;}
         auto *added=activeView(); if(!added || added==original) return false;
-        key(added,Qt::Key_Left,mod);
-        if(tabs_->currentIndex()!=index) {fprintf(stderr,"previous tab failed\n");return false;}
-        key(activeView(),Qt::Key_Right,mod);
-        if(tabs_->currentIndex()!=index+1) {fprintf(stderr,"next tab failed\n");return false;}
+        // Ctrl+Shift+Tab is delivered as either Tab or Backtab depending on
+        // compositor and keymap. Exercise both direct translations.
+        if(dispatchKeyEvents) {
+            key(added,Qt::Key_Backtab,mod);
+            if(tabs_->currentIndex()!=index) return false;
+            key(activeView(),Qt::Key_Tab,Qt::ControlModifier);
+        } else { switchGroup(-1);switchGroup(1); }
+        if(tabs_->currentIndex()!=index+1) return false;
         key(added,Qt::Key_Q,mod);
         return tabs_->count()==before && tabs_->currentIndex()==index;
     }
@@ -1069,7 +1187,44 @@ public:
         return zoomed && restored;
     }
 
+protected:
+    void showEvent(QShowEvent *event) override {
+        QMainWindow::showEvent(event);
+        if(windowHandle())windowHandle()->installEventFilter(this);
+    }
+    bool eventFilter(QObject *object,QEvent *event) override {
+        if(object==windowHandle() && event->type()==QEvent::UpdateRequest && !pendingDamage_.isEmpty()) {
+            decltype(pendingDamage_) damage; damage.swap(pendingDamage_);
+            for(auto &entry:damage) if(entry.first && entry.first->isVisible()) entry.first->update(entry.second);
+            // Qt's QWidget repaint manager aggregates dirty child regions at
+            // the top level. Deliver that posted update once, rather than
+            // repainting the opaque parent (which clips out its children).
+            QCoreApplication::sendPostedEvents(this,QEvent::UpdateRequest);
+            armTrim();
+            return true;
+        }
+        return QMainWindow::eventFilter(object,event);
+    }
 private:
+    void queueDamage(TerminalView *view,const QRegion &r) {
+        if(!view->isVisible())return;
+        auto *handle=windowHandle();
+        if(!handle || !handle->isExposed() || !QGuiApplication::platformName().startsWith("wayland")) {view->update(r);return;}
+        auto found=std::find_if(pendingDamage_.begin(),pendingDamage_.end(),[view](const auto &entry){return entry.first==view;});
+        if(found==pendingDamage_.end())pendingDamage_.push_back({QPointer<TerminalView>(view),r});
+        else found->second+=r;
+        handle->requestUpdate();
+        armTrim();
+    }
+    void armTrim() {
+        if(!QGuiApplication::platformName().startsWith("wayland"))return;
+        trimRetry_=true;
+        trimTimer_.start(200);
+    }
+    QTimer trimTimer_;
+    bool trimRetry_=false;
+    QList<std::pair<QPointer<TerminalView>,QRegion>> pendingDamage_;
+
     template<class F>
     QAction *shortcut(const QString &label, const QKeySequence &keys, F fun) {
         auto *action = new QAction(label, this);
@@ -1096,6 +1251,8 @@ private:
     TerminalView *makeView(QWidget *parent, const QByteArray &dir = {}) {
         auto *view = new TerminalView(dir.isEmpty()?cwd_:dir, shell_, history_, fontSize_, parent);
         view->setZoomCallback([this] {toggleZoom();});
+        view->setGroupCallback([this](int delta){switchGroup(delta);});
+        view->setDamageCallback([this,view](const QRegion &r){queueDamage(view,r);});
         view->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(view, &QWidget::customContextMenuRequested, this, [this, view](const QPoint &pos) {
             if (!view->contextMenuAllowed()) return;
@@ -1142,10 +1299,13 @@ private:
             }
             root->setSizes(QList<int>(root->count(), 1));
         }
-        const int index = tabs_->insertTab(inherit ? neighbor : tabs_->count(), root, QStringLiteral("Terminal %1").arg(++nextTab_));
-        tabs_->tabBar()->setVisible(tabBarShown_);
+        const int index = tabs_->insertWidget(inherit ? neighbor : tabs_->count(), root);
         tabs_->setCurrentIndex(index);
         view->setFocus();
+    }
+
+    void switchGroup(int offset) {
+        if(tabs_->count())tabs_->setCurrentIndex((tabs_->currentIndex()+offset+tabs_->count())%tabs_->count());
     }
 
     void focusCurrent() {
@@ -1193,7 +1353,7 @@ private:
         restoreAllPanes();
         if (index < 0 || index >= tabs_->count()) return;
         auto *page = tabs_->widget(index);
-        tabs_->removeTab(index);
+        tabs_->removeWidget(page);
         page->deleteLater(); // Avoid deleting a shortcut event receiver mid-dispatch.
         if (!tabs_->count()) close();
         else focusCurrent();
@@ -1226,7 +1386,7 @@ private:
     }
 
     void changeAllFonts(int step) {
-        fontSize_=unsigned(std::clamp(step ? int(fontSize_)+step : 13,7,30));
+        fontSize_=unsigned(std::clamp(step ? int(fontSize_)+step : 12,7,30));
         for(int i=0;i<tabs_->count();++i){ QList<TerminalView*> views;collect(tabs_->widget(i),views);for(auto *view:views)view->setFontPoints(int(fontSize_)); }
     }
     unsigned totalViews() const {
@@ -1289,13 +1449,12 @@ private:
     QPointer<QWidget> zoomRoot_;
     QPointer<TerminalView> zoomPane_;
     QList<std::pair<QPointer<QSplitter>, QByteArray>> zoomStates_;
-    QTabWidget *tabs_ = nullptr;
+    QStackedWidget *tabs_ = nullptr;
     QAction *newTabAction_ = nullptr, *closeAction_ = nullptr,
             *hSplitAction_ = nullptr, *vSplitAction_ = nullptr, *zoomAction_ = nullptr;
     QByteArray cwd_, shell_;
     unsigned history_, fontSize_;
-    unsigned nextTab_ = 0;
-    bool tabBarShown_ = false;
+
 };
 
 } // namespace
@@ -1330,10 +1489,12 @@ int main(int argc, char **argv) {
     QCommandLineOption focused(QStringLiteral("focused"), QStringLiteral("Start with the focused pane expanded"));
     QCommandLineOption allPanes(QStringLiteral("all-panes"), QStringLiteral("Show all panes initially (default)"));
     QCommandLineOption size(QStringLiteral("size"), QStringLiteral("Initial logical window size WIDTHxHEIGHT"), QStringLiteral("size"), QStringLiteral("900x600"));
-    QCommandLineOption fontSize(QStringLiteral("font-size"), QStringLiteral("Terminal point size (7..30)"), QStringLiteral("points"), QStringLiteral("13"));
+    QCommandLineOption fontSize(QStringLiteral("font-size"), QStringLiteral("Terminal point size (7..30)"), QStringLiteral("points"), QStringLiteral("12"));
+    QCommandLineOption selectionTest("selection-bench","Compare full-window versus damaged-row selection raster work in a fixture");
+    QCommandLineOption notificationTest("self-test-notifications","Verify actual D-Bus delivery on an expressly private test bus");
     QCommandLineOption protocolTest("protocol-test","Run deterministic VT and image protocol assertions without a display");
     QCommandLineOption emitTest("emit-test","Display a color/Unicode/Kitty PNG gallery in the current terminal");
-    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest});
+    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest});
     parser.process(app);
     bool ok = false;
     uint lines = parser.value(history).toUInt(&ok);
@@ -1353,11 +1514,41 @@ int main(int argc, char **argv) {
         qCritical("Invalid pane count, font size, window size or focus mode");
         return 2;
     }
-    const bool testing = parser.isSet(selfTest);
+    const bool notificationTesting=parser.isSet(notificationTest);
+    if(notificationTesting && qEnvironmentVariable("MYTERM_PRIVATE_TEST_BUS")!="1") return 2;
+    const bool selectionTesting=parser.isSet(selectionTest);
+    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting;
     Window window(parser.value(cwd).toUtf8(),
                   testing ? QByteArray("/bin/sh") : parser.value(shell).toUtf8(), lines,
                   paneCount, parser.isSet(focused), QSize(width, height), points);
     window.show();
+    TestNotificationSink sink;
+    if(notificationTesting) {
+        auto bus=QDBusConnection::sessionBus();
+        if(!bus.registerService("org.freedesktop.Notifications") || !bus.registerVirtualObject("/org/freedesktop/Notifications",&sink))return 2;
+        auto *view=window.activeView();if(!view||!view->ready())return 1;
+        QTimer::singleShot(80,view,[view] {
+            view->sendInput("printf '\\033]9;fixture-one\\007\\033]777;notify;Codex;fixture-two\\007\\033]99;;fixture-three\\007\\033]9;4;1;50\\007\\007'\n");
+        });
+        QTimer::singleShot(700,&window,[&sink] {
+            if(sink.correct && sink.received==3){fprintf(stderr,"MyTerm real D-Bus notification delivery PASS\n");QCoreApplication::exit(0);}
+            else{fprintf(stderr,"MyTerm notification failure count=%d correct=%d\n",sink.received,int(sink.correct));QCoreApplication::exit(1);}
+        });
+        return app.exec();
+    }
+    if(selectionTesting) {
+        auto *view=window.activeView();if(!view||!view->ready())return 1;
+        QTimer::singleShot(50,view,[view] {
+            view->sendInput("i=0; while [ $i -lt 130 ]; do printf 'A quick brown fox jumps over a lazy dog - line %03d: 0123456789 abcdefghijklmnopqrstuvwxyz\\n' \"$i\"; i=$((i+1)); done; printf '\\033[31m%s%s\\033[0m\\n' MYTERM_SELECTION_ READY\n");
+        });
+        auto *timer=new QTimer(&window);timer->setInterval(20);
+        QObject::connect(timer,&QTimer::timeout,&window,[view,timer]{
+            if(!view->visibleColoredMarker(QStringView(u"MYTERM_SELECTION_READY")))return;
+            timer->stop();QCoreApplication::exit(view->verifySelectionPerformance()?0:1);
+        });timer->start();
+        QTimer::singleShot(5000,&window,[]{QCoreApplication::exit(1);});
+        return app.exec();
+    }
     if (testing) {
         window.activateWindow();
         QElapsedTimer activation; activation.start();
@@ -1366,6 +1557,7 @@ int main(int argc, char **argv) {
         if (!window.verifyKittyBindings(window.isActiveWindow())) { qCritical("MyTerm Kitty tab bindings self-test failed"); return 1; }
         if (!window.verifyZoom()) { qCritical("MyTerm pane zoom/restore self-test failed"); return 1; }
         auto *view = window.activeView();
+        if(view)view->reportFont();
         if (!view || !view->ready()) { qCritical("MyTerm self-test could not create shell"); return 1; }
         // Exercise the same input handler and render buffer as interactive use;
         // split the sentinel in the command so PTY echo cannot satisfy it.
@@ -1387,6 +1579,7 @@ int main(int argc, char **argv) {
         QObject::connect(timer, &QTimer::timeout, &window, [view, timer] {
             if (view->visibleColoredMarker(QStringView(u"MYTERM_UI_PASS")) && view->visibleGraphicsMarker()) {
                 timer->stop();
+                if(!view->verifySelectionMarker(QStringView(u"MYTERM_UI_PASS"))){fprintf(stderr,"MyTerm selection marker test failed\n");QCoreApplication::exit(1);return;}
                 view->repaint();
                 qInfo("MyTerm graphical/PTY smoke test PASS (colored cells, pure black and rendered Kitty RGBA/PNG pixels)");
                 QCoreApplication::exit(0);

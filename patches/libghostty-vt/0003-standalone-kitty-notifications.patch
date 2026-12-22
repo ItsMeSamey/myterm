@@ -1,0 +1,32 @@
+--- a/src/terminal/stream.zig
++++ b/src/terminal/stream.zig
+@@ -3121,6 +3121,21 @@
+                     self.handler.vt(.osc_unknown, v);
+                 },
+ 
++                .kitty_desktop_notification => |v| {
++                    // Only complete plain standalone requests. Do not imply
++                    // support for multipart IDs, focus/close reports or queries.
++                    if (v.readOption(.d) and !v.readOption(.e) and
++                        v.readOption(.o) == .always and v.readOption(.i) == null and
++                        !v.readOption(.a).report and !v.readOption(.c) and v.payload.len > 0)
++                    {
++                        switch (v.readOption(.p)) {
++                            .title => self.handler.vt(.show_desktop_notification, .{ .title = v.payload, .body = "" }),
++                            .body => self.handler.vt(.show_desktop_notification, .{ .title = "", .body = v.payload }),
++                            else => {},
++                        }
++                    }
++                },
++
+                 .conemu_sleep,
+                 .conemu_show_message_box,
+                 .conemu_change_tab_title,
+@@ -3131,7 +3146,6 @@
+                 .conemu_output_environment_variable,
+                 .conemu_run_process,
+                 .kitty_text_sizing,
+-                .kitty_desktop_notification,
+                 .hierarchical_context,
+                 => {
+                     log.debug("unimplemented OSC callback: {}", .{cmd});

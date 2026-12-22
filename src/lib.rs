@@ -68,6 +68,7 @@ pub struct MytermSnapshot {
     pub display_offset: u32,
     pub exited: u32,
     pub exit_code: u32,
+    pub has_images: u32,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -136,12 +137,55 @@ struct Commands {
     input: VecDeque<u8>,
     resize: Option<Size>,
 }
+struct Notice {
+    kind: u32, // 1 explicit OSC, 2 BEL (only surfaced for Codex)
+    title: String,
+    body: String,
+}
+#[derive(Default)]
+struct NoticeQueue {
+    pending: VecDeque<Notice>,
+    last_bell: Option<Instant>,
+    last_window: Option<Instant>,
+    window_count: u8,
+}
+impl NoticeQueue {
+    fn push(&mut self, notice: Notice) {
+        let now = Instant::now();
+        if notice.kind == 2 {
+            if self
+                .last_bell
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
+            {
+                return;
+            }
+            self.last_bell = Some(now);
+        } else {
+            if self
+                .last_window
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10))
+            {
+                self.last_window = Some(now);
+                self.window_count = 0;
+            }
+            if self.window_count >= 4 {
+                return;
+            }
+            self.window_count += 1;
+        }
+        if self.pending.len() == 8 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(notice);
+    }
+}
 struct Shared {
     command: Wake,
     ready: Wake,
     commands: Mutex<Commands>,
     size: Mutex<Size>,
     hold: Mutex<Option<Instant>>,
+    notices: Mutex<NoticeQueue>,
     pixels: AtomicU32,
     stop: AtomicBool,
     exited: AtomicBool,
@@ -155,6 +199,7 @@ impl Shared {
             commands: Mutex::new(Commands::default()),
             size: Mutex::new(size),
             hold: Mutex::new(None),
+            notices: Mutex::new(NoticeQueue::default()),
             pixels: AtomicU32::new((8 << 16) | 16),
             stop: AtomicBool::new(false),
             exited: AtomicBool::new(false),
@@ -609,6 +654,32 @@ pub unsafe extern "C" fn myterm_foreground_codex(s: *mut MytermSession) -> u32 {
         .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
         .find(|&pid| matches(pid))
         .unwrap_or(0)
+}
+#[repr(C)]
+pub struct MytermNotice {
+    pub kind: u32,
+    pub title_len: u32,
+    pub body_len: u32,
+    pub title: [u8; 256],
+    pub body: [u8; 2048],
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_take_notification(
+    s: *mut MytermSession,
+    out: *mut MytermNotice,
+) -> c_int {
+    let (Some(s), Some(out)) = (unsafe { s.as_ref() }, unsafe { out.as_mut() }) else {
+        return 0;
+    };
+    let Some(n) = mutex(&s.shared.notices).pending.pop_front() else {
+        return 0;
+    };
+    out.kind = n.kind;
+    out.title_len = n.title.len() as u32;
+    out.body_len = n.body.len() as u32;
+    out.title[..n.title.len()].copy_from_slice(n.title.as_bytes());
+    out.body[..n.body.len()].copy_from_slice(n.body.as_bytes());
+    1
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_new(

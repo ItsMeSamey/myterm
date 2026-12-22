@@ -21,4 +21,5 @@ fn main() {
     );
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static=ghostty-vt");
+    println!("cargo:rustc-link-lib=zstd");
 }

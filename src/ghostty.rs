@@ -96,6 +96,58 @@ unsafe extern "C" fn render_hold(_: GhosttyTerminal, userdata: *mut c_void, held
         s.ready.signal();
     }
 }
+// Copy borrowed notification text synchronously; strip controls and bound
+// malicious PTY output before passing anything to the desktop notification bus.
+unsafe fn notification_text(v: GhosttyString, max: usize) -> String {
+    if v.ptr.is_null() || v.len == 0 {
+        return String::new();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(v.ptr, v.len.min(max)) };
+    let mut result = String::new();
+    for ch in String::from_utf8_lossy(bytes).chars() {
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            continue;
+        }
+        if result.len() + ch.len_utf8() > max {
+            break;
+        }
+        result.push(ch);
+    }
+    result
+}
+unsafe extern "C" fn desktop_notice(
+    _: GhosttyTerminal,
+    data: *mut c_void,
+    notice: *const GhosttyTerminalDesktopNotification,
+) {
+    let (Some(s), Some(n)) = (unsafe { data.cast::<Shared>().as_ref() }, unsafe {
+        notice.as_ref()
+    }) else {
+        return;
+    };
+    let title = unsafe { notification_text(n.title, 256) };
+    let body = unsafe { notification_text(n.body, 2048) };
+    if title.is_empty() && body.is_empty() {
+        return;
+    }
+    mutex(&s.notices).push(crate::Notice {
+        kind: 1,
+        title,
+        body,
+    });
+    s.ready.signal();
+}
+unsafe extern "C" fn bell_notice(_: GhosttyTerminal, data: *mut c_void) {
+    let Some(s) = (unsafe { data.cast::<Shared>().as_ref() }) else {
+        return;
+    };
+    mutex(&s.notices).push(crate::Notice {
+        kind: 2,
+        title: String::new(),
+        body: String::new(),
+    });
+    s.ready.signal();
+}
 struct Render {
     state: GhosttyRenderState,
     rows: GhosttyRenderStateRowIterator,
@@ -161,7 +213,6 @@ pub(super) struct Backend {
     size: Size,
     activity: u64,
     compression_due: Option<Instant>,
-    compression_steps: u8,
     last_image_generation: u64,
     last_image_screen: Option<GhosttyTerminalScreen>,
     trailing_escape: bool,
@@ -193,7 +244,6 @@ impl Backend {
             size,
             activity: 0,
             compression_due: None,
-            compression_steps: 0,
             last_image_generation: 0,
             last_image_screen: None,
             trailing_escape: false,
@@ -217,6 +267,16 @@ impl Backend {
                 term,
                 GHOSTTY_TERMINAL_OPT_SIZE,
                 query_size as *const () as *const c_void,
+            ))?;
+            checked(ghostty_terminal_set(
+                term,
+                GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                desktop_notice as *const () as *const c_void,
+            ))?;
+            checked(ghostty_terminal_set(
+                term,
+                GHOSTTY_TERMINAL_OPT_BELL,
+                bell_notice as *const () as *const c_void,
             ))?;
             checked(ghostty_terminal_set(
                 term,
@@ -432,6 +492,7 @@ impl Backend {
             mode: self.modes(),
             exited: self.shared.exited.load(Ordering::Acquire) as u32,
             exit_code: self.shared.exit_code.load(Ordering::Acquire),
+            has_images: (self.image_bytes != 0) as u32,
             ..Default::default()
         };
         if !cells.is_null() && capacity >= required {
@@ -715,10 +776,13 @@ impl Backend {
             && activity != self.activity
         {
             self.activity = activity;
-            self.compression_steps = 0;
             let rows =
                 term_get::<usize>(self.term, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS).unwrap_or(0);
-            self.compression_due = (rows > 0).then(|| Instant::now() + Duration::from_millis(500));
+            if rows > 0 && self.compression_due.is_none() {
+                self.compression_due = Some(Instant::now() + Duration::from_millis(300));
+            } else if rows == 0 {
+                self.compression_due = None;
+            }
             if self.compression_due.is_some() {
                 self.shared.command.signal();
             }
@@ -742,10 +806,7 @@ impl Backend {
             } == GHOSTTY_SUCCESS
                 && result == GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING
             {
-                self.compression_steps = self.compression_steps.saturating_add(1);
-                if self.compression_steps < 64 {
-                    self.compression_due = Some(now + Duration::from_millis(10));
-                }
+                self.compression_due = Some(now + Duration::from_millis(10));
             }
         }
         if self.animation_due.is_some_and(|t| t <= now) {

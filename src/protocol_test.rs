@@ -160,6 +160,18 @@ fn run() -> Result<(), String> {
         images(&mut b).count == 0 && b.memory().is_some_and(|m| m.image_bytes == 0),
         "image deletion frees storage",
     )?;
+    feed(&mut b,b"\x1b]9;finished\x07\x1b]777;notify;Codex;Turn complete\x1b\\\x1b]99;;Kitty alert\x1b\\\x1b]9;4;1;50\x07\x07");
+    let notices: Vec<_> = mutex(&shared.notices).pending.drain(..).collect();
+    check(
+        notices.len() == 4
+            && notices[0].kind == 1
+            && notices[0].body == "finished"
+            && notices[1].title == "Codex"
+            && notices[1].body == "Turn complete"
+            && notices[2].title == "Kitty alert"
+            && notices[3].kind == 2,
+        "OSC 9, OSC 777, standalone OSC 99 and distinct BEL; progress silent",
+    )?;
     // Bounded malformed/overlong control sequences. Avoid external reads, clipboard changes,
     // title changes, and arbitrary device commands in an interactive shell.
     for i in 0..1000 {

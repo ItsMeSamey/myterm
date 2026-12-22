@@ -1,0 +1,99 @@
+--- a/src/terminal/compress/Page.zig
++++ b/src/terminal/compress/Page.zig
+@@ -39,6 +39,13 @@
+ const TerminalPage = @import("../page.zig").Page;
+ const lz4 = @import("lz4.zig");
+ 
++// One-shot system zstd; no retained context or extra per-terminal dictionary.
++// The Linux application already uses zstd through its system stack.
++extern "c" fn ZSTD_compress(dst: [*]u8, dst_size: usize, src: [*]const u8, src_size: usize, level: c_int) usize;
++extern "c" fn ZSTD_decompress(dst: [*]u8, dst_size: usize, src: [*]const u8, src_size: usize) usize;
++extern "c" fn ZSTD_isError(result: usize) c_uint;
++
++
+ /// Complete page metadata together with the retained resident mapping.
+ ///
+ /// The bytes in `page.memory` may have been discarded by the OS while this
+@@ -50,7 +57,7 @@
+ encoded: []u8,
+ 
+ /// Cold-only encoding; resident memory and cell layout remain untouched.
+-codec: enum { raw, shuffled } = .raw,
++codec: enum { raw, shuffled, zstd, zstd_shuffled } = .raw,
+ 
+ /// Allocator which owns `encoded`.
+ ///
+@@ -172,9 +179,43 @@
+         result.encoded = chosen;
+         result.codec = .shuffled;
+     }
++    // Cold history is an immutable exact byte snapshot. Choose the smallest
++    // lossless representation; compression effort is bounded to one page.
++    // The output candidate is capped below the current representation.
++    tryZstd(alloc, source.memory, &result, false);
++    if (result.encoded.len > 1024) attempt: {
++        const transformed = alloc.alloc(u8, source.memory.len) catch break :attempt;
++        defer alloc.free(transformed);
++        shuffle(source.memory, transformed);
++        tryZstd(alloc, transformed, &result, true);
++    }
+     return result;
+ }
+ 
++fn tryZstd(alloc: Allocator, input: []const u8, result: *Page, shuffled: bool) void {
++    const savings = @max(@as(usize, 16), result.encoded.len / 50);
++    if (result.encoded.len <= savings) return;
++    const candidate = alloc.alloc(u8, result.encoded.len - savings) catch return;
++    defer alloc.free(candidate);
++    const n = ZSTD_compress(candidate.ptr, candidate.len, input.ptr, input.len, 3);
++    if (ZSTD_isError(n) != 0 or n > candidate.len) return;
++    const chosen = alloc.dupe(u8, candidate[0..n]) catch return;
++    alloc.free(result.encoded);
++    result.encoded = chosen;
++    result.codec = if (shuffled) .zstd_shuffled else .zstd;
++}
++
++fn expand(self: *const Page, output: []u8) lz4.DecompressError!void {
++    switch (self.codec) {
++        .raw, .shuffled => { _ = try lz4.decompress(self.encoded, output); },
++        .zstd, .zstd_shuffled => {
++            const n = ZSTD_decompress(output.ptr, output.len, self.encoded.ptr, self.encoded.len);
++            if (ZSTD_isError(n) != 0 or n != output.len) return error.OutputSizeMismatch;
++        },
++    }
++    if (self.codec == .shuffled or self.codec == .zstd_shuffled) unshuffle(output);
++}
++
+ /// Free the encoded block.
+ ///
+ /// This intentionally does not free `page.memory`. The PageList node which
+@@ -193,8 +234,7 @@
+ /// it does not own a new allocation.
+ pub fn restore(self: *const Page) lz4.DecompressError!TerminalPage {
+     const result = self.page;
+-    _ = try lz4.decompress(self.encoded, result.memory);
+-    if (self.codec == .shuffled) unshuffle(result.memory);
++    try self.expand(result.memory);
+     return result;
+ }
+ 
+@@ -215,8 +255,7 @@
+     // be copied verbatim when paired with an equally laid-out mapping.
+     var result = self.page;
+     result.memory = memory[0..self.page.memory.len];
+-    _ = try lz4.decompress(self.encoded, result.memory);
+-    if (self.codec == .shuffled) unshuffle(result.memory);
++    try self.expand(result.memory);
+     return result;
+ }
+ 
+--- a/src/build/GhosttyZig.zig
++++ b/src/build/GhosttyZig.zig
+@@ -184,6 +184,7 @@
+         b.addModule(module_name, options)
+     else
+         b.createModule(options);
++    vt.linkSystemLibrary("zstd", .{});
+     vt.addOptions("build_options", general_options);
+     vt_options.add(b, vt);
+ 

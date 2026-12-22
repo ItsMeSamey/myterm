@@ -1,18 +1,31 @@
 #!/usr/bin/env python3
 """Sample only processes launched on an explicitly private Wayland socket."""
-import argparse, json, os, pathlib, shlex, shutil, signal, stat, statistics, subprocess, sys, tempfile, time
+import argparse, json, os, pathlib, re, shlex, shutil, signal, stat, statistics, subprocess, sys, tempfile, time
 P = pathlib.Path
 
 def smaps(pid):
     fields = {}
     try:
         for line in P(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
-            if line.startswith(("Pss:", "Rss:")):
+            if line.startswith(("Pss:", "Rss:", "Pss_Anon:", "Pss_Shmem:")):
                 key, value, *_ = line.split()
                 fields[key[:-1].lower() + "_kib"] = int(value)
     except (OSError, ValueError):
         return None
-    return fields if len(fields) == 2 else None
+    if not {"pss_kib","rss_kib"} <= fields.keys():
+        return None
+    try:
+        maps=P(f"/proc/{pid}/smaps").read_text()
+        sections=re.split(r"(?m)(?=^[0-9a-f]+-[0-9a-f]+\s)",maps)
+        pools=[]
+        for section in sections:
+            if section and "memfd:wayland-shm" in section.splitlines()[0]:
+                rss=re.search(r"(?m)^Rss:\s+(\d+)",section)
+                if rss:pools.append(int(rss.group(1)))
+        fields.update(shm_pools_kib=pools,shm_rss_kib=sum(pools))
+    except OSError:
+        pass
+    return fields
 
 def children(pid):
     seen, todo = {pid}, [pid]
@@ -60,7 +73,8 @@ def samples(proc, count, gpu, compositor=None):
 
 def summary(raw):
     out = {}
-    for key in ("rss_kib","pss_kib"):
+    for key in ("rss_kib","pss_kib","pss_anon_kib","pss_shmem_kib","shm_rss_kib"):
+        if not all(key in sample["host"] for sample in raw):continue
         values=[sample["host"][key] for sample in raw]
         out[key]={"min":min(values),"median":statistics.median(values),"max":max(values)}
     return out

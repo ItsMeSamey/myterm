@@ -10,17 +10,19 @@ file, temp-file and shared-memory image transport from clients is disabled.
 ## Use
 
 The defaults mirror the Kitty configuration used on the original workstation:
-pure black, white text, the same 16 ANSI colors, JetBrains Mono 13pt (system
-monospace fallback), 93% cell spacing, and no external Python kitten.
+pure black, white text, the same 16 ANSI colors, JetBrains Mono 12pt
+(Ghostty’s Linux default; system monospace fallback), compact 93% glyph
+width, and no external Python kitten.
 
 - Ctrl+Space: toggle the focused pane and all panes of the current group.
-- Ctrl+Shift+Space: toggle the initially hidden tab bar.
+- Groups have no tab bar or tab widgets; use Ctrl+Tab / Ctrl+Shift+Tab to cycle.
 - Ctrl+Shift+T: new neighboring group/tab in the active shell's directory;
   Ctrl+Shift+Q: close tab; Ctrl+Shift+W: close pane.
-- Ctrl+Shift+Right/Left or Ctrl+Tab/Ctrl+Shift+Tab: switch tabs.
+- Ctrl+Tab/Ctrl+Shift+Tab or Ctrl+PageDown/PageUp: switch groups.
+  Ctrl+Shift+arrow keys are left to applications, matching the previous Ghostty config.
 - Ctrl+Shift+]/[: next/previous pane; Ctrl+Shift+1–0: focus numbered pane.
-- Ctrl+Shift+Enter or Ctrl+Shift+E: horizontal split; Ctrl+Shift+O: vertical
-  split (MyTerm extensions, not Kitty's URL/selection hints).
+- Ctrl+Shift+Enter: horizontal split; Ctrl+Alt+Enter: vertical split.
+  Ctrl+Shift+E/O remain unbound, matching the previous Ghostty config.
 - Ctrl+Shift+C/V: copy/paste; Ctrl+Shift+V always pastes normally.
 - Ctrl+V: retains ordinary terminal key behavior unless Codex is in the
   foreground PTY process group; then pastes clipboard text or places a private
@@ -36,7 +38,9 @@ configuration commands or third-party kittens.
 `myterm --panes 4 --all-panes --size 900x600` opens a deterministic test
 group. `--focused` starts zoomed. `--history 10000` raises the requested
 history limit within the per-pane cell/byte budget. History is in RAM;
-cold scrollback is compressed incrementally after activity subsides.
+cold scrollback is compressed incrementally in bounded background steps, even
+while output is arriving. Adaptive LZ4/Zstd coding retains exact original
+bytes; no disk-backed history.
 The page-based upstream cap is approximate, not a global RSS guarantee.
 
 ## Build
@@ -67,7 +71,12 @@ Arch package recipe is in `PKGBUILD`.
 - One normal Qt top-level raster backing store and compositor surface per
   window: ordinary pane widgets do not have OpenGL contexts, FBOs or
   separate GPU backing stores. Wayland shares window buffers via wl_shm;
-  the compositor may still upload to its own GPU texture.
+  the compositor may still upload to its own GPU texture. The terminal queues
+  dirty child regions for compositor frame callbacks rather than repainting
+  every PTY burst. On exact Qt 6.12.1 only, an optional independently loaded
+  private-ABI helper reclaims released surplus SHM buffers after idle; other
+  Qt versions retain the stable frame-coalesced renderer and start normally.
+  Never overwrite or free buffers the compositor still owns.
 - Hidden panes release the visible-cell copy, Ghostty render state, and
   app-side font set. The underlying terminal and bounded scrollback stay
   alive. Qt font engine caches are shared and have internal eviction;
@@ -79,6 +88,15 @@ Arch package recipe is in `PKGBUILD`.
   claiming `TERM=xterm-kitty`. `TERM=xterm-256color` remains the conservative
   terminfo profile. Qt application shortcuts are separate from Ghostty's
   negotiated keyboard encoder.
+- OSC 9/777 notifications and complete standalone plain OSC 99 notifications
+  are delivered over the standard desktop D-Bus interface asynchronously.
+  A normal BEL stays silent; Codex foreground BEL falls back to a generic
+  attention notification. For full Codex notification text, use
+  `codex -c 'tui.notification_method="osc9"'`; the application's own identity
+  is still MyTerm. Multipart OSC 99, response/action reporting, and icon
+  protocol negotiation are not advertised.
+- Text selection damages only changed rows and copies Unicode without a
+  temporary string per cell.
 
 ## Verification
 
@@ -86,11 +104,15 @@ Arch package recipe is in `PKGBUILD`.
 mode, image, PNG and converter regressions. `myterm-test` (or `myterm --protocol-test`) runs deterministic automatic checks without a display:
 exact ANSI/truecolor, UTF-8 and combining/wide cells, replies, alternate
 screens, focus/paste/mouse toggles, chunked PNG, multiple image placements,
-image memory release, 1,000 malformed sequences, scrollback and resize.
+image memory release, notification protocols, 1,000 malformed sequences,
+scrollback and resize.
 `myterm-test --visual` (or `myterm --emit-test`) prints a visual gallery in the current terminal with
 color ramps, Unicode, styles and streamed Kitty PNG.
 `myterm --self-test` tests real shell output, the black background, rendered
-raw RGBA and PNG image pixels, tab bindings and group focus/restoration. `tests/ghostty_scrollback.c`
+raw RGBA and PNG image pixels, hidden-group cycling and group focus/restoration.
+`myterm --selection-bench --size 3840x2160` measures full versus damaged-row
+raster work in an isolated visual fixture. Package checks use private D-Bus
+for actual desktop-message delivery assertions. `tests/ghostty_scrollback.c`
 benchmarks exact retained cold-page data (sparse and dense) and verifies
 readback hashes. `tests/bench_memory.py` is a private Wayland benchmark;
 RSS/PSS and GPU allocations are separate measurements.

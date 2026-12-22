@@ -1,11 +1,11 @@
 # Maintainer: ItsMeSamey
 pkgname=myterm
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 license=('custom:Unspecified')
-depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'ncurses')
+depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'ncurses' 'zstd' 'wayland' 'dbus')
 makedepends=('rust' 'gcc' 'make' 'pkgconf' 'curl' 'patch' 'tar' 'xz' 'python')
 options=('!debug' '!lto')
 source=()
@@ -29,6 +29,7 @@ check() {
     local run
     run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
     mkdir -m700 "$run/home" "$run/runtime"
+    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_TEST_BUS=1 dbus-run-session -- "$srcdir/build/myterm" --self-test-notifications
     for panes in 1 4 16; do
       env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh timeout 10s "$srcdir/build/myterm" --self-test --panes "$panes"
     done
@@ -38,6 +39,9 @@ package() {
     cd "$startdir"
     install -Dm755 "$srcdir/build/myterm" "$pkgdir/usr/bin/myterm"
     ln -s myterm "$pkgdir/usr/bin/myterm-test"
+    if [ -f "$srcdir/build/libmyterm-wayland-trim.so" ]; then
+        install -Dm755 "$srcdir/build/libmyterm-wayland-trim.so" "$pkgdir/usr/lib/myterm/libmyterm-wayland-trim.so"
+    fi
     install -Dm644 packaging/myterm.desktop "$pkgdir/usr/share/applications/myterm.desktop"
     install -Dm644 packaging/myterm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
     install -Dm644 packaging/THIRD_PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY.md"
