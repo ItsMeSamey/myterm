@@ -5,6 +5,7 @@
 #include "page_stack.hpp"
 #include "notification_router.hpp"
 #include "native_icon_theme.hpp"
+#include "overview_scroll_style.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -2201,6 +2202,7 @@ public:
         setFocusPolicy(Qt::StrongFocus);setAttribute(Qt::WA_OpaquePaintEvent);
         setMouseTracking(true);
         scroll_=new QScrollBar(Qt::Vertical,this);
+        auto *scrollStyle=new OverviewScrollStyle;scrollStyle->setParent(scroll_);scroll_->setStyle(scrollStyle);
         scroll_->setFocusPolicy(Qt::NoFocus);
         connect(scroll_,&QScrollBar::valueChanged,this,[this]{hovered_=-1;updateLive();if(!visualSuspended_)update();});
     }
@@ -2235,7 +2237,8 @@ public:
     }
     QRect addRect()const{return QRect(std::max(0,width()-96),0,std::min(96,width()),std::min(toolbar,height()));}
     bool verifyZeroPadding()const{
-        if(cards_.isEmpty()||groupCards_.isEmpty())return false;
+        if(cards_.isEmpty()||groupCards_.isEmpty()||scroll_->width()!=scrollWidth()||
+           scrollWidth()!=std::min(6,std::max(0,width()/6))||viewport().width()!=std::max(0,width()-scrollWidth()))return false;
         const auto size=cards_[0].size();
         QRegion occupied;
         for(int i=0;i<entries_.size();++i){
@@ -2444,7 +2447,7 @@ private:
     void setSelected(int index){if(index==selected_)return;QRegion r=borderRegion(selected_);selected_=index;ensureVisible(index);r+=borderRegion(selected_);damage(r);}
     int viewportHeight()const{return std::max(0,height()-toolbar);}
     QRect viewport()const{return QRect(0,toolbar,std::max(0,width()-scrollWidth()),viewportHeight());}
-    int scrollWidth()const{return std::min(scroll_->sizeHint().width(),std::max(1,width()/6));}
+    int scrollWidth()const{return std::min(OverviewScrollStyle::extent(),std::max(0,width()/6));}
     std::pair<int,int> visibleRange()const{
         const int y=scroll_->value(),end=y+viewportHeight();
         auto first=std::lower_bound(cards_.cbegin(),cards_.cend(),y,[](const QRect&r,int y){return r.bottom()<y;});
@@ -2731,8 +2734,42 @@ public:
     // Test-only: real live application palette/style notifications must
     // repaint native chrome without recoloring terminal content or changing
     // the active pane/selection. No theme polling or private Qt API.
+    bool verifyOverviewScrollStyle(){
+        // Real QScrollBar input and rendered pixels for both orientations;
+        // no terminal PTY/model allocation or simulated slider math.
+        for(auto orientation:{Qt::Vertical,Qt::Horizontal}){
+            QScrollBar bar(orientation);auto *style=new OverviewScrollStyle;style->setParent(&bar);bar.setStyle(style);
+            const bool vertical=orientation==Qt::Vertical;bar.resize(vertical?QSize(6,180):QSize(180,6));bar.setRange(-10,990);bar.setPageStep(100);bar.setValue(-10);bar.show();QCoreApplication::processEvents();
+            const auto option=[&]{QStyleOptionSlider o;o.initFrom(&bar);o.rect=bar.rect();o.orientation=orientation;o.minimum=bar.minimum();o.maximum=bar.maximum();o.pageStep=bar.pageStep();o.sliderValue=bar.value();o.sliderPosition=bar.sliderPosition();o.upsideDown=bar.invertedAppearance();o.subControls=QStyle::SC_All;return o;};
+            const auto part=[&](QStyle::SubControl sub){auto o=option();return style->subControlRect(QStyle::CC_ScrollBar,&o,sub,&bar);};
+            if(style->pixelMetric(QStyle::PM_ScrollBarExtent,nullptr,&bar)!=6||part(QStyle::SC_ScrollBarGroove)!=bar.rect()||
+               !part(QStyle::SC_ScrollBarAddLine).isEmpty()||!part(QStyle::SC_ScrollBarSubLine).isEmpty())return false;
+            const auto begin=part(QStyle::SC_ScrollBarSlider).center(); const auto end=bar.rect().center();
+            auto send=[&](QEvent::Type type,QPoint pos,Qt::MouseButton button,Qt::MouseButtons buttons){
+                QMouseEvent e(type,QPointF(pos),QPointF(bar.mapToGlobal(pos)),button,buttons,Qt::NoModifier);QApplication::sendEvent(&bar,&e);
+            };
+            send(QEvent::MouseButtonPress,begin,Qt::LeftButton,Qt::LeftButton);
+            if(!bar.isSliderDown())return false;
+            send(QEvent::MouseMove,end,Qt::NoButton,Qt::LeftButton);
+            send(QEvent::MouseButtonRelease,end,Qt::LeftButton,Qt::NoButton);
+            if(bar.isSliderDown()||bar.value()<=bar.minimum())return false;
+            bar.setInvertedAppearance(true);bar.setValue(bar.minimum());
+            const auto thumb=part(QStyle::SC_ScrollBarSlider);
+            if((vertical?thumb.bottom():thumb.right())!=(vertical?bar.rect().bottom():bar.rect().right()))return false;
+            bar.setLayoutDirection(Qt::RightToLeft);
+            for(bool dark:{false,true}){
+                auto o=option();o.state=QStyle::State_Enabled;o.palette.setColor(QPalette::Base,dark?QColor(25,26,27):QColor(245,246,247));o.palette.setColor(QPalette::Text,dark?QColor(245,246,247):QColor(25,26,27));o.palette.setColor(QPalette::Mid,QColor(120,130,140));
+                const qreal dpr=bar.devicePixelRatioF();QImage image(bar.size()*dpr,QImage::Format_ARGB32_Premultiplied);image.setDevicePixelRatio(dpr);image.fill(Qt::transparent);
+                {QPainter p(&image);style->drawComplexControl(QStyle::CC_ScrollBar,&o,&p,&bar);}
+                const auto center=thumb.center();const QPoint c(qBound(0,int((center.x()+.5)*dpr),image.width()-1),qBound(0,int((center.y()+.5)*dpr),image.height()-1));
+                const auto a=vertical?image.pixelColor(0,c.y()):image.pixelColor(c.x(),0),b=vertical?image.pixelColor(image.width()-1,c.y()):image.pixelColor(c.x(),image.height()-1);
+                if(a==b||a==o.palette.color(QPalette::Base)||b==o.palette.color(QPalette::Base))return false;
+            }
+        }
+        fprintf(stderr,"Overview scrollbar 6px native drag, inverted layout and live-palette glossy pixels PASS\n");return true;
+    }
     bool verifyLiveTheme(){
-        if(!verifyConfiguredIconTheme())return false;
+        if(!verifyConfiguredIconTheme()||!verifyOverviewScrollStyle())return false;
         auto *view=activeView();if(!view||!view->ready())return false;
         const auto saved=QApplication::palette();
         const QString initialStyle=QApplication::style()->objectName();
