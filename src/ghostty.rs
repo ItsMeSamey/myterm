@@ -448,6 +448,67 @@ impl Backend {
                 && m.value
         }
     }
+    /// Resolve a word with Ghostty's own delimiter and soft-wrap semantics.
+    /// All grid references are consumed while the caller holds the terminal mutex.
+    pub fn word_range(&self, index: u32) -> Option<(u32, u32)> {
+        let cols = self.size.cols;
+        let rows = self.size.rows;
+        if index >= cols * rows {
+            return None;
+        }
+        let point = |index: u32| GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_VIEWPORT,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate {
+                    x: (index % cols) as u16,
+                    y: index / cols,
+                },
+            },
+        };
+        let mut reference = GhosttyGridRef::default();
+        let mut top = GhosttyGridRef::default();
+        unsafe {
+            if ghostty_terminal_grid_ref(self.term, point(index), &mut reference) != GHOSTTY_SUCCESS
+                || ghostty_terminal_grid_ref(self.term, point(0), &mut top) != GHOSTTY_SUCCESS
+            {
+                return None;
+            }
+            let opts = GhosttyTerminalSelectWordOptions {
+                size: size_of::<GhosttyTerminalSelectWordOptions>(),
+                ref_: reference,
+                ..Default::default()
+            };
+            let mut selected = GhosttySelection::default();
+            if ghostty_terminal_select_word(self.term, &opts, &mut selected) != GHOSTTY_SUCCESS {
+                return None;
+            }
+            let screen = |r: &GhosttyGridRef| -> Option<GhosttyPointCoordinate> {
+                let mut p = GhosttyPointCoordinate::default();
+                (ghostty_terminal_point_from_grid_ref(
+                    self.term,
+                    r,
+                    GHOSTTY_POINT_TAG_SCREEN,
+                    &mut p,
+                ) == GHOSTTY_SUCCESS)
+                    .then_some(p)
+            };
+            let top = screen(&top)?.y;
+            let viewport = |r: &GhosttyGridRef| -> Option<u32> {
+                let p = screen(r)?;
+                if p.y < top {
+                    return Some(0);
+                }
+                let y = p.y - top;
+                if y >= rows {
+                    return Some(cols * rows - 1);
+                }
+                Some(y * cols + u32::from(p.x).min(cols - 1))
+            };
+            let a = viewport(&selected.start)?;
+            let b = viewport(&selected.end)?;
+            Some((a.min(b), a.max(b)))
+        }
+    }
     fn modes(&self) -> u32 {
         let alt = term_get::<GhosttyTerminalScreen>(self.term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN)
             == Some(GHOSTTY_TERMINAL_SCREEN_ALTERNATE);
@@ -625,6 +686,24 @@ impl Backend {
                                         .write(read_cell(r, &colors))
                                 }
                                 x += 1;
+                            }
+                        }
+                        if out::<GhosttyRow>(|p| unsafe {
+                            ghostty_render_state_row_get(
+                                r.rows,
+                                GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                                p,
+                            )
+                        })
+                        .and_then(|row| {
+                            out::<bool>(|p| unsafe {
+                                ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, p)
+                            })
+                        })
+                        .unwrap_or(false)
+                        {
+                            unsafe {
+                                (*cells.add((y + 1) * cols as usize - 1)).flags |= 256;
                             }
                         }
                         y += 1;
@@ -1438,7 +1517,21 @@ impl Backend {
                     )
             },
         );
-        if rc == 1 && had_bytes && action != GHOSTTY_KEY_ACTION_RELEASE as u32 {
+        let modifier = matches!(
+            key,
+            GHOSTTY_KEY_ALT_LEFT
+                | GHOSTTY_KEY_ALT_RIGHT
+                | GHOSTTY_KEY_CONTROL_LEFT
+                | GHOSTTY_KEY_CONTROL_RIGHT
+                | GHOSTTY_KEY_META_LEFT
+                | GHOSTTY_KEY_META_RIGHT
+                | GHOSTTY_KEY_SHIFT_LEFT
+                | GHOSTTY_KEY_SHIFT_RIGHT
+                | GHOSTTY_KEY_CAPS_LOCK
+                | GHOSTTY_KEY_NUM_LOCK
+                | GHOSTTY_KEY_SCROLL_LOCK
+        );
+        if rc == 1 && had_bytes && !modifier && action != GHOSTTY_KEY_ACTION_RELEASE as u32 {
             self.scroll(None);
             self.shared.ready.signal();
             self.shared.command.signal();
@@ -1496,6 +1589,15 @@ mod converter_bench {
                     )
                 };
                 v.push(cell);
+            }
+            let row = out::<GhosttyRow>(|p| unsafe {
+                ghostty_render_state_row_get(r.rows, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, p)
+            })
+            .unwrap();
+            let wrapped =
+                out::<bool>(|p| unsafe { ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, p) }).unwrap();
+            if wrapped {
+                v.last_mut().unwrap().flags |= 256;
             }
         }
         v

@@ -212,6 +212,27 @@ fn run() -> Result<(), String> {
         m.cols == 132 && m.rows == 35 && v.len() == 132 * 35,
         "resize/reflow after scrollback stress",
     )?;
+    // Use the real Ghostty word selection across a soft-wrapped row.
+    let small = Size::new(8, 4).unwrap();
+    let shared2 = Arc::new(Shared::new(small).map_err(|e| e.to_string())?);
+    let mut words = ghostty::Backend::new(small, 1000, shared2).map_err(|e| e.to_string())?;
+    words.write(b"12345 abcdef");
+    let (_, grid) = snapshot(&mut words);
+    check(
+        grid[7].flags & 256 != 0 && words.word_range(6) == Some((6, 11)),
+        "word selection follows soft-wrapped text",
+    )?;
+    for _ in 0..30 {
+        words.write(b"\r\nrow");
+    }
+    words.scroll(Some(10));
+    let offset = snapshot(&mut words).0.display_offset;
+    words.write(b"\x1b[>31u"); // Kitty extended keyboard reporting, including modifiers.
+    let _ = words.key_input(1, 56, 2, 0, 0, b""); // Control key, no text input.
+    check(
+        offset > 0 && snapshot(&mut words).0.display_offset == offset,
+        "modifier-only Kitty key events preserve scrolled viewport",
+    )?;
     Ok(())
 }
 fn emit() -> io::Result<()> {

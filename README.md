@@ -98,7 +98,8 @@ Arch package recipe is in `PKGBUILD`.
   `codex -c 'tui.notification_method="osc9"'`; the application's own identity
   is still MyTerm. Multipart OSC 99, response/action reporting, and icon
   protocol negotiation are not advertised.
-- Text selection damages only changed rows and copies Unicode without a
+- Text selection preserves hues with a slightly desaturated foreground and
+  tinted background, damages only changed rows and copies Unicode without a
   temporary string per cell. The overview draws directly into the same
   window buffer, reusing one cell scratch vector and freeing it on close.
 - The terminal uses its own minimal Fusion/black style rather than loading

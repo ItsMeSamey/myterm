@@ -151,7 +151,7 @@ public:
                 // terminal model/PTY, but allocate no UI grid.
                 myterm_drain(session_.get());
                 dispatchNotices();
-                if (isVisible()) { resizeModel(); refresh(); }
+                if (isVisible()) { snapshotDirty_=true; schedulePaint(); }
                 else if(previewChanged_) previewChanged_();
             });
         } else {
@@ -187,7 +187,8 @@ public:
     }
     void setDamageCallback(std::function<void(const QRegion &)> cb) {damageCallback_=std::move(cb);}
     void setPreviewCallback(std::function<void()> cb){previewChanged_=std::move(cb);}
-    bool paintPreview(QPainter &painter,const QRect &target,std::vector<MytermCell> &scratch,QString &text) {
+    int previewFontSize()const{return fontSize_;}
+    bool paintPreview(QPainter &painter,const QRect &target,std::vector<MytermCell> &scratch,QString &text,const std::shared_ptr<const FontSet>&font) {
         if(!session_ || target.isEmpty())return false;
         MytermSnapshot meta{};
         size_t n=myterm_snapshot(session_.get(),scratch.data(),scratch.size(),&meta);
@@ -197,7 +198,7 @@ public:
         // merely because they were previewed. The scratch vector is shared.
         struct Release {MytermSession *session;bool hidden;~Release(){if(hidden)myterm_release_render_cache(session);} } release{session_.get(),!isVisible()};
         if(n>scratch.size() || n!=size_t(meta.cols)*meta.rows || !meta.cols || !meta.rows)return false;
-        auto font=sharedFonts(fontSize_,this);
+        if(!font)return false;
         const qreal baseWidth=meta.cols*font->cellWidth,baseHeight=meta.rows*font->cellHeight;
         const qreal scale=std::min(target.width()/baseWidth,target.height()/baseHeight);
         if(scale<=0)return false;
@@ -271,12 +272,32 @@ public:
             QApplication::sendEvent(this,&move);
             QMouseEvent release(QEvent::MouseButtonRelease,b,mapToGlobal(b.toPoint()),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
             QApplication::sendEvent(this,&release);
-            const bool exact=selectionActive_ && selectionRange()==std::make_pair(start,start+n-1);
+            const QColor fg=effectiveFg(start),bg=effectiveBg(start);
+            const bool exact=selectionActive_ && selectionRange()==std::make_pair(start,start+n-1)
+                && fg.red()>fg.green()+20 && fg.red()>fg.blue()+20 && bg==QColor(48,48,57);
             if(exact && QGuiApplication::platformName()=="offscreen"){
                 copy();
                 if(QApplication::clipboard()->text()!=marker){clearSelection();return false;}
             }
-            clearSelection();schedulePaint();return exact;
+            if(!exact){clearSelection();return false;}
+            const auto mid=point(start+n/2);
+            QMouseEvent dbl(QEvent::MouseButtonDblClick,mid,mapToGlobal(mid.toPoint()),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&dbl);
+            QMouseEvent up(QEvent::MouseButtonRelease,mid,mapToGlobal(mid.toPoint()),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&up);
+            if(!selectionActive_||selectionRange()!=std::make_pair(start,start+n-1)){clearSelection();return false;}
+            QKeyEvent ctrl(QEvent::KeyPress,Qt::Key_Control,Qt::ControlModifier);
+            QKeyEvent shift(QEvent::KeyPress,Qt::Key_Shift,Qt::ControlModifier|Qt::ShiftModifier);
+            QApplication::sendEvent(this,&ctrl);QApplication::sendEvent(this,&shift);
+            if(!selectionActive_||selectionRange()!=std::make_pair(start,start+n-1)){clearSelection();return false;}
+            QKeyEvent copyKey(QEvent::KeyPress,Qt::Key_C,Qt::ControlModifier|Qt::ShiftModifier);
+            QApplication::sendEvent(this,&copyKey);
+            if(QGuiApplication::platformName()=="offscreen"&&QApplication::clipboard()->text()!=marker){clearSelection();return false;}
+            QKeyEvent shiftUp(QEvent::KeyRelease,Qt::Key_Shift,Qt::ControlModifier);
+            QKeyEvent ctrlUp(QEvent::KeyRelease,Qt::Key_Control,Qt::NoModifier);
+            QApplication::sendEvent(this,&shiftUp);QApplication::sendEvent(this,&ctrlUp);
+            const bool kept=selectionActive_&&selectionRange()==std::make_pair(start,start+n-1);
+            lastDoubleClick_.invalidate();clearSelection();schedulePaint();return kept;
         }
         return false;
     }
@@ -398,6 +419,7 @@ public:
     }
 
     void copy() {
+        syncPending();
         if (!selectionActive_ || !meta_.cols || cells_.empty()) return;
         const auto [first, last] = selectionRange();
         QString result;
@@ -405,7 +427,7 @@ public:
         for (size_t index = first; index <= last && index < cells_.size(); ++index) {
             const MytermCell &cell = cells_[index];
             if (!(cell.flags & MYTERM_SPACER)) appendCell(result, cell);
-            if ((index + 1) % meta_.cols == 0 && index != last) {
+            if ((index + 1) % meta_.cols == 0 && index != last && !(cell.flags&MYTERM_WRAPPED_ROW)) {
                 while (result.endsWith(QLatin1Char(' '))) result.chop(1);
                 result.append(QLatin1Char('\n'));
             }
@@ -415,6 +437,7 @@ public:
     }
 
     void paste(QClipboard::Mode source = QClipboard::Clipboard) {
+        syncPending();
         const auto text = QApplication::clipboard()->text(source);
         if (text.size() > maxPasteBytes) { QApplication::beep(); return; }
         QByteArray bytes = text.toUtf8();
@@ -448,6 +471,7 @@ public:
 
 protected:
     void paintEvent(QPaintEvent *event) override {
+        syncPending();
         if (!fontSet_) updateMetrics();
         QPainter painter(this);
         painter.fillRect(event->rect(), defaultBg_);
@@ -579,12 +603,14 @@ protected:
     }
 
     void focusInEvent(QFocusEvent *event) override {
+        syncPending();
         QWidget::focusInEvent(event);
         if (meta_.mode & MYTERM_FOCUS_REPORT) sendInput("\x1b[I", false);
         schedulePaint();
     }
 
     void focusOutEvent(QFocusEvent *event) override {
+        syncPending();
         if (session_) for(size_t i=1;i<176;++i) if(keysReported.test(i))
             myterm_key(session_.get(),0,uint32_t(i),0,0,keyBases[i],nullptr,0);
         keysReported.reset();keysDown.reset();
@@ -596,6 +622,7 @@ protected:
     bool focusNextPrevChild(bool) override { return false; }
 
     void keyPressEvent(QKeyEvent *event) override {
+        syncPending();
         const auto mods = event->modifiers();
         const bool ctrl = mods.testFlag(Qt::ControlModifier);
         const bool shift = mods.testFlag(Qt::ShiftModifier);
@@ -629,10 +656,11 @@ protected:
         }
         // IME/pasted multi-character text is already composed, not a physical key.
         if(!event->key() && event->text().size()>1) {sendInput(event->text().toUtf8());event->accept();return;}
+        const bool modifierOnly=event->key()==Qt::Key_Control||event->key()==Qt::Key_Shift||event->key()==Qt::Key_Alt||event->key()==Qt::Key_Meta||event->key()==Qt::Key_AltGr||event->key()==Qt::Key_CapsLock||event->key()==Qt::Key_NumLock||event->key()==Qt::Key_ScrollLock;
         const auto k=termKey(event,keysDown,false);
         if(session_ && (k.key||!k.text.isEmpty())){
             const int rc=myterm_key(session_.get(),event->isAutoRepeat()?2:1,k.key,k.mods,k.consumed,k.base,reinterpret_cast<const uint8_t*>(k.text.constData()),size_t(k.text.size()));
-            if(rc>=0){if(rc>0){if(k.key&&k.key<176){keysDown.set(k.key);keyBases[k.key]=k.base;if(rc==2)keysReported.set(k.key);}clearSelection();schedulePaint();} else QApplication::beep();event->accept();return;}
+            if(rc>=0){if(rc>0){if(k.key&&k.key<176){keysDown.set(k.key);keyBases[k.key]=k.base;if(rc==2)keysReported.set(k.key);}if(!modifierOnly){clearSelection();schedulePaint();}} else QApplication::beep();event->accept();return;}
             if(myterm_kitty_keyboard_flags(session_.get())){event->accept();return;}
         }
         const QByteArray bytes = encodeKey(event);
@@ -669,6 +697,7 @@ protected:
     }
 
     void mousePressEvent(QMouseEvent *event) override {
+        syncPending();
         setFocus(Qt::MouseFocusReason);
         if (reportsMouse(event->modifiers())) {
             int button = mouseButton(event->button());
@@ -684,7 +713,16 @@ protected:
         }
         if (event->button() == Qt::LeftButton && !cells_.empty()) {
             const auto previous = selectionActive_ ? std::optional(selectionRange()) : std::nullopt;
-            selectionAnchor_ = selectionEnd_ = indexAt(event->position());
+            const auto index=indexAt(event->position());
+            if(event->modifiers().testFlag(Qt::ShiftModifier) && selectionActive_){
+                wordSelecting_=false;selecting_=true;moveSelection(index);event->accept();return;
+            }
+            if(lastDoubleClick_.isValid() && lastDoubleClick_.elapsed()<=QApplication::doubleClickInterval() && (event->position()-lastDoublePoint_).manhattanLength()<QApplication::startDragDistance()){
+                lastDoubleClick_.invalidate();
+                auto bounds=lineRange(index);selectionAnchor_=bounds.first;selectionEnd_=bounds.second;wordOrigin_=bounds;wordSelecting_=true;lineSelecting_=true;
+            }else{
+                selectionAnchor_=selectionEnd_=index;wordSelecting_=false;lineSelecting_=false;
+            }
             selectionActive_ = true;
             selecting_ = true;
             QRegion damage=rangeRows(selectionRange());
@@ -695,7 +733,18 @@ protected:
         QWidget::mousePressEvent(event);
     }
 
+    void mouseDoubleClickEvent(QMouseEvent *event) override {
+        syncPending();
+        if(event->button()!=Qt::LeftButton || reportsMouse(event->modifiers()) || cells_.empty()){mousePressEvent(event);return;}
+        const auto old=selectionActive_?std::optional(selectionRange()):std::nullopt;
+        wordOrigin_=wordRange(indexAt(event->position()));
+        selectionAnchor_=wordOrigin_.first;selectionEnd_=wordOrigin_.second;
+        wordSelecting_=true;lineSelecting_=false;selectionActive_=true;selecting_=true;
+        lastDoubleClick_.restart();lastDoublePoint_=event->position();
+        QRegion r=rangeRows(wordOrigin_);if(old)r+=rangeRows(*old);schedulePaint(r);event->accept();
+    }
     void mouseMoveEvent(QMouseEvent *event) override {
+        syncPending();
         if (reportsMouse(event->modifiers()) &&
             ((meta_.mode & MYTERM_MOUSE_MOTION) || ((meta_.mode & MYTERM_MOUSE_DRAG) && event->buttons()))) {
             reportMouse((event->buttons() ? activeMouseButton_ : MouseRelease) + 32,
@@ -710,6 +759,7 @@ protected:
     }
 
     void mouseReleaseEvent(QMouseEvent *event) override {
+        syncPending();
         if (reportsMouse(event->modifiers())) {
             int button = mouseButton(event->button());
             if (button >= 0) {
@@ -727,6 +777,7 @@ protected:
     }
 
     void wheelEvent(QWheelEvent *event) override {
+        syncPending();
         if (!ready()) return;
         if (event->modifiers().testFlag(Qt::ControlModifier)) {
             if (event->angleDelta().y()) changeFont(event->angleDelta().y() > 0 ? 1 : -1);
@@ -857,8 +908,10 @@ private:
         }
     }
 
-    void refresh() {
+    void syncPending() {if(snapshotDirty_)refresh(false);}
+    void refresh(bool repaint=true) {
         if (!ready() || !isVisible()) return;
+        snapshotDirty_=false;
         MytermSnapshot current{};
         // Reuse one caller-owned buffer. If a resize races notification, retry
         // once against the required size; the next readiness edge will finish.
@@ -874,11 +927,14 @@ private:
                                 || current.cols != meta_.cols || current.rows != meta_.rows))
             clearSelection();
         cells_.resize(required);
+        if(cells_.capacity()>8192 && cells_.capacity()>required*3) {
+            std::vector<MytermCell>(cells_).swap(cells_);
+        }
         meta_ = current;
         for (const auto &cell : cells_) {
             if (cell.flags & MYTERM_DEFAULT_BG) { defaultBg_ = rgb(cell.bg); break; }
         }
-        schedulePaint();
+        if(repaint)schedulePaint();
     }
 
     static void appendCell(QString &target, const MytermCell &cell) {
@@ -905,29 +961,68 @@ private:
         const auto [first, last] = selectionRange();
         return index >= first && index <= last;
     }
+    static QColor selectionBg(const MytermCell &cell) {
+        // Retain a quarter of an explicitly colored cell background.
+        if(cell.flags&MYTERM_DEFAULT_BG)return QColor(48,48,57);
+        const QColor original=rgb(cell.bg);
+        return QColor((3*48+original.red()+2)/4,(3*48+original.green()+2)/4,(3*57+original.blue()+2)/4);
+    }
+    static QColor selectionFg(const MytermCell &cell) {
+        const QColor original=rgb(cell.fg), bg=selectionBg(cell);
+        const auto luma=[](int r,int g,int b){return (54*r+183*g+19*b+128)>>8;};
+        const int grey=luma(original.red(),original.green(),original.blue());
+        // Desaturate only slightly. Dark ANSI colors are lifted toward white
+        // enough to remain readable on the selected background.
+        int r=(7*original.red()+grey+4)/8,g=(7*original.green()+grey+4)/8,b=(7*original.blue()+grey+4)/8;
+        const int current=luma(r,g,b),floor=std::min(215,std::max(136,luma(bg.red(),bg.green(),bg.blue())+95));
+        if(current<floor){
+            const int d=255-current,n=floor-current;
+            r+=(255-r)*n/d;g+=(255-g)*n/d;b+=(255-b)*n/d;
+        }
+        return QColor(r,g,b);
+    }
     QColor effectiveFg(size_t index) const {
-        if (selected(index)) return QColor(255, 255, 255);
-        return rgb(cells_[index].fg);
+        return selected(index)?selectionFg(cells_[index]):rgb(cells_[index].fg);
     }
     QColor effectiveBg(size_t index) const {
-        if (selected(index)) return QColor(48, 48, 57);
-        return rgb(cells_[index].bg);
+        return selected(index)?selectionBg(cells_[index]):rgb(cells_[index].bg);
     }
     QRegion rangeRows(std::pair<size_t,size_t> range) const {
         if(!meta_.cols)return {};
         const int first=int(range.first/meta_.cols),last=int(range.second/meta_.cols);
         return QRegion(QRect(0,margin+first*cellHeight_,width(),(last-first+1)*cellHeight_));
     }
+    std::pair<size_t,size_t> wordRange(size_t index) const {
+        uint32_t first=uint32_t(index),last=first;
+        if(session_)myterm_word_range(session_.get(),uint32_t(index),&first,&last);
+        const size_t limit=cells_.empty()?0:cells_.size()-1;
+        return {std::min<size_t>(first,limit),std::min<size_t>(last,limit)};
+    }
+    std::pair<size_t,size_t> lineRange(size_t index)const {
+        if(!meta_.cols||cells_.empty())return {index,index};
+        const size_t cols=meta_.cols;
+        size_t first=(index/cols)*cols,last=std::min(first+cols-1,cells_.size()-1);
+        while(first>=cols&&(cells_[first-1].flags&MYTERM_WRAPPED_ROW))first-=cols;
+        while(last+cols<cells_.size()&&(cells_[last].flags&MYTERM_WRAPPED_ROW))last+=cols;
+        return {first,last};
+    }
     void moveSelection(size_t end) {
-        if(end==selectionEnd_)return;
-        // Only rows whose selection state can change: the moving endpoint
-        // and intervening rows. No viewport-wide repaint or copy.
-        const std::pair<size_t,size_t> changed=std::minmax(selectionEnd_,end);
-        selectionEnd_=end;
-        schedulePaint(rangeRows(changed));
+        const auto before=selectionRange();
+        if(wordSelecting_){
+            const auto target=lineSelecting_?lineRange(end):wordRange(end);
+            if(end<wordOrigin_.first){selectionAnchor_=wordOrigin_.second;selectionEnd_=target.first;}
+            else if(end>wordOrigin_.second){selectionAnchor_=wordOrigin_.first;selectionEnd_=target.second;}
+            else{selectionAnchor_=wordOrigin_.first;selectionEnd_=wordOrigin_.second;}
+        }else selectionEnd_=end;
+        const auto after=selectionRange();
+        if(before==after)return;
+        QRegion changed;
+        if(before.first!=after.first)changed+=rangeRows(std::minmax(before.first,after.first));
+        if(before.second!=after.second)changed+=rangeRows(std::minmax(before.second,after.second));
+        schedulePaint(changed);
     }
     void clearSelection() {
-        selectionActive_ = false; selecting_ = false;
+        selectionActive_ = false; selecting_ = false;wordSelecting_=false;lineSelecting_=false;
     }
     size_t indexAt(const QPointF &pos) const {
         if (!meta_.cols || !meta_.rows) return 0;
@@ -1116,7 +1211,9 @@ private:
     int requestedCols_ = 80, requestedRows_ = 24;
     int sentCellWidth_ = 0, sentCellHeight_ = 0;
     int activeMouseButton_ = MouseRelease, wheelRemainder_ = 0, pixelRemainder_ = 0;
-    bool selectionActive_ = false, selecting_ = false;
+    bool selectionActive_ = false, selecting_ = false,wordSelecting_=false,lineSelecting_=false;
+    std::pair<size_t,size_t> wordOrigin_{};QElapsedTimer lastDoubleClick_;QPointF lastDoublePoint_;
+    bool snapshotDirty_=false;
     size_t selectionAnchor_ = 0, selectionEnd_ = 0;
 };
 
@@ -1126,7 +1223,7 @@ public:
     explicit Overview(QWidget *parent=nullptr):QWidget(parent) {
         setFocusPolicy(Qt::StrongFocus);setAttribute(Qt::WA_OpaquePaintEvent);
         setMouseTracking(true);refresh_.setSingleShot(true);
-        connect(&refresh_,&QTimer::timeout,this,[this]{if(isVisible())damage(rect());});
+        connect(&refresh_,&QTimer::timeout,this,[this]{QRegion r;r.swap(pending_);if(isVisible())damage(r);});
     }
     void setCallbacks(std::function<void(int)> choose,std::function<void()> close,std::function<void(const QRegion&)> paint) {
         choose_=std::move(choose);close_=std::move(close);damage_=std::move(paint);
@@ -1140,15 +1237,34 @@ public:
     int selected()const{return selected_;}
     int renderedTiles()const{return renderedTiles_;}
     QRect cardRect(int i)const{return cards_.value(i);}
-    void outputChanged(){if(isVisible()&&!refresh_.isActive())refresh_.start(66);}
+    void outputChanged(TerminalView *view){
+        if(!isVisible())return;
+        for(int i=0;i<entries_.size();++i)if(entries_[i].view==view){pending_+=previewRect(i);break;}
+        if(!pending_.isEmpty()&&!refresh_.isActive())refresh_.start(66);
+    }
+    bool verifyPartialPaint() {
+        if(entries_.isEmpty())return false;
+        if(QGuiApplication::platformName().startsWith("wayland"))return !borderRegion(0).intersects(previewRect(0));
+        // Drain initial full expose/update before deliberately measuring partial
+        // damage. This is test-only; production does not spin an event loop.
+        QCoreApplication::processEvents();
+        repaint(borderRegion(0));if(renderedTiles_!=0){fprintf(stderr,"overview border repaint rendered %d tiles\n",renderedTiles_);return false;}
+        repaint(previewRect(0));if(renderedTiles_!=1){fprintf(stderr,"overview tile repaint rendered %d tiles\n",renderedTiles_);return false;}return true;
+    }
     void cycle(int delta){if(!entries_.isEmpty())setSelected((selected_+delta+entries_.size())%entries_.size());}
     void release() {
-        refresh_.stop();entries_.clear();cards_.clear();
+        refresh_.stop();entries_.clear();cards_.clear();pending_=QRegion();fonts_.clear();
         // No screenshot cache; release the shared scratch when not in overview.
         std::vector<MytermCell>().swap(scratch_);QString().swap(text_);
     }
 protected:
-    void resizeEvent(QResizeEvent*)override{layoutCards();}
+    void resizeEvent(QResizeEvent*)override{pending_=QRegion();layoutCards();}
+    bool event(QEvent *event)override{
+#if QT_VERSION >= QT_VERSION_CHECK(6,6,0)
+        if(event->type()==QEvent::DevicePixelRatioChange){fonts_.clear();update();}
+#endif
+        return QWidget::event(event);
+    }
     void paintEvent(QPaintEvent *event)override {
         QPainter painter(this);painter.fillRect(event->rect(),Qt::black);
         painter.setRenderHint(QPainter::Antialiasing,false);
@@ -1158,9 +1274,13 @@ protected:
             if(!event->region().intersects(card))continue;
             const bool selected=i==selected_,hovered=i==hovered_;
             painter.fillRect(card,selected?QColor(48,48,57):hovered?QColor(31,31,35):QColor(19,19,21));
-            const int gutter=5;
-            const QRect preview=card.adjusted(gutter,gutter,-gutter,-24);
-            if(entries_[i].view && !preview.isEmpty() && entries_[i].view->paintPreview(painter,preview,scratch_,text_))++renderedTiles_;
+            const QRect preview=previewRect(i);
+            if(entries_[i].view && !preview.isEmpty() && event->region().intersects(preview)){
+                const int size=entries_[i].view->previewFontSize();
+                auto &font=fonts_[size];
+                if(!font)font=sharedFonts(size,this);
+                if(entries_[i].view->paintPreview(painter,preview,scratch_,text_,font))++renderedTiles_;
+            }
             painter.setPen(selected?Qt::white:QColor(185,185,190));
             painter.setFont(QApplication::font());
             painter.drawText(card.adjusted(8,card.height()-23,-8,-3),Qt::AlignVCenter|Qt::AlignLeft,
@@ -1172,9 +1292,9 @@ protected:
         const int next=indexAt(event->position().toPoint());
         if(next==hovered_)return;
         const int before=hovered_;hovered_=next;
-        QRegion changed(cards_.value(before));changed+=cards_.value(next);damage(changed);
+        QRegion changed=borderRegion(before);changed+=borderRegion(next);damage(changed);
     }
-    void leaveEvent(QEvent *event)override {const int old=hovered_;hovered_=-1;damage(cards_.value(old));QWidget::leaveEvent(event);}
+    void leaveEvent(QEvent *event)override {const int old=hovered_;hovered_=-1;damage(borderRegion(old));QWidget::leaveEvent(event);}
     void mousePressEvent(QMouseEvent *event)override {
         if(event->button()==Qt::LeftButton){const int index=indexAt(event->position().toPoint());if(index>=0&&choose_)choose_(index);event->accept();return;}
         QWidget::mousePressEvent(event);
@@ -1193,7 +1313,9 @@ protected:
     }
 private:
     void damage(const QRegion &r){if(!r.isEmpty()){if(damage_)damage_(r);else update(r);}}
-    void setSelected(int index){if(index==selected_)return;QRegion r(cards_.value(selected_));selected_=index;r+=cards_.value(selected_);damage(r);}
+    QRect previewRect(int i)const{return cards_.value(i).adjusted(5,5,-5,-24);}
+    QRegion borderRegion(int i)const{return QRegion(cards_.value(i)).subtracted(previewRect(i));}
+    void setSelected(int index){if(index==selected_)return;QRegion r=borderRegion(selected_);selected_=index;r+=borderRegion(selected_);damage(r);}
     int indexAt(const QPoint &p)const{for(int i=0;i<cards_.size();++i)if(cards_[i].contains(p))return i;return -1;}
     void layoutCards(){
         cards_.clear();const int count=entries_.size();if(!count)return;
@@ -1211,6 +1333,7 @@ private:
     }
     QList<Entry> entries_;QList<QRect> cards_;std::vector<MytermCell> scratch_;QString text_;
     int selected_=0,hovered_=-1,columns_=1,renderedTiles_=0;QTimer refresh_;
+    QRegion pending_;QHash<int,std::shared_ptr<const FontSet>> fonts_;
     std::function<void(int)> choose_;std::function<void()> close_;std::function<void(const QRegion&)> damage_;
 };
 
@@ -1356,7 +1479,7 @@ public:
         if(surface_->currentWidget()!=overview_||overview_->entries().size()!=totalViews()||countVisible()!=0)return false;
         for(auto*v:views)if(v->fontIdentity()!=nullptr)return false;
         auto pixels=overview_->grab().toImage();
-        if(pixels.isNull()||unsigned(overview_->renderedTiles())!=totalViews())return false;
+        if(pixels.isNull()||unsigned(overview_->renderedTiles())!=totalViews()||!overview_->verifyPartialPaint())return false;
         QKeyEvent close(QEvent::KeyPress,Qt::Key_Space,Qt::ControlModifier);
         QApplication::sendEvent(overview_,&close);
         if(surface_->currentWidget()!=tabs_||countVisible()!=views.size())return false;
@@ -1446,7 +1569,7 @@ private:
     TerminalView *makeView(QWidget *parent, const QByteArray &dir = {}) {
         auto *view = new TerminalView(dir.isEmpty()?cwd_:dir, shell_, history_, fontSize_, parent);
         view->setZoomCallback([this] {toggleOverview();});
-        view->setPreviewCallback([this]{if(overview_)overview_->outputChanged();});
+        view->setPreviewCallback([this,view]{if(overview_)overview_->outputChanged(view);});
         view->setGroupCallback([this](int delta){switchGroup(delta);});
         view->setDamageCallback([this,view](const QRegion &r){queueDamage(view,r);});
         view->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -1802,8 +1925,8 @@ int main(int argc, char **argv) {
         QElapsedTimer activation; activation.start();
         while(!window.isActiveWindow() && activation.elapsed()<200) {app.processEvents(); QThread::msleep(5);}
         app.processEvents();
-        if (!window.verifyKittyBindings(window.isActiveWindow())) { qCritical("MyTerm Kitty tab bindings self-test failed"); return 1; }
-        if (!window.verifyZoom()) { qCritical("MyTerm pane zoom/restore self-test failed"); return 1; }
+        if (!window.verifyKittyBindings(window.isActiveWindow())) { fprintf(stderr,"MyTerm Kitty tab bindings self-test failed\n"); return 1; }
+        if (!window.verifyZoom()) { fprintf(stderr,"MyTerm pane zoom/restore self-test failed\n"); return 1; }
         auto *view = window.activeView();
         if(view)view->reportFont();
         if (!view || !view->ready()) { qCritical("MyTerm self-test could not create shell"); return 1; }

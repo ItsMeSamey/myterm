@@ -10,7 +10,8 @@ enum {
  MYTERM_BOLD = 1u << 0, MYTERM_ITALIC = 1u << 1,
  MYTERM_UNDERLINE = 1u << 2, MYTERM_STRIKE = 1u << 3,
  MYTERM_WIDE = 1u << 4, MYTERM_SPACER = 1u << 5,
- MYTERM_DIM = 1u << 6, MYTERM_DEFAULT_BG = 1u << 7
+ MYTERM_DIM = 1u << 6, MYTERM_DEFAULT_BG = 1u << 7,
+ MYTERM_WRAPPED_ROW = 1u << 8 /* only on last cell of a soft-wrapped row */
 };
 enum {
  MYTERM_APP_CURSOR = 1u << 0, MYTERM_APP_KEYPAD = 1u << 1,
@@ -49,6 +50,7 @@ void myterm_free(MytermSession *session);
 size_t myterm_cwd(MytermSession *, uint8_t *out, size_t capacity);
 uint32_t myterm_foreground_codex(MytermSession *);
 int myterm_protocol_test(int visual);
+int myterm_word_range(MytermSession *, uint32_t index, uint32_t *first, uint32_t *last);
 typedef struct MytermNotice {
  uint32_t kind, title_len, body_len;
  uint8_t title[256], body[2048];

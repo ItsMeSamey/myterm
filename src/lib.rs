@@ -874,6 +874,27 @@ pub unsafe extern "C" fn myterm_memory(
     }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_word_range(
+    session: *mut MytermSession,
+    index: u32,
+    first: *mut u32,
+    last: *mut u32,
+) -> c_int {
+    let (Some(s), Some(first), Some(last)) = (
+        unsafe { session.as_ref() },
+        unsafe { first.as_mut() },
+        unsafe { last.as_mut() },
+    ) else {
+        return 0;
+    };
+    let Some((a, b)) = mutex(&s.terminal).word_range(index) else {
+        return 0;
+    };
+    *first = a;
+    *last = b;
+    1
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_key(
     session: *mut MytermSession,
     action: u32,
