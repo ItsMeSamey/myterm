@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=24
+pkgrel=25
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 license=('custom:Unspecified')
@@ -35,8 +35,8 @@ check() {
     "$srcdir/build/myterm" --protocol-test
     env -u DISPLAY -u WAYLAND_DISPLAY HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_TEST_BUS=1 dbus-run-session -- "$srcdir/build/myterm" --self-test-notifications
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh "$srcdir/build/myterm" --damage-test
-    for panes in 1 4 16; do
-      env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh timeout 10s "$srcdir/build/myterm" --self-test --panes "$panes"
+    for panes in 1 4 5 16 17 30; do
+      env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh timeout 20s "$srcdir/build/myterm" --self-test --panes "$panes"
     done
 }
 

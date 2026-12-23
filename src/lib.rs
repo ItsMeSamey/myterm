@@ -793,6 +793,13 @@ pub unsafe extern "C" fn myterm_scroll(session: *mut MytermSession, lines: i32) 
     }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_scroll_fraction(session:*mut MytermSession,numerator:u32,denominator:u32) {
+    if let Some(s)=unsafe{session.as_ref()} {
+        mutex(&s.terminal).scroll_fraction(numerator,denominator);
+        s.shared.command.signal();s.shared.ready.signal();
+    }
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_scroll_bottom(session: *mut MytermSession) {
     if let Some(s) = unsafe { session.as_ref() } {
         mutex(&s.terminal).scroll(None);

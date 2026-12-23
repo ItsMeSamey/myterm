@@ -28,18 +28,18 @@ enum {
  MYTERM_UI_OVERVIEW_CYCLE,MYTERM_UI_FONT_ALL,MYTERM_UI_FONT_PANE,MYTERM_UI_FOCUS_CHANGED,
  MYTERM_UI_SELECT_GROUP,MYTERM_UI_UNZOOM
 };
-enum { MYTERM_UI_ACTION_LIMIT=160, MYTERM_UI_PANE_LIMIT=32 };
+
 /* UI model is owned by one GUI thread; no callback or widget pointer is stored.
-   event() requires a full action-limit buffer, otherwise state isn't changed. */
+   event() returns a borrowed action batch valid until next event() or free.
+   The caller must finish projection before dispatching another event. */
 MytermUiModel *myterm_ui_new(uint32_t font);
 void myterm_ui_free(MytermUiModel *);
-size_t myterm_ui_event(MytermUiModel *,uint32_t kind,uint32_t id,int32_t arg,MytermUiAction *,size_t capacity);
+size_t myterm_ui_event(MytermUiModel *,uint32_t kind,uint32_t id,int32_t arg,const MytermUiAction **);
 int myterm_ui_state(const MytermUiModel *,MytermUiState *);
 size_t myterm_ui_group_panes(const MytermUiModel *,uint32_t group,uint32_t *,size_t capacity);
 uint32_t myterm_ui_group_id(const MytermUiModel *,uint32_t index);
 uint32_t myterm_ui_pane_font(const MytermUiModel *,uint32_t pane);
 size_t myterm_ui_overview_entries(const MytermUiModel *,MytermUiEntry *,size_t capacity);
-int32_t myterm_ui_cards(size_t count,int32_t width,int32_t height,MytermUiRect *,size_t capacity);
 int32_t myterm_ui_group_cards(const MytermUiEntry*,size_t count,int32_t width,int32_t height,MytermUiRect *panes,MytermUiRect *groups,size_t capacity);
 int32_t myterm_ui_card_neighbor(const MytermUiRect*,size_t count,size_t selected,uint8_t direction);
 int32_t myterm_ui_hit_card(const MytermUiRect *,size_t count,int32_t x,int32_t y);
@@ -55,6 +55,7 @@ void myterm_pane_selection_clear(MytermPaneUi *,MytermSession *);
 void myterm_pane_reset_click(MytermPaneUi *);
 int myterm_pane_mouse(MytermPaneUi *,MytermSession *,const MytermPaneMouseEvent *,MytermPaneMousePlan *,MytermPaneMouseReport *,size_t);
 int myterm_pane_context_owned(MytermPaneUi *,uint32_t,uint32_t,uint32_t);
+int myterm_pane_scroll_thumb_allowed(const MytermPaneUi *,uint32_t mode,uint32_t exited,uint32_t mods);
 int myterm_pane_pointer_local(const MytermPaneUi *,uint32_t,uint32_t);
 /* Native key boundary: Qt supplies key/scancode, normalized modifier bits,
    lowercased Unicode scalar for non-ASCII key names and borrowed UTF-16 text.

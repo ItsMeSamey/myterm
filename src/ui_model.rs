@@ -2,10 +2,7 @@
 //! QWidget and QSplitter are a projection, never the authority for pane order.
 use std::os::raw::c_int;
 
-const GROUP_LIMIT: usize = 16;
-const PANE_LIMIT: usize = 32;
-const GROUP_PANE_LIMIT: usize = 16;
-const ACTION_LIMIT: usize = 160;
+
 const HORIZONTAL: u32 = 1;
 const VERTICAL: u32 = 2;
 
@@ -119,7 +116,7 @@ struct Overview {
 }
 pub struct MytermUiModel {
     groups: Vec<Group>,
-    nodes: Vec<Node>,
+    nodes: std::collections::HashMap<u32,Node>,
     current: u32,
     next_id: u32,
     font: u32,
@@ -130,14 +127,14 @@ pub struct MytermUiModel {
 impl MytermUiModel {
     fn new(font: u32) -> Self {
         Self {
-            groups: Vec::with_capacity(GROUP_LIMIT),
-            nodes: Vec::with_capacity(PANE_LIMIT * 2 + GROUP_LIMIT),
+            groups: Vec::new(),
+            nodes: std::collections::HashMap::new(),
             current: 0,
             next_id: 1,
             font: font.clamp(7, 30),
             zoom: 0,
             overview: None,
-            actions: Vec::with_capacity(ACTION_LIMIT),
+            actions: Vec::new(),
         }
     }
     fn alloc(&mut self) -> u32 {
@@ -150,13 +147,12 @@ impl MytermUiModel {
     }
     fn emit(&mut self, kind: u32, a: u32, b: u32, c: u32, d: u32) {
         self.actions.push(MytermUiAction { kind, a, b, c, d });
-        debug_assert!(self.actions.len() <= ACTION_LIMIT);
     }
     fn node(&self, id: u32) -> Option<&Node> {
-        self.nodes.iter().find(|n| n.id == id)
+        self.nodes.get(&id)
     }
     fn node_mut(&mut self, id: u32) -> Option<&mut Node> {
-        self.nodes.iter_mut().find(|n| n.id == id)
+        self.nodes.get_mut(&id)
     }
     fn group(&self, id: u32) -> Option<&Group> {
         self.groups.iter().find(|g| g.id == id)
@@ -207,27 +203,18 @@ impl MytermUiModel {
             .find(|g| g.root == root)
             .map_or(0, |g| g.id)
     }
-    fn collect(&self, id: u32, out: &mut [u32; PANE_LIMIT], n: &mut usize) {
-        match self.node(id).map(|x| &x.kind) {
-            Some(NodeKind::Pane { .. }) => {
-                debug_assert!(*n < PANE_LIMIT);
-                out[*n] = id;
-                *n += 1;
+    fn panes_in(&self, g: u32) -> (Vec<u32>, usize) {
+        let mut ids = Vec::new();
+        let mut pending = Vec::new();
+        if let Some(g) = self.group(g) { pending.push(g.root); }
+        while let Some(id) = pending.pop() {
+            match self.node(id).map(|n| &n.kind) {
+                Some(NodeKind::Pane { .. }) => ids.push(id),
+                Some(NodeKind::Split { children, .. }) => pending.extend(children.iter().rev()),
+                None => {}
             }
-            Some(NodeKind::Split { children, .. }) => {
-                for &child in children {
-                    self.collect(child, out, n);
-                }
-            }
-            None => {}
         }
-    }
-    fn panes_in(&self, g: u32) -> ([u32; PANE_LIMIT], usize) {
-        let mut ids = [0; PANE_LIMIT];
-        let mut n = 0;
-        if let Some(g) = self.group(g) {
-            self.collect(g.root, &mut ids, &mut n);
-        }
+        let n = ids.len();
         (ids, n)
     }
     fn active(&self) -> u32 {
@@ -242,13 +229,13 @@ impl MytermUiModel {
     }
     fn total(&self) -> usize {
         self.nodes
-            .iter()
+            .values()
             .filter(|n| matches!(n.kind, NodeKind::Pane { .. }))
             .count()
     }
     fn add_split_node(&mut self, parent: u32, orientation: u32) -> u32 {
         let id = self.alloc();
-        self.nodes.push(Node {
+        self.nodes.insert(id,Node {
             id,
             parent,
             kind: NodeKind::Split {
@@ -266,7 +253,7 @@ impl MytermUiModel {
     }
     fn add_pane(&mut self, parent: u32, index: usize, inherit: u32) -> u32 {
         let id = self.alloc();
-        self.nodes.push(Node {
+        self.nodes.insert(id,Node {
             id,
             parent,
             kind: NodeKind::Pane { font: self.font },
@@ -317,26 +304,24 @@ impl MytermUiModel {
             self.set_focus(pane);
         }
     }
-    fn overview_entries(&self) -> ([MytermUiEntry; PANE_LIMIT], usize) {
-        let mut result = [MytermUiEntry::default(); PANE_LIMIT];
-        let mut n = 0;
-        for (gi, g) in self.groups.iter().enumerate() {
-            let (ids, count) = self.panes_in(g.id);
-            for (pi, &pane) in ids[..count].iter().enumerate() {
-                let font = match self.node(pane).map(|n| &n.kind) {
-                    Some(NodeKind::Pane { font }) => *font,
-                    _ => self.font,
-                };
-                result[n] = MytermUiEntry {
-                    pane,
-                    group: gi as u32,
-                    pane_index: pi as u32,
-                    font,
-                };
-                n += 1;
+    fn overview_entries(&self) -> (Vec<MytermUiEntry>, usize) {
+        let mut result=Vec::with_capacity(self.total());
+        let mut pending=Vec::new();
+        for (gi,g) in self.groups.iter().enumerate(){
+            let mut pi=0;
+            pending.push(g.root);
+            while let Some(id)=pending.pop(){
+                match self.node(id).map(|n|&n.kind){
+                    Some(NodeKind::Pane{font})=>{
+                        result.push(MytermUiEntry{pane:id,group:gi as u32,pane_index:pi,font:*font});
+                        pi+=1;
+                    }
+                    Some(NodeKind::Split{children,..})=>pending.extend(children.iter().rev()),
+                    None=>{}
+                }
             }
         }
-        (result, n)
+        let n=result.len();(result,n)
     }
     fn refresh_overview(&mut self) {
         let Some(mut o) = self.overview else {
@@ -375,19 +360,22 @@ impl MytermUiModel {
         self.emit(SELECT_OVERVIEW, next as u32, o.selected, 0, 0);
     }
     fn new_group(&mut self, panes: usize, inherit: bool) {
+        let needed = panes.checked_mul(2).and_then(|n| n.checked_add(2));
+        if panes == 0 || needed.and_then(|n| u32::try_from(n).ok())
+            .and_then(|n| self.next_id.checked_add(n)).is_none()
+            || self.groups.try_reserve(1).is_err()
+            || self.nodes.try_reserve(needed.unwrap_or(0)).is_err()
+            || self.actions.try_reserve(panes.saturating_mul(4).saturating_add(16)).is_err()
+        {
+            self.emit(BEEP, 0, 0, 0, 0);
+            return;
+        }
         if self.overview.is_some() {
             self.hide_overview();
         }
         let inherit_id = if inherit { self.active() } else { 0 };
         let neighbor = self.group_index(self.current).map_or(0, |x| x + 1);
         self.restore_zoom();
-        if !(1..=GROUP_PANE_LIMIT).contains(&panes)
-            || self.groups.len() >= GROUP_LIMIT
-            || self.total() + panes > PANE_LIMIT
-        {
-            self.emit(BEEP, 0, 0, 0, 0);
-            return;
-        }
         let gid = self.alloc();
         let orientation = if panes == 1 { HORIZONTAL } else { VERTICAL };
         let root = self.add_split_node(0, orientation);
@@ -406,7 +394,7 @@ impl MytermUiModel {
             first = self.add_pane(root, 0, inherit_id);
         } else {
             let mut cols = 1;
-            while cols * cols < panes {
+            while cols < panes.div_ceil(cols) {
                 cols += 1;
             }
             let mut count = 0;
@@ -433,20 +421,19 @@ impl MytermUiModel {
         }
     }
     fn split(&mut self, orientation: u32) {
-        if self.overview.is_some() {
-            self.hide_overview();
-        }
-        self.restore_zoom();
         let active = self.active();
-        let (_, count) = self.panes_in(self.current);
         if active == 0
-            || count >= GROUP_PANE_LIMIT
-            || self.total() >= PANE_LIMIT
+            || self.next_id.checked_add(2).is_none()
+            || self.nodes.try_reserve(2).is_err()
             || !matches!(orientation, HORIZONTAL | VERTICAL)
         {
             self.emit(BEEP, 0, 0, 0, 0);
             return;
         }
+        if self.overview.is_some() {
+            self.hide_overview();
+        }
+        self.restore_zoom();
         let parent = self.parent(active);
         let index = self.index_of_child(parent, active);
         let new;
@@ -470,16 +457,18 @@ impl MytermUiModel {
         self.set_focus(new);
     }
     fn collect_remove(&mut self, id: u32) {
-        // Recursive postorder, no dynamic scratch beyond topology changes.
-        while let Some(&child) = self.children(id).first() {
-            self.children_mut(id).remove(0);
-            self.collect_remove(child);
+        let mut pending = vec![(id, false)];
+        while let Some((id, remove)) = pending.pop() {
+            if remove {
+                self.nodes.remove(&id);
+                self.emit(FORGET_NODE, id, 0, 0, 0);
+            } else {
+                pending.push((id, true));
+                pending.extend(self.children(id).iter().rev().map(|&child| (child, false)));
+            }
         }
-        if let Some(i) = self.nodes.iter().position(|n| n.id == id) {
-            self.nodes.swap_remove(i);
-        }
-        self.emit(FORGET_NODE, id, 0, 0, 0);
     }
+
     fn close_group(&mut self, id: u32) {
         let Some(index) = self.group_index(id) else {
             return;
@@ -525,7 +514,7 @@ impl MytermUiModel {
         let mut parent = self.parent(pane);
         let at = self.index_of_child(parent, pane);
         self.children_mut(parent).remove(at);
-        self.nodes.retain(|n| n.id != pane);
+        self.nodes.remove(&pane);
         self.emit(REMOVE_PANE, pane, 0, 0, 0);
         while parent != root && self.children(parent).len() <= 1 {
             let grand = self.parent(parent);
@@ -538,7 +527,7 @@ impl MytermUiModel {
                 self.children_mut(grand).remove(index);
                 self.emit(REMOVE_SPLIT, parent, 0, 0, 0);
             }
-            self.nodes.retain(|n| n.id != parent);
+            self.nodes.remove(&parent);
             parent = grand;
         }
         if self.group(group).unwrap().focus == pane {
@@ -609,18 +598,16 @@ impl MytermUiModel {
         } else {
             (self.font as i64 + step as i64).clamp(7, 30) as u32
         };
-        let mut ids = [0; PANE_LIMIT];
-        let mut n = 0;
-        for node in &mut self.nodes {
+        let mut ids = Vec::new();
+        for node in self.nodes.values_mut() {
             if let NodeKind::Pane { font } = &mut node.kind {
                 if *font != self.font {
                     *font = self.font;
-                    ids[n] = node.id;
-                    n += 1;
+                    ids.push(node.id);
                 }
             }
         }
-        for id in &ids[..n] {
+        for id in &ids {
             self.emit(SET_FONT, *id, self.font, 0, 0);
         }
     }
@@ -724,21 +711,15 @@ pub unsafe extern "C" fn myterm_ui_event(
     kind: u32,
     id: u32,
     arg: i32,
-    out: *mut MytermUiAction,
-    capacity: usize,
+    out: *mut *const MytermUiAction,
 ) -> usize {
     let Some(model) = (unsafe { model.as_mut() }) else {
         return 0;
     };
-    if out.is_null() || capacity < ACTION_LIMIT {
-        return ACTION_LIMIT;
-    }
+    if out.is_null() { return 0; }
     model.event(kind, id, arg);
-    let count = model.actions.len();
-    unsafe {
-        std::ptr::copy_nonoverlapping(model.actions.as_ptr(), out, count);
-    }
-    count
+    unsafe { *out = model.actions.as_ptr(); }
+    model.actions.len()
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_ui_state(
@@ -798,6 +779,7 @@ pub unsafe extern "C" fn myterm_ui_overview_entries(
     let Some(model) = (unsafe { model.as_ref() }) else {
         return 0;
     };
+    if out.is_null() {return model.total();}
     let (entries, n) = model.overview_entries();
     if !out.is_null() && capacity >= n {
         unsafe {
@@ -806,95 +788,52 @@ pub unsafe extern "C" fn myterm_ui_overview_entries(
     }
     n
 }
-fn cards(count: usize, width: i32, height: i32, out: &mut [MytermUiRect]) -> i32 {
-    if count == 0 || count > PANE_LIMIT || out.len() < count {
-        return 1;
-    }
-    const TOOLBAR: i32 = 28;
-    let width = width.max(0);
-    let available = height.saturating_sub(TOOLBAR).max(0);
-    let ratio = f64::from(width.max(1)) / f64::from(available.max(1));
-    let cols = ((count as f64 * ratio / 1.65).sqrt().ceil() as usize).clamp(1, count);
-    let rows = count.div_ceil(cols);
-    for (i, r) in out[..count].iter_mut().enumerate() {
-        let row = i / cols;
-        let col = i % cols;
-        let in_row = cols.min(count - row * cols);
-        let x = i64::from(width) * col as i64 / in_row as i64;
-        let right = i64::from(width) * (col + 1) as i64 / in_row as i64;
-        let y = i64::from(TOOLBAR) + i64::from(available) * row as i64 / rows as i64;
-        let bottom = i64::from(TOOLBAR) + i64::from(available) * (row + 1) as i64 / rows as i64;
-        *r = MytermUiRect {
-            x: x as i32,
-            y: y as i32,
-            w: (right - x) as i32,
-            h: (bottom - y) as i32,
-        };
-    }
-    cols as i32
-}
-// Grouped overview: the same logical pixels as Qt, no raster buffers.
-// A lone group deliberately occupies a compact centered card. Groups have
-// a small separation, panes within a group share edges beneath its title.
-fn grouped_cards(entries:&[MytermUiEntry],width:i32,height:i32,
-                 panes:&mut [MytermUiRect],groups:&mut [MytermUiRect])->i32{
-    let count=entries.len();
-    if count==0||count>PANE_LIMIT||panes.len()<count||groups.len()<PANE_LIMIT{return 1;}
-    let mut offsets=[0usize;PANE_LIMIT+1];
-    let mut gc=0usize;
-    for (i,e) in entries.iter().enumerate(){
-        let g=e.group as usize;
-        if g==gc {offsets[gc]=i;gc+=1;}
-        else if gc==0||g+1!=gc{return 1;}
-    }
-    offsets[gc]=count;
-    let w=width.max(0);let h=height.saturating_sub(28).max(0);
-    let compact=gc==1;
-    let outer_w=if compact{w.saturating_mul(3)/4}else{w};
-    let outer_h=if compact{h.saturating_mul(3)/4}else{h};
-    let origin_x=(w-outer_w)/2;let origin_y=28+(h-outer_h)/2;
-    let ratio=f64::from(outer_w.max(1))/f64::from(outer_h.max(1));
-    let cols=((gc as f64*ratio/1.25).sqrt().ceil() as usize).clamp(1,gc);
-    let rows=gc.div_ceil(cols);
-    let gap=if compact{0}else{8.min(outer_w/(cols as i32*2)).min(outer_h/(rows as i32*2))};
-    for g in 0..gc{
-        let row=g/cols;let col=g%cols;let in_row=cols.min(gc-row*cols);
-        let x=origin_x+(i64::from(outer_w)*col as i64/in_row as i64)as i32+gap/2;
-        let right=origin_x+(i64::from(outer_w)*(col+1)as i64/in_row as i64)as i32-(gap+1)/2;
-        let y=origin_y+(i64::from(outer_h)*row as i64/rows as i64)as i32+gap/2;
-        let bottom=origin_y+(i64::from(outer_h)*(row+1)as i64/rows as i64)as i32-(gap+1)/2;
-        let gw=(right-x).max(0);let gh=(bottom-y).max(0);
-        groups[g]=MytermUiRect{x,y,w:gw,h:gh};
-        let title=22.min(gh);let ph=gh-title;
-        let n=offsets[g+1]-offsets[g];
-        let ratio=f64::from(gw.max(1))/f64::from(ph.max(1));
-        let pc=((n as f64*ratio/1.65).sqrt().ceil()as usize).clamp(1,n);
-        let pr=n.div_ceil(pc);
-        for (i,p) in panes[offsets[g]..offsets[g+1]].iter_mut().enumerate(){
-            let row=i/pc;let col=i%pc;let in_row=pc.min(n-row*pc);
-            let l=x+(i64::from(gw)*col as i64/in_row as i64)as i32;
-            let r=x+(i64::from(gw)*(col+1)as i64/in_row as i64)as i32;
-            let t=y+title+(i64::from(ph)*row as i64/pr as i64)as i32;
-            let b=y+title+(i64::from(ph)*(row+1)as i64/pr as i64)as i32;
-            *p=MytermUiRect{x:l,y:t,w:r-l,h:b-t};
+// Fixed preview geometry. Groups share a row when they fit, and wrap as
+// a block otherwise. Geometry is in scroll-content coordinates, independent
+// of count; preview pixels preserve the window aspect ratio.
+fn grouped_cards(entries: &[MytermUiEntry], width:i32, height:i32,
+                 panes:&mut [MytermUiRect], groups:&mut [MytermUiRect])->i32 {
+    if panes.len() < entries.len() { return 4; }
+    let w=width.max(0);
+    let cols=if w>=1400 {6} else if w>=800 {5} else {4};
+    let step=(w/cols).max(1);
+    let card_w=(step-3).max(1);
+    let ph=((i64::from((card_w-2).max(1))*i64::from(height.max(1)))/i64::from(w.max(1))).clamp(1,i64::from(i32::MAX-30)) as i32;
+    let ch=ph+2;
+    let mut y=0i64; let mut col=0i32; let mut i=0;
+    let clamp=|v:i64| v.min(i64::from(i32::MAX-ch-22)).max(0) as i32;
+    while i<entries.len() {
+        let g=entries[i].group as usize;
+        if g>=groups.len() { break; }
+        let n=entries[i..].partition_point(|e| e.group as usize==g);
+        if n==0 { break; }
+        let ncols=n.min(cols as usize) as i32;
+        if col+ncols>cols { y+=i64::from(ch)+22+8; col=0; }
+        let rows=n.div_ceil(cols as usize);
+        groups[g]=MytermUiRect{x:col*step,y:clamp(y),w:ncols*step,h:(i64::from(ch)*rows as i64+22).min(i64::from(i32::MAX-clamp(y))) as i32};
+        for (j,p) in panes[i..i+n].iter_mut().enumerate() {
+            *p=MytermUiRect{x:(col+(j%cols as usize) as i32)*step,y:clamp(y+22+i64::from(ch)*(j/cols as usize) as i64),w:card_w,h:ch};
         }
+        i+=n;
+        if rows>1 { y+=i64::from(ch)*rows as i64+22+8;col=0; }
+        else {col+=ncols;}
     }
-    cols as i32
+    cols
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_ui_group_cards(entries:*const MytermUiEntry,count:usize,
     width:i32,height:i32,panes:*mut MytermUiRect,groups:*mut MytermUiRect,capacity:usize)->i32{
-    if entries.is_null()||panes.is_null()||groups.is_null()||count>PANE_LIMIT||capacity<PANE_LIMIT{return 1;}
+    if entries.is_null()||panes.is_null()||groups.is_null()||capacity<count{return 4;}
     grouped_cards(unsafe{std::slice::from_raw_parts(entries,count)},width,height,
-        unsafe{std::slice::from_raw_parts_mut(panes,capacity.min(PANE_LIMIT))},
-        unsafe{std::slice::from_raw_parts_mut(groups,capacity.min(PANE_LIMIT))})
+        unsafe{std::slice::from_raw_parts_mut(panes,count)},
+        unsafe{std::slice::from_raw_parts_mut(groups,capacity)})
 }
 // Arrow navigation follows the actual compact card geometry. Tab retains
 // stable model order; no wrap into an arbitrary distant row on arrow edges.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_ui_card_neighbor(rects:*const MytermUiRect,count:usize,
     selected:usize,direction:u8)->i32{
-    if rects.is_null()||count>PANE_LIMIT||selected>=count||direction>3{return 0;}
+    if rects.is_null()||selected>=count||direction>3{return 0;}
     let r=unsafe{std::slice::from_raw_parts(rects,count)};
     let center=|a:MytermUiRect|(i64::from(a.x)*2+i64::from(a.w),i64::from(a.y)*2+i64::from(a.h));
     let (sx,sy)=center(r[selected]);let mut best=None;
@@ -909,28 +848,13 @@ pub unsafe extern "C" fn myterm_ui_card_neighbor(rects:*const MytermUiRect,count
     best.map_or(0,|(_,i)|i as i32-selected as i32)
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn myterm_ui_cards(
-    count: usize,
-    width: i32,
-    height: i32,
-    out: *mut MytermUiRect,
-    capacity: usize,
-) -> i32 {
-    if out.is_null() || count > PANE_LIMIT || capacity < count {
-        return 1;
-    }
-    cards(count, width, height, unsafe {
-        std::slice::from_raw_parts_mut(out, count)
-    })
-}
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_ui_hit_card(
     rects: *const MytermUiRect,
     count: usize,
     x: i32,
     y: i32,
 ) -> i32 {
-    if rects.is_null() || count > PANE_LIMIT {
+    if rects.is_null() {
         return -1;
     }
     let rects = unsafe { std::slice::from_raw_parts(rects, count) };
@@ -950,7 +874,6 @@ pub unsafe extern "C" fn myterm_ui_hit_card(
 mod tests {
     use super::*;
     fn assert_invariants(m: &MytermUiModel) {
-        assert!(m.groups.len() <= GROUP_LIMIT && m.total() <= PANE_LIMIT);
         let mut seen = std::collections::HashSet::new();
         fn walk(
             m: &MytermUiModel,
@@ -974,7 +897,7 @@ mod tests {
         for g in &m.groups {
             walk(m, g.root, 0, &mut seen);
             let (_, n) = m.panes_in(g.id);
-            assert!((1..=GROUP_PANE_LIMIT).contains(&n));
+            assert!(n>0);
             assert_eq!(m.group_of(g.focus), g.id);
         }
         assert_eq!(seen.len(), m.nodes.len());
@@ -1023,7 +946,6 @@ mod tests {
                 _ => m.event(CLOSE_PANE, u32::MAX, 0),
             }
             assert_invariants(&m);
-            assert!(m.actions.len() <= ACTION_LIMIT);
         }
     }
     #[test]
@@ -1067,70 +989,41 @@ mod tests {
         assert_invariants(&m);
     }
     #[test]
-    fn limits_and_projection_ids() {
+    fn dynamic_topology_and_projection_ids() {
         let mut m = MytermUiModel::new(12);
-        m.event(NEW_GROUP, 0, 16);
-        m.event(NEW_GROUP, 0, 16);
-        assert_eq!(m.total(), 32);
-        let before = m.state();
-        m.event(NEW_GROUP, 0, 1);
-        assert_eq!(m.state().panes, before.panes);
-        assert_eq!(m.actions.last().unwrap().kind, BEEP);
-        m.event(SPLIT, 0, 2);
-        assert_eq!(m.actions.last().unwrap().kind, BEEP);
-        for _ in 0..31 {
-            m.event(CLOSE_PANE, 0, 0);
-            assert_invariants(&m);
-        }
-        assert_eq!(m.total(), 1);
-        m.event(CLOSE_PANE, 0, 0);
+        m.event(NEW_GROUP, 0, 64);
+        for _ in 0..105 { m.event(NEW_GROUP,0,1); }
+        assert_eq!(m.total(),169);
+        assert_eq!(m.groups.len(),106);
+        m.event(FONT_ALL,0,1);
+        assert_eq!(m.actions.len(),169);
+        assert_eq!(m.overview_entries().1,169);
         assert_invariants(&m);
+        let g=m.groups[0].id;
+        m.event(CLOSE_GROUP,g,0);
+        assert_eq!(m.total(),105);
+        assert_invariants(&m);
+        let old=m.total();
+        m.next_id=u32::MAX-1;
+        m.event(SPLIT,0,2);
+        assert_eq!(m.total(),old);
     }
     #[test]
-    fn overview_tiles_partition_odd_geometry() {
-        let mut r = [MytermUiRect::default(); PANE_LIMIT];
-        for n in 1..=32 {
-            cards(n, 997, 617, &mut r);
-            assert_eq!(
-                r[..n].iter().map(|v| v.w * v.h).sum::<i32>(),
-                997 * (617 - 28)
-            );
-            for i in 0..n {
-                for j in i + 1..n {
-                    let a = r[i];
-                    let b = r[j];
-                    assert!(
-                        a.x + a.w <= b.x
-                            || b.x + b.w <= a.x
-                            || a.y + a.h <= b.y
-                            || b.y + b.h <= a.y
-                    );
-                }
-            }
-        }
-    }
-    #[test]
-    fn compact_group_cards_are_disjoint_and_panes_fill_below_titles(){
-        for counts in [&[1usize][..],&[4][..],&[16][..],&[1,3,2][..],&[1,1,1,1][..],&[16,16][..]]{
+    fn fixed_group_cards_same_aspect_and_scroll_geometry(){
+        for counts in [&[1usize][..],&[4][..],&[5][..],&[16][..],&[17][..],&[30][..],&[1,3,2][..],&[1,1,1,1][..],&[64,105][..]]{
             let mut entries=Vec::new();
             for (g,&n) in counts.iter().enumerate(){for p in 0..n{
                 entries.push(MytermUiEntry{pane:entries.len()as u32+1,group:g as u32,pane_index:p as u32,font:12});
             }}
-            let mut panes=[MytermUiRect::default();PANE_LIMIT];let mut groups=panes;
-            for (w,h) in [(997,617),(160,100),(0,0)]{
+            let mut panes=vec![MytermUiRect::default();entries.len()];let mut groups=panes.clone();
+            for (w,h) in [(997,617),(160,100),(1536,864)]{
                 grouped_cards(&entries,w,h,&mut panes,&mut groups);
-                if counts.len()==1&&w>0 {assert!(groups[0].w<w);}
-                for (g,&n) in counts.iter().enumerate(){
-                    let a=groups[g];let title=22.min(a.h);
-                    let start=counts[..g].iter().sum::<usize>();
-                    assert_eq!(panes[start..start+n].iter().map(|p|p.w*p.h).sum::<i32>(),a.w*(a.h-title));
-                    for p in &panes[start..start+n]{
-                        assert!(p.x>=a.x&&p.y>=a.y+title&&p.x+p.w<=a.x+a.w&&p.y+p.h<=a.y+a.h);
-                    }
-                    for b in &groups[..g]{assert!(a.x+a.w<=b.x||b.x+b.w<=a.x||a.y+a.h<=b.y||b.y+b.h<=a.y);}
+                for (i,p) in panes.iter().enumerate(){
+                    assert_eq!((p.w,p.h),(panes[0].w,panes[0].h));
+                    assert!(((p.h-2) as i64*w as i64-(p.w-2) as i64*h as i64).abs()<w as i64);
+                    for b in &panes[..i]{assert!(p.x+p.w<=b.x||b.x+b.w<=p.x||p.y+p.h<=b.y||b.y+b.h<=p.y);}
                 }
             }
         }
     }
-
 }

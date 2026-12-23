@@ -290,7 +290,7 @@ public:
     void retire() {
         if(retired_)return;
         retired_=true;
-        selectionScrollTimer_.stop();
+        selectionScrollTimer_.stop();hideScrollThumb();
         if(notifier_)notifier_->setEnabled(false);
         snapshotDirty_=false;
         graphemes_.reset();livePreview_=false;
@@ -342,7 +342,7 @@ public:
         if(visualSuspended_==suspended||retired_)return;
         visualSuspended_=suspended;
         if(suspended){
-            finishMouseGesture();selectionScrollTimer_.stop();
+            finishMouseGesture();selectionScrollTimer_.stop();hideScrollThumb();
             // Keep logical selection and PTY state. Only release GUI data.
             std::vector<MytermCell>().swap(cells_);graphemes_.reset();fontSet_.reset();
             pruneFontSets();imageRevision_=0;snapshotDirty_=true;
@@ -608,6 +608,29 @@ public:
         }
         return false;
     }
+    bool verifyScrollThumb(){
+        if(!ready()||!meta_.history_size)return false;
+        myterm_scroll_bottom(session_.get());refresh();hideScrollThumb();const auto geometry=size();const auto grid=QSize(int(meta_.cols),int(meta_.rows));
+        QWheelEvent wheel(QPointF(width()/2,height()/2),mapToGlobal(QPoint(width()/2,height()/2)),QPoint(),QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+        QApplication::sendEvent(this,&wheel);
+        if(!scrollThumbVisible_||!meta_.display_offset||scrollThumbRect().width()!=3)return false;
+        auto thumb=scrollThumbRect();QPointF start(thumb.center());
+        QMouseEvent press(QEvent::MouseButtonPress,start,mapToGlobal(start.toPoint()),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(this,&press);
+        if(!scrollDragging_||scrollThumbTimer_.isActive())return false;
+        const auto move=[&](int y){const QPointF p(width()-2,y);
+            QMouseEvent e(QEvent::MouseMove,p,mapToGlobal(p.toPoint()),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(this,&e);};
+        move(-height());if(meta_.display_offset!=meta_.history_size)return false;
+        move(height()/2);if(meta_.display_offset==0||meta_.display_offset>=meta_.history_size)return false;
+        move(height()*2);if(meta_.display_offset!=0)return false;
+        QMouseEvent release(QEvent::MouseButtonRelease,start,mapToGlobal(start.toPoint()),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(this,&release);
+        if(scrollDragging_||!scrollThumbTimer_.isActive())return false;
+        if(size()!=geometry||QSize(int(meta_.cols),int(meta_.rows))!=grid)return false;
+        QElapsedTimer wait;wait.start();while(scrollThumbVisible_&&wait.elapsed()<1100){QCoreApplication::processEvents();QThread::msleep(5);}
+        return !scrollThumbVisible_&&!scrollThumbTimer_.isActive();
+    }
+
     bool verifyCrossScrollSelection(){
         if(!meta_.cols||meta_.cols<12||meta_.rows<2)return false;
         clearSelection();
@@ -1278,6 +1301,7 @@ protected:
         if (!fontSet_) updateMetrics();
         QPainter painter(this);
         paintContents(painter,event->region());
+        if(scrollThumbVisible_&&meta_.history_size){painter.fillRect(scrollThumbRect(),QColor(170,170,170,210));}
     }
 
     // QPainter already has the system damage clip. Limit model traversal and
@@ -1473,7 +1497,7 @@ protected:
 
     void hideEvent(QHideEvent *event) override {
         finishMouseGesture();
-        QWidget::hideEvent(event);
+        hideScrollThumb();QWidget::hideEvent(event);
         // Hidden tabs retain only the Rust model, not a duplicate visual grid.
         std::vector<MytermCell>().swap(cells_);
         graphemes_.reset();
@@ -1529,7 +1553,7 @@ protected:
         case MYTERM_PANE_COPY:copy();event->accept();return;
         case MYTERM_PANE_PASTE:paste();event->accept();return;
         case MYTERM_PANE_PRIMARY:paste(QApplication::clipboard()->supportsSelection()?QClipboard::Selection:QClipboard::Clipboard);event->accept();return;
-        case MYTERM_PANE_PAGE_UP:case MYTERM_PANE_PAGE_DOWN:if(session_){const int delta=std::max(1,int(meta_.rows)-1);myterm_scroll(session_.get(),policy==MYTERM_PANE_PAGE_UP?delta:-delta);refresh();}event->accept();return;
+        case MYTERM_PANE_PAGE_UP:case MYTERM_PANE_PAGE_DOWN:if(session_){const auto before=meta_.display_offset;const int delta=std::max(1,int(meta_.rows)-1);myterm_scroll(session_.get(),policy==MYTERM_PANE_PAGE_UP?delta:-delta);refresh();if(meta_.display_offset!=before)showScrollThumb();}event->accept();return;
         case MYTERM_PANE_FONT_UP:case MYTERM_PANE_FONT_DOWN:changeFont(policy==MYTERM_PANE_FONT_DOWN?-1:1);event->accept();return;
         case MYTERM_PANE_IGNORE_EXIT:event->accept();return;
         default:break;
@@ -1574,11 +1598,20 @@ protected:
         return QWidget::inputMethodQuery(query);
     }
 
-    void mousePressEvent(QMouseEvent *e) override {if(mouseEventPlan(1,e))e->accept();else QWidget::mousePressEvent(e);}
-    void mouseDoubleClickEvent(QMouseEvent *e) override {if(mouseEventPlan(2,e))e->accept();else QWidget::mousePressEvent(e);}
-    void mouseMoveEvent(QMouseEvent *e) override {if(mouseEventPlan(3,e))e->accept();else QWidget::mouseMoveEvent(e);}
-    void mouseReleaseEvent(QMouseEvent *e) override {if(mouseEventPlan(4,e))e->accept();else QWidget::mouseReleaseEvent(e);}
+    void mousePressEvent(QMouseEvent *e) override {
+        if(scrollThumbVisible_)syncPending();
+        if(scrollThumbVisible_&&e->button()==Qt::LeftButton&&e->position().x()>=width()-7&&meta_.history_size&&myterm_pane_scroll_thumb_allowed(paneUi_.get(),meta_.mode,meta_.exited,modBits(e->modifiers()))){
+            const auto thumb=scrollThumbRect();scrollDragging_=true;scrollThumbTimer_.stop();
+            dragOffset_=thumb.contains(e->position().toPoint())?e->position().toPoint().y()-thumb.top():thumb.height()/2;
+            dragScroll(e->position().toPoint().y());e->accept();return;
+        }
+        if(mouseEventPlan(1,e))e->accept();else QWidget::mousePressEvent(e);
+    }
+    void mouseDoubleClickEvent(QMouseEvent *e) override {if(mouseEventPlan(2,e))e->accept();else QWidget::mouseDoubleClickEvent(e);}
+    void mouseMoveEvent(QMouseEvent *e) override {if(scrollDragging_){dragScroll(e->position().toPoint().y());e->accept();return;}if(mouseEventPlan(3,e))e->accept();else QWidget::mouseMoveEvent(e);}
+    void mouseReleaseEvent(QMouseEvent *e) override {if(scrollDragging_&&e->button()==Qt::LeftButton){scrollDragging_=false;showScrollThumb();e->accept();return;}if(mouseEventPlan(4,e))e->accept();else QWidget::mouseReleaseEvent(e);}
     void timerEvent(QTimerEvent *e)override{
+        if(e->timerId()==scrollThumbTimer_.timerId()){hideScrollThumb();return;}
         if(e->timerId()==selectionScrollTimer_.timerId()){
             if(!retired_&&isVisible())runMousePlan(mouseEventBase(7,{},QApplication::keyboardModifiers()));
             else selectionScrollTimer_.stop();
@@ -1594,6 +1627,30 @@ protected:
     }
 
 private:
+    QRect scrollThumbRect()const{
+        const int h=std::max(1,height());
+        const uint64_t total=uint64_t(meta_.history_size)+meta_.rows;
+        const int len=std::clamp<int>(int(uint64_t(h)*meta_.rows/std::max<uint64_t>(1,total)),std::min(12,h),h);
+        const auto travel=h-len;
+        const int y=int(uint64_t(travel)*(meta_.history_size-std::min(meta_.history_size,meta_.display_offset))/std::max(1u,meta_.history_size));
+        return QRect(std::max(0,width()-3),y,3,len);
+    }
+    QRect scrollThumbStrip()const{return QRect(std::max(0,width()-3),0,3,height());}
+    void showScrollThumb(){
+        if(!meta_.history_size||!isVisible()||visualSuspended_||retired_)return;
+        scrollThumbVisible_=true;if(!scrollDragging_)scrollThumbTimer_.start(850,this);
+        schedulePaint(scrollThumbStrip());
+    }
+    void hideScrollThumb(){
+        scrollThumbTimer_.stop();scrollDragging_=false;
+        if(scrollThumbVisible_){scrollThumbVisible_=false;if(isVisible()&&!visualSuspended_&&!retired_)schedulePaint(scrollThumbStrip());}
+    }
+    void dragScroll(int y){
+        if(!ready())return;
+        const auto thumb=scrollThumbRect();const int travel=std::max(1,height()-thumb.height());
+        myterm_scroll_fraction(session_.get(),uint32_t(std::clamp(y-dragOffset_,0,travel)),uint32_t(travel));
+        refresh();showScrollThumb();
+    }
     void updateMetrics() {
         fontSet_ = sharedFonts(fontSize_, this);
         pruneFontSets();
@@ -1798,6 +1855,7 @@ private:
                 cursorDamage(previous);cursorDamage(current);
             }
         }
+        if(scrollThumbVisible_&&(current.history_size!=previous.history_size||moved||geometry)){damage+=scrollThumbStrip();if(!current.history_size)hideScrollThumb();}
         if(repaint)schedulePaint(damage);
     }
 
@@ -1975,7 +2033,9 @@ private:
         if(plan.focus)setFocus(Qt::MouseFocusReason);
         if(plan.paste)paste(QApplication::clipboard()->supportsSelection()?QClipboard::Selection:QClipboard::Clipboard);
         if(plan.zoom)changeFont(plan.zoom);
+        const auto beforeScroll=meta_.display_offset;
         if((plan.scroll||plan.refresh_required)&&session_)refresh();
+        if(plan.scroll&&beforeScroll!=meta_.display_offset)showScrollThumb();
         if(plan.return_bottom&&ready()&&!exited()){myterm_scroll_bottom(session_.get());refresh();}
         if(ready()&&!exited()&&meta_.cols&&meta_.rows){
             const unsigned w=std::max(1,sentCellWidth_),h=std::max(1,sentCellHeight_);
@@ -2008,7 +2068,8 @@ private:
     GraphemeViewport graphemes_;
     std::unique_ptr<MytermPaneUi,decltype(&myterm_pane_ui_free)> paneUi_{myterm_pane_ui_new(),myterm_pane_ui_free};
     MytermSelection selection_{};
-    QBasicTimer selectionScrollTimer_;
+    QBasicTimer selectionScrollTimer_,scrollThumbTimer_;
+    bool scrollThumbVisible_=false,scrollDragging_=false;int dragOffset_=0;
     int cellWidth_ = 8, cellHeight_ = 16, baseline_ = 12;
     int requestedCols_ = 80, requestedRows_ = 24;
     int sentCellWidth_ = 0, sentCellHeight_ = 0;
@@ -2022,46 +2083,50 @@ public:
     explicit Overview(QWidget *parent=nullptr):QWidget(parent) {
         setFocusPolicy(Qt::StrongFocus);setAttribute(Qt::WA_OpaquePaintEvent);
         setMouseTracking(true);
+        scroll_=new QScrollBar(Qt::Vertical,this);
+        scroll_->setFocusPolicy(Qt::NoFocus);
+        connect(scroll_,&QScrollBar::valueChanged,this,[this]{hovered_=-1;updateLive();if(!visualSuspended_)update();});
     }
     void setCallbacks(std::function<void(int)> choose,std::function<void()> close,std::function<void(int)> remove,std::function<void()> add,std::function<void(int)> cycle,std::function<void(const QRegion&)> paint) {
         choose_=std::move(choose);close_=std::move(close);remove_=std::move(remove);add_=std::move(add);cycle_=std::move(cycle);damage_=std::move(paint);
     }
     void setEntries(QList<Entry> entries,int selected){
-        for(const auto &old:entries_)if(old.view&&old.live){
-            const bool remains=std::any_of(entries.cbegin(),entries.cend(),[&](const Entry&e){return e.view==old.view&&e.live;});
-            if(!remains)old.view->setLivePreview(false);
-        }
-        entries_=std::move(entries);selected_=selected;hovered_=-1;addHovered_=false;previewDirty_.fill(false);
-        for(const auto &e:entries_)if(e.view)e.view->setLivePreview(e.live);
-        // Retain an inactive pane's frozen cells across topology projection;
-        // never key by a recycled index or cache a live group's renderer.
+        for(auto &v:liveVisible_)if(v)v->setLivePreview(false);
+        liveVisible_.clear();
+        entries_=std::move(entries);selected_=selected;hovered_=-1;addHovered_=false;
+        previewDirty_.assign(size_t(entries_.size()),false);
+        index_.clear();for(int i=0;i<entries_.size();++i)if(entries_[i].view)index_.insert(entries_[i].view->paneId(),i);
         for(auto it=frozen_.begin();it!=frozen_.end();){
-            const bool keep=std::any_of(entries_.cbegin(),entries_.cend(),[&](const Entry&e){return e.view&&!e.live&&e.view->paneId()==it->first;});
-            if(keep)++it;else it=frozen_.erase(it);
+            const auto i=index_.value(it->first,-1);
+            if(i>=0&&!entries_[i].live)++it;else it=frozen_.erase(it);
         }
-        layoutCards();if(!visualSuspended_)update();
+        layoutCards();ensureVisible(selected_);if(!visualSuspended_)update();
     }
     void projectSelection(int index){setSelected(index);}
     const QList<Entry> &entries()const{return entries_;}
     int selected()const{return selected_;}
     int renderedTiles()const{return renderedTiles_;}
-    QRect cardRect(int i)const{return cards_.value(i);}
+    QRect cardRect(int i)const{return cards_.value(i).translated(0,toolbar-scroll_->value());}
+    int visibleTiles()const{auto [a,b]=visibleRange();int count=0;for(int i=a;i<b;++i)if(viewport().intersects(previewRect(i)))++count;return count;}
     QRect closeRect(int i)const{const auto card=cardRect(i);return QRect(card.right()-closeSize+1,card.top(),closeSize,closeSize).intersected(card);}
     QRect addRect()const{return QRect(std::max(0,width()-96),0,std::min(96,width()),toolbar);}
     bool verifyZeroPadding()const{
         if(cards_.isEmpty()||groupCards_.isEmpty())return false;
-        if(groupCards_.size()==1&&groupCards_[0].width()>=width())return false;
+        const auto size=cards_[0].size();
         QRegion occupied;
-        for(int g=0;g<groupCards_.size();++g){
-            const auto box=groupCards_[g];QRegion panes;
-            for(int i=0;i<entries_.size();++i)if(entries_[i].group==g){
-                const auto card=cards_[i];if(!box.contains(card)||occupied.intersects(card))return false;
-                if(previewRect(i)!=card.adjusted(1,1,-1,-1))return false;
-                panes+=card;occupied+=card;
-            }
-            if(panes!=QRegion(box.adjusted(0,std::min(header,box.height()),0,0)))return false;
+        for(int i=0;i<entries_.size();++i){
+            const auto card=cards_[i],box=groupCards_[entries_[i].group];
+            if(card.size()!=size||!box.contains(card)||occupied.intersects(card))return false;
+            if(card.top()<box.top()+header||previewRect(i)!=cardRect(i).adjusted(1,1,-1,-1))return false;
+            occupied+=card;
         }
-        return true;
+        return size.width()<width()/3 && size.height()<height()/2;
+    }
+    void ensureVisible(int i){
+        if(i<0||i>=cards_.size())return;
+        const auto r=cards_[i];
+        if(r.top()<scroll_->value())scroll_->setValue(std::max(0,r.top()-header));
+        else if(r.bottom()>=scroll_->value()+viewportHeight())scroll_->setValue(r.bottom()-viewportHeight()+1);
     }
     bool isFrozen(int i)const{
         const auto e=entries_.value(i);if(!e.view)return false;
@@ -2081,21 +2146,21 @@ public:
         return text.contains(marker);
     }
     void setVisualSuspended(bool b){
-        if(visualSuspended_==b)return;visualSuspended_=b;previewDirty_.fill(false);
+        if(visualSuspended_==b)return;visualSuspended_=b;std::fill(previewDirty_.begin(),previewDirty_.end(),false);
         if(b){fonts_.clear();std::vector<MytermCell>().swap(scratch_);graphemes_.reset();QString().swap(text_);}
         else if(isVisible())update();
+        updateLive();
     }
     void outputChanged(TerminalView *view){
         if(visualSuspended_||!isVisible())return;
-        for(int i=0;i<entries_.size();++i)if(entries_[i].view==view){
-            if(entries_[i].live&&!previewDirty_[size_t(i)]){
-                previewDirty_[size_t(i)]=true;damage(QRegion(previewRect(i)));
-            }
-            break;
+        const int i=index_.value(view->paneId(),-1);
+        if(i>=0&&entries_[i].live&&viewport().intersects(cardRect(i))&&!previewDirty_[size_t(i)]){
+            previewDirty_[size_t(i)]=true;damage(QRegion(previewRect(i)));
         }
     }
     bool verifyPartialPaint() {
         if(entries_.isEmpty())return false;
+        ensureVisible(0);
         if(QGuiApplication::platformName().startsWith("wayland"))return !borderRegion(0).intersects(previewRect(0).adjusted(0,closeSize,0,0));
         // Drain initial full expose/update before deliberately measuring partial
         // damage. This is test-only; production does not spin an event loop.
@@ -2106,12 +2171,18 @@ public:
     void cycle(int delta){if(cycle_)cycle_(delta);}
     void release() {
         for(const auto&e:entries_)if(e.view)e.view->setLivePreview(false);
-        entries_.clear();cards_.clear();groupCards_.clear();previewDirty_.fill(false);fonts_.clear();frozen_.clear();
+        entries_.clear();cards_.clear();groupCards_.clear();liveVisible_.clear();index_.clear();scroll_->setRange(0,0);scroll_->hide();std::fill(previewDirty_.begin(),previewDirty_.end(),false);fonts_.clear();frozen_.clear();
         // No screenshot/texture cache; transient cells release on overview close.
         std::vector<MytermCell>().swap(scratch_);graphemes_.reset();QString().swap(text_);
     }
 protected:
-    void resizeEvent(QResizeEvent*)override{previewDirty_.fill(false);layoutCards();}
+    void showEvent(QShowEvent *event)override{QWidget::showEvent(event);updateLive();}
+    void hideEvent(QHideEvent *event)override{for(auto &v:liveVisible_)if(v)v->setLivePreview(false);liveVisible_.clear();QWidget::hideEvent(event);}
+    void wheelEvent(QWheelEvent *event)override{
+        const int delta=event->pixelDelta().y()?event->pixelDelta().y():event->angleDelta().y()/2;
+        scroll_->setValue(scroll_->value()-delta);event->accept();
+    }
+    void resizeEvent(QResizeEvent*)override{std::fill(previewDirty_.begin(),previewDirty_.end(),false);layoutCards();}
     bool event(QEvent *event)override{
 #if QT_VERSION >= QT_VERSION_CHECK(6,6,0)
         if(event->type()==QEvent::DevicePixelRatioChange){fonts_.clear();update();}
@@ -2128,17 +2199,20 @@ protected:
             painter.setPen(addHovered_?pal.highlightedText().color():pal.buttonText().color());
             painter.drawText(addRect(),Qt::AlignCenter,QStringLiteral("+  New tab"));
         }
-        for(int g=0;g<groupCards_.size();++g){
-            const auto group=groupCards_[g];const QRect title(group.x(),group.y(),group.width(),std::min(header,group.height()));
+        painter.setClipRect(viewport(),Qt::IntersectClip);
+        const int offset=scroll_->value();
+        const auto start=std::lower_bound(groupCards_.cbegin(),groupCards_.cend(),offset,[](const QRect&r,int y){return r.bottom()<y;});
+        for(int g=int(start-groupCards_.cbegin());g<groupCards_.size()&&groupCards_[g].top()<offset+viewportHeight();++g){
+            const auto group=groupCards_[g].translated(0,toolbar-offset);const QRect title(group.x(),group.y(),group.width(),std::min(header,group.height()));
             if(!event->region().intersects(title))continue;
-            const auto it=std::find_if(entries_.cbegin(),entries_.cend(),[g](const Entry&e){return e.group==g;});
-            if(it==entries_.cend())continue;
+            const auto it=entries_.cbegin()+groupFirst_[size_t(g)];
             painter.setPen(pal.windowText().color());
             painter.drawText(title.adjusted(2,0,-2,0),Qt::AlignVCenter|Qt::AlignLeft,
                 painter.fontMetrics().elidedText(it->title,Qt::ElideRight,std::max(0,title.width()-4)));
         }
-        for(int i=0;i<entries_.size();++i){
-            const QRect card=cards_.value(i);
+        const auto [first,last]=visibleRange();
+        for(int i=first;i<last;++i){
+            const QRect card=cardRect(i);
             if(!event->region().intersects(card))continue;
             const bool selected=i==selected_,hovered=i==hovered_;
             const QRect preview=previewRect(i),close=closeRect(i);
@@ -2147,14 +2221,15 @@ protected:
             for(const QRect &r:QRegion(card).subtracted(preview))painter.fillRect(r,border);
             const QRegion content=QRegion(preview).subtracted(close);
             if(entries_[i].view&&!preview.isEmpty()&&event->region().intersects(content)){
+                painter.fillRect(preview,Qt::black);
                 auto *view=entries_[i].view.data();const int size=view->previewFontSize();
                 auto &font=fonts_[size];if(!font)font=sharedFonts(size,this);
                 if(entries_[i].live){
                     previewDirty_[size_t(i)]=false;
                     if(view->paintPreview(painter,preview,scratch_,graphemes_,text_,font))++renderedTiles_;
                 }else{
-                    auto &f=frozen_[view->paneId()];
-                    if(!f){
+                    auto [found,inserted]=frozen_.try_emplace(view->paneId());auto &f=found->second;
+                    if(inserted){
                         auto fresh=std::make_unique<FrozenPreview>();const auto used=frozenBytes();
                         constexpr size_t budget=8*1024*1024;
                         if(view->freezePreview(*fresh,scratch_,used<budget?budget-used:0))f=std::move(fresh);
@@ -2214,21 +2289,55 @@ protected:
     }
 private:
     void damage(const QRegion &r){if(!r.isEmpty()){if(damage_)damage_(r);else update(r);}}
-    QRect previewRect(int i)const{return cards_.value(i).adjusted(1,1,-1,-1);}
-    QRegion borderRegion(int i)const{return QRegion(cards_.value(i)).subtracted(previewRect(i))+closeRect(i);}
-    void setSelected(int index){if(index==selected_)return;QRegion r=borderRegion(selected_);selected_=index;r+=borderRegion(selected_);damage(r);}
-    int indexAt(const QPoint &p)const{return myterm_ui_hit_card(cardGeometry_.data(),size_t(cards_.size()),p.x(),p.y());}
+    QRect previewRect(int i)const{return cardRect(i).adjusted(1,1,-1,-1);}
+    QRegion borderRegion(int i)const{return QRegion(cardRect(i)).subtracted(previewRect(i))+closeRect(i);}
+    void setSelected(int index){if(index==selected_)return;QRegion r=borderRegion(selected_);selected_=index;ensureVisible(index);r+=borderRegion(selected_);damage(r);}
+    int viewportHeight()const{return std::max(0,height()-toolbar);}
+    QRect viewport()const{return QRect(0,toolbar,std::max(0,width()-scrollWidth()),viewportHeight());}
+    int scrollWidth()const{return scroll_->sizeHint().width();}
+    std::pair<int,int> visibleRange()const{
+        const int y=scroll_->value(),end=y+viewportHeight();
+        auto first=std::lower_bound(cards_.cbegin(),cards_.cend(),y,[](const QRect&r,int y){return r.bottom()<y;});
+        auto last=std::lower_bound(first,cards_.cend(),end,[](const QRect&r,int y){return r.top()<y;});
+        return {int(first-cards_.cbegin()),int(last-cards_.cbegin())};
+    }
+    int indexAt(const QPoint &p)const{
+        if(!viewport().contains(p))return -1;
+        const auto [first,last]=visibleRange();
+        for(int i=first;i<last;++i)if(cardRect(i).contains(p))return i;
+        return -1;
+    }
+    void updateLive(){
+        QList<QPointer<TerminalView>> next;
+        if(!visualSuspended_&&isVisible()){
+            const auto [first,last]=visibleRange();
+            for(int i=first;i<last;++i)if(entries_[i].live&&entries_[i].view)next.append(entries_[i].view);
+        }
+        for(auto &v:liveVisible_)if(v&&!next.contains(v))v->setLivePreview(false);
+        for(auto &v:next)if(v&&!liveVisible_.contains(v))v->setLivePreview(true);
+        liveVisible_=std::move(next);
+    }
     void layoutCards(){
         cards_.clear();groupCards_.clear();const auto count=size_t(entries_.size());size_t groupCount=0;
-        std::array<MytermUiEntry,MYTERM_UI_PANE_LIMIT> model{};
-        for(size_t i=0;i<count;++i){const auto &e=entries_[qsizetype(i)];model[i]={e.view?e.view->paneId():0,uint32_t(e.group),uint32_t(e.pane),0};groupCount=std::max(groupCount,size_t(e.group+1));}
-        columns_=myterm_ui_group_cards(model.data(),count,width(),height(),cardGeometry_.data(),groupGeometry_.data(),cardGeometry_.size());
+        modelGeometry_.resize(count);cardGeometry_.resize(count);groupGeometry_.resize(count);
+        groupFirst_.clear();
+        for(size_t i=0;i<count;++i){const auto &e=entries_[qsizetype(i)];modelGeometry_[i]={e.view?e.view->paneId():0,uint32_t(e.group),uint32_t(e.pane),0};groupCount=std::max(groupCount,size_t(e.group+1));if(e.pane==0)groupFirst_.push_back(int(i));}
+        columns_=myterm_ui_group_cards(modelGeometry_.data(),count,viewport().width(),int(int64_t(height())*viewport().width()/std::max(1,width())),cardGeometry_.data(),groupGeometry_.data(),count);
         cards_.reserve(qsizetype(count));groupCards_.reserve(qsizetype(groupCount));
-        for(size_t i=0;i<count;++i){const auto &r=cardGeometry_[i];cards_.append(QRect(r.x,r.y,r.w,r.h));}
+        int bottom=0;
+        for(size_t i=0;i<count;++i){const auto &r=cardGeometry_[i];cards_.append(QRect(r.x,r.y,r.w,r.h));bottom=std::max(bottom,r.y+r.h);}
         for(size_t i=0;i<groupCount;++i){const auto &r=groupGeometry_[i];groupCards_.append(QRect(r.x,r.y,r.w,r.h));}
+        scroll_->setGeometry(width()-scrollWidth(),toolbar,scrollWidth(),viewportHeight());
+        scroll_->setPageStep(viewportHeight());scroll_->setRange(0,std::max(0,bottom-viewportHeight()));scroll_->setVisible(scroll_->maximum()>0);
+        updateLive();
     }
-    std::array<MytermUiRect,MYTERM_UI_PANE_LIMIT> cardGeometry_{},groupGeometry_{};
-    std::array<bool,MYTERM_UI_PANE_LIMIT> previewDirty_{};
+    std::vector<MytermUiEntry> modelGeometry_;
+    std::vector<MytermUiRect> cardGeometry_,groupGeometry_;
+    std::vector<bool> previewDirty_;
+    std::vector<int> groupFirst_;
+    QHash<uint32_t,int> index_;
+    QList<QPointer<TerminalView>> liveVisible_;
+    QScrollBar *scroll_;
     QList<Entry> entries_;QList<QRect> cards_,groupCards_;std::vector<MytermCell> scratch_;GraphemeViewport graphemes_;QString text_;
     std::unordered_map<uint32_t,std::unique_ptr<FrozenPreview>> frozen_;
     static constexpr int toolbar=28,header=22,closeSize=19;
@@ -2353,8 +2462,9 @@ public:
         int target=-1;
         for(int i=0;i<overview_->entries().size();++i)if(overview_->entries()[i].view==original){target=i;break;}
         if(target<0)return false;
+        overview_->ensureVisible(target);
         const auto previewPixels=overview_->grab().toImage();
-        if(previewPixels.isNull() || unsigned(overview_->renderedTiles())!=totalViews())return false;
+        if(previewPixels.isNull() || overview_->renderedTiles()!=overview_->visibleTiles())return false;
         const QPoint point=overview_->cardRect(target).center();
         QMouseEvent click(QEvent::MouseButtonPress,point,overview_->mapToGlobal(point),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
         QApplication::sendEvent(overview_,&click);
@@ -2498,9 +2608,9 @@ public:
         dispatchUi(MYTERM_UI_SELECT_GROUP,myterm_ui_group_id(model_.get(),uint32_t(original)),0); originalView->setFocus();
         toggleOverview();
         int i=find(splitView);if(i<0)return false;
-        click(overview_->cardRect(i).center(),Qt::MiddleButton);
+        overview_->ensureVisible(i);click(overview_->cardRect(i).center(),Qt::MiddleButton);
         if(surface_->currentWidget()!=overview_||totalViews()!=total+1||find(splitView)>=0||find(originalView)<0||find(added)<0||!overview_->verifyZeroPadding())return false;
-        i=find(added);click(overview_->closeRect(i).center(),Qt::LeftButton);
+        i=find(added);overview_->ensureVisible(i);click(overview_->closeRect(i).center(),Qt::LeftButton);
         if(surface_->currentWidget()!=overview_||tabs_->count()!=before||totalViews()!=total||find(added)>=0||!overview_->verifyZeroPadding())return false;
         hideOverview();
         return surface_->currentWidget()==tabs_&&tabs_->currentIndex()==original&&activeView()==originalView;
@@ -2576,7 +2686,7 @@ public:
         if(surface_->currentWidget()!=overview_||overview_->entries().size()!=totalViews()||countVisible()!=0)return false;
         for(auto*v:views)if(v->fontIdentity()!=nullptr)return false;
         auto pixels=overview_->grab().toImage();
-        if(pixels.isNull()||unsigned(overview_->renderedTiles())!=totalViews()||!overview_->verifyPartialPaint())return false;
+        if(pixels.isNull()||overview_->renderedTiles()!=overview_->visibleTiles()||!overview_->verifyPartialPaint())return false;
         QKeyEvent close(QEvent::KeyPress,Qt::Key_Space,Qt::ControlModifier);
         QApplication::sendEvent(overview_,&close);
         if(surface_->currentWidget()!=tabs_||countVisible()!=views.size())return false;
@@ -2725,8 +2835,8 @@ private:
     static Qt::Orientation orientation(uint32_t o){return o==2?Qt::Vertical:Qt::Horizontal;}
 
     QList<TerminalView *> currentViews() const {
-        std::array<uint32_t,MYTERM_UI_PANE_LIMIT> ids{};
-        const auto count=myterm_ui_group_panes(model_.get(),0,ids.data(),ids.size());
+        const auto count=myterm_ui_group_panes(model_.get(),0,nullptr,0);
+        std::vector<uint32_t> ids(count);myterm_ui_group_panes(model_.get(),0,ids.data(),ids.size());
         QList<TerminalView *> result;result.reserve(qsizetype(count));
         for(size_t i=0;i<count;++i)if(auto *view=paneWidget(ids[i]))result.append(view);
         return result;
@@ -2762,10 +2872,9 @@ private:
         return view;
     }
     void dispatchUi(uint32_t event,uint32_t id=0,int32_t arg=0){
-        Q_ASSERT(!projecting_);
-        std::array<MytermUiAction,MYTERM_UI_ACTION_LIMIT> actions{};
-        const size_t count=myterm_ui_event(model_.get(),event,id,arg,actions.data(),actions.size());
-        Q_ASSERT(count<=actions.size());
+        Q_ASSERT(!projecting_);if(projecting_)return;
+        const MytermUiAction *actions=nullptr;
+        const size_t count=myterm_ui_event(model_.get(),event,id,arg,&actions);
         projecting_=true;
         for(size_t i=0;i<count;++i)project(actions[i]);
         projecting_=false;
@@ -2836,8 +2945,8 @@ private:
     }
     void toggleZoom(){dispatchUi(MYTERM_UI_TOGGLE_ZOOM);}
     void projectOverview(uint32_t selected){
-        std::array<MytermUiEntry,MYTERM_UI_PANE_LIMIT> entries{};
-        const auto count=myterm_ui_overview_entries(model_.get(),entries.data(),entries.size());
+        const auto count=myterm_ui_overview_entries(model_.get(),nullptr,0);
+        std::vector<MytermUiEntry> entries(count);myterm_ui_overview_entries(model_.get(),entries.data(),entries.size());
         QList<Overview::Entry> projection;projection.reserve(qsizetype(count));int index=0;
         const auto activeGroup=uiState().group_index;
         QString title;
@@ -2944,7 +3053,7 @@ int main(int argc, char **argv) {
     QCommandLineOption shell(QStringLiteral("shell"), QStringLiteral("Shell executable"), QStringLiteral("path"));
     QCommandLineOption history(QStringLiteral("history"), QStringLiteral("Maximum scrollback lines"), QStringLiteral("lines"), QStringLiteral("2000"));
     QCommandLineOption selfTest(QStringLiteral("self-test"), QStringLiteral("Run isolated graphical/PTY smoke test and exit"));
-    QCommandLineOption panes(QStringLiteral("panes"), QStringLiteral("Initial pane count (1..16)"), QStringLiteral("count"), QStringLiteral("1"));
+    QCommandLineOption panes(QStringLiteral("panes"), QStringLiteral("Initial pane count"), QStringLiteral("count"), QStringLiteral("1"));
     QCommandLineOption focused(QStringLiteral("focused"), QStringLiteral("Start with the focused pane expanded"));
     QCommandLineOption allPanes(QStringLiteral("all-panes"), QStringLiteral("Show all panes initially (default)"));
     QCommandLineOption size(QStringLiteral("size"), QStringLiteral("Initial logical window size WIDTHxHEIGHT"), QStringLiteral("size"), QStringLiteral("900x600"));
@@ -2968,7 +3077,7 @@ int main(int argc, char **argv) {
     const auto dimensions = parser.value(size).split(QLatin1Char('x'));
     int width = dimensions.size() == 2 ? dimensions[0].toInt(&widthOk) : 0;
     int height = dimensions.size() == 2 ? dimensions[1].toInt(&heightOk) : 0;
-    if (!panesOk || paneCount < 1 || paneCount > 16 || !fontOk || points < 7 || points > 30
+    if (!panesOk || paneCount < 1 || paneCount > INT32_MAX || !fontOk || points < 7 || points > 30
             || !widthOk || !heightOk || width < 160 || height < 100 || width > 8192 || height > 8192
             || (parser.isSet(focused) && parser.isSet(allPanes))) {
         qCritical("Invalid pane count, font size, window size or focus mode");
@@ -3055,6 +3164,7 @@ int main(int argc, char **argv) {
                 if(!view->verifySelectionMarker(QStringView(u"MYTERM_UI_PASS"))){fprintf(stderr,"MyTerm selection marker test failed\n");QCoreApplication::exit(1);return;}
                 if(!window.verifyPreviewContent()){fprintf(stderr,"MyTerm overview image pixel test failed\n");QCoreApplication::exit(1);return;}
                 if(!view->verifyCrossScrollSelection()){fprintf(stderr,"MyTerm cross-scroll selection test failed\n");QCoreApplication::exit(1);return;}
+                if(!view->verifyScrollThumb()){fprintf(stderr,"MyTerm scroll overlay test failed\n");QCoreApplication::exit(1);return;}
                 view->repaint();
                 if(!window.verifyLastExitedSession()){fprintf(stderr,"MyTerm closing final exited session failed\n");QCoreApplication::exit(1);return;}
                 qInfo("MyTerm graphical/PTY smoke test PASS (colored cells, pure black and rendered Kitty RGBA/PNG pixels)");

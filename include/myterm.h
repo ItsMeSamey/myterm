@@ -76,6 +76,7 @@ void myterm_drain(MytermSession *session);
 int myterm_input(MytermSession *, const uint8_t *bytes, size_t len);
 int myterm_resize(MytermSession *, uint32_t cols, uint32_t rows);
 void myterm_scroll(MytermSession *, int32_t lines); /* positive=back */
+void myterm_scroll_fraction(MytermSession *,uint32_t numerator,uint32_t denominator);
 void myterm_scroll_bottom(MytermSession *);
 /* Returns required cells. Writes metadata and cells into caller's buffer
    iff capacity >= required; use 0 capacity to query size; row-major. */

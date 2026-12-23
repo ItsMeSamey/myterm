@@ -559,6 +559,12 @@ pub unsafe extern "C" fn myterm_pane_context_owned(
     })
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_pane_scroll_thumb_allowed(
+    p:*const MytermPaneUi,mode:u32,exited:u32,mods:u32
+)->i32{
+    unsafe{p.as_ref()}.map_or(0,|p|i32::from(p.local_buttons==0&&p.app_buttons==0&&!reports_mouse(mode,exited,mods)))
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_pointer_local(
     p: *const MytermPaneUi,
     exited: u32,
