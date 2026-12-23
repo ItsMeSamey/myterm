@@ -2,9 +2,11 @@
 """Optional exact-binary pixel and history overlay test on an isolated Xvfb."""
 import ctypes as C, hashlib, os, subprocess as S, time, tempfile, select, shutil
 from pathlib import Path as P
-R=P.cwd(); tmp=R/'.tmp'; exact=P(os.environ['MYTERM_EXACT'])
-
-xvroot=P('/home/a/podman/rust/myvid/.tmp/xvfb/usr')
+R=P(__file__).resolve().parent.parent
+tmp=R/'.tmp';tmp.mkdir(exist_ok=True)
+exact=P(os.environ['MYTERM_EXACT']).resolve()
+xvfb=os.environ.get('MYTERM_TEST_XVFB') or shutil.which('Xvfb')
+assert xvfb,'Provide Xvfb for the optional isolated pixel test.'
 x11=C.CDLL('libX11.so.6'); xtst=C.CDLL('libXtst.so.6')
 U=C.c_ulong; I=C.c_int; V=C.c_void_p; PP=C.POINTER; B=C.c_char_p
 def bind(lib,name,ret,args): f=getattr(lib,name); f.restype=ret;f.argtypes=args;return f
@@ -44,6 +46,7 @@ run=P(tempfile.mkdtemp(prefix='fixed-overview-x-',dir=tmp)); log=(run/'xvfb.log'
 fdin,fdout=os.pipe()
 xenv=os.environ.copy()
 if os.environ.get('MYTERM_TEST_XVFB_LIBS'):xenv['LD_LIBRARY_PATH']=os.environ['MYTERM_TEST_XVFB_LIBS']
+xenv['PATH']=str(P(xvfb).resolve().parent)+':'+xenv.get('PATH','')
 server=S.Popen([xvfb,'-displayfd',str(fdout),'-screen','0',os.environ.get('MYTERM_TEST_SCREEN','1600x1000x24'),'-nolisten','tcp','-noreset','-ac'],env=xenv,pass_fds=(fdout,),stdout=log,stderr=log,start_new_session=True)
 os.close(fdout)
 try:
