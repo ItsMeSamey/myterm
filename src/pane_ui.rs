@@ -808,6 +808,10 @@ pub unsafe extern "C" fn myterm_ui_bytes_free(b: MytermOwnedBytes) {
 #[unsafe(no_mangle)]
 pub extern "C" fn myterm_clipboard_serial()->u64{crate::next_clipboard_serial()}
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_pane_clipboard_primary(session:*mut MytermSession,supported:u8){
+    if let Some(s)=unsafe{session.as_ref()}{s.shared.clipboard_primary.store(supported!=0,std::sync::atomic::Ordering::Release);}
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_take_clipboard(
     session:*mut MytermSession, location:*mut u32, serial:*mut u64, out:*mut MytermOwnedBytes
 )->i32{

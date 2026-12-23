@@ -264,6 +264,7 @@ public:
             return;
         }
 
+        myterm_pane_clipboard_primary(session_.get(),QApplication::clipboard()->supportsSelection());
         const int fd = myterm_fd(session_.get());
         if (fd >= 0) {
             notifier_ = new QSocketNotifier(fd, QSocketNotifier::Read, this);
@@ -335,7 +336,8 @@ public:
         if(retired_||!session_)return;
         uint32_t location;uint64_t serial;MytermOwnedBytes bytes{};
         for(int i=0;i<2&&myterm_pane_take_clipboard(session_.get(),&location,&serial,&bytes);++i){
-            const auto mode=location&&QApplication::clipboard()->supportsSelection()?QClipboard::Selection:QClipboard::Clipboard;
+            if(location&&!QApplication::clipboard()->supportsSelection()){myterm_ui_bytes_free(bytes);continue;}
+            const auto mode=location?QClipboard::Selection:QClipboard::Clipboard;
             const QString text=bytes.len?QString::fromUtf8(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len)):QString();
             myterm_ui_bytes_free(bytes);setClipboardText(mode,text,serial);
         }

@@ -227,7 +227,7 @@ unsafe extern "C" fn clipboard_write(
     let result=(||{
         let i=match write.location{
             GHOSTTY_CLIPBOARD_LOCATION_STANDARD=>0,
-            GHOSTTY_CLIPBOARD_LOCATION_SELECTION|GHOSTTY_CLIPBOARD_LOCATION_PRIMARY=>1,
+            GHOSTTY_CLIPBOARD_LOCATION_SELECTION|GHOSTTY_CLIPBOARD_LOCATION_PRIMARY if shared.clipboard_primary.load(Ordering::Acquire)=>1,
             _=>return GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED,
         };
         let bytes=match write.contents_len{
@@ -1623,6 +1623,9 @@ mod tests {
         // NUL is a valid text byte; payload and delimiters may split.
         b.write(b"\x1b]52;c;YQBi\x1b");b.write(b"\\");
         assert_eq!(mutex(&b.shared.clipboard)[0].take().unwrap().bytes,b"a\0b");
+        b.write(b"\x1b]52;p;cHJpbWFyeQ==\x07");
+        assert!(mutex(&b.shared.clipboard)[1].is_none());
+        b.shared.clipboard_primary.store(true,Ordering::Release);
         b.write(b"\x1b]52;p;cHJpbWFyeQ==\x07");
         assert_eq!(mutex(&b.shared.clipboard)[1].take().unwrap().bytes,b"primary");
         b.write(b"\x1b]52;c;a2VlcA==\x07");
