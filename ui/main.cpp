@@ -3134,6 +3134,7 @@ int main(int argc, char **argv) {
     Window window(parser.value(cwd).toUtf8(),
                   testing ? QByteArray("/bin/sh") : parser.value(shell).toUtf8(), lines,
                   paneCount, parser.isSet(focused), QSize(width, height), points);
+    if(!window.activeView()){qCritical("Cannot allocate the requested initial pane topology");return 2;}
     window.show();
     TestNotificationSink sink;
     if(damageTesting) {
