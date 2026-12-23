@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=21
+pkgrel=22
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 license=('custom:Unspecified')
@@ -26,13 +26,13 @@ build() {
 
 check() {
     cd "$startdir"
-    GHOSTTY_VT_PREFIX="$(cat .tmp/ghostty-prefix-path)" CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen -- --test-threads=1
+    local run
+    run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
+    mkdir -m700 "$run/home" "$run/runtime" "$run/config" "$run/cache" "$run/data"
+    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" SHELL=/bin/sh CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" GHOSTTY_VT_PREFIX="$(cat .tmp/ghostty-prefix-path)" CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen -- --test-threads=1
     tests/run_pane_lifetime.sh "$srcdir/target/release/libmyterm_core.a"
     tests/run_native_key.sh "$srcdir/target/release/libmyterm_core.a"
     "$srcdir/build/myterm" --protocol-test
-    local run
-    run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
-    mkdir -m700 "$run/home" "$run/runtime"
     env -u DISPLAY -u WAYLAND_DISPLAY HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_TEST_BUS=1 dbus-run-session -- "$srcdir/build/myterm" --self-test-notifications
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh "$srcdir/build/myterm" --damage-test
     for panes in 1 4 16; do
