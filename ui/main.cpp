@@ -96,6 +96,51 @@ bool drawBrailleCell(QPainter &painter,const MytermCell &cell,int x,int y,int w,
 }
 
 
+// Solid block elements are geometric subdivisions, not font ink. The
+// font's glyph advance rounds independently of adjacent cell boundaries at
+// fractional DPI, creating dark seams even between solid U+2588 cells.
+// Keep shades (U+2591..2593) and combined Unicode on the shaped text path.
+struct CellGrid {
+    qreal sx=1,sy=1,tx=0,ty=0;
+    bool snap=false;
+    explicit CellGrid(const QPainter &painter) {
+        const auto m=painter.deviceTransform();
+        if(m.type()<=QTransform::TxScale&&m.m11()>0&&m.m22()>0){
+            sx=m.m11();sy=m.m22();tx=m.dx();ty=m.dy();snap=true;
+        }
+    }
+    // Snap absolute shared endpoints, never the per-cell advance. This
+    // partitions the same pixels at odd sizes and fractional device scales,
+    // including the tile preview's translated and scaled painter.
+    qreal x(qreal v)const{return snap?(std::round(v*sx+tx)-tx)/sx:v;}
+    qreal y(qreal v)const{return snap?(std::round(v*sy+ty)-ty)/sy:v;}
+};
+bool drawCellGlyph(QPainter &painter,const CellGrid &grid,const MytermCell &cell,int x,int y,int w,int h,QColor color) {
+    if(drawBrailleCell(painter,cell,x,y,w,h,color))return true;
+    const auto cp=cell.ch;
+    if(cp<0x2580||cp>0x259f||cell.combining[0]||cell.combining[1]||(cp>=0x2591&&cp<=0x2593))return false;
+    const auto fill=[&](qreal left,qreal top,qreal right,qreal bottom) {
+        const qreal l=grid.x(x+left*w),t=grid.y(y+top*h),r=grid.x(x+right*w),b=grid.y(y+bottom*h);
+        if(r>l&&b>t)painter.fillRect(QRectF(l,t,r-l,b-t),color);
+    };
+    if(cp==0x2580)fill(0,0,1,.5);
+    else if(cp<=0x2588)fill(0,(0x2588-cp)/8.,1,1);
+    else if(cp<=0x258f)fill(0,0,(0x2590-cp)/8.,1);
+    else if(cp==0x2590)fill(.5,0,1,1);
+    else if(cp==0x2594)fill(0,0,1,.125);
+    else if(cp==0x2595)fill(.875,0,1,1);
+    else {
+        // Bits are upper left/right, lower left/right.
+        constexpr unsigned masks[]={4,8,1,13,9,7,11,2,6,14};
+        const auto mask=masks[cp-0x2596];
+        for(unsigned row=0;row<2;++row) {
+            const unsigned bits=(mask>>(2*row))&3;
+            if(bits)fill(bits==2?.5:0,row/2.,bits==1?.5:1,(row+1)/2.);
+        }
+    }
+    return true;
+}
+
 // Shared weak cache of font style configurations, no pane-owned atlas.
 struct FontSet {
     QFont normal, styles[4];
@@ -273,6 +318,7 @@ public:
         painter.translate(target.x()+(target.width()-baseWidth*scale)/2,target.y()+(target.height()-baseHeight*scale)/2);
         painter.scale(scale,scale);
         const int cw=font->cellWidth,ch=font->cellHeight;
+        const CellGrid glyphGrid(painter);
         const auto images=[&](uint32_t layer){
             if(!meta.has_images)return;
             ImageContext context{painter,QRectF(0,0,baseWidth,baseHeight),cw,ch,
@@ -299,7 +345,7 @@ public:
                 const uint32_t fg=cell.fg, style=cell.flags&(MYTERM_BOLD|MYTERM_ITALIC);
                 const int x=int(col)*cw;
                 const int span=(cell.flags&MYTERM_WIDE)&&col+1<meta.cols?2:1;
-                if(drawBrailleCell(painter,cell,x,int(row)*ch,span*cw,ch,rgb(fg))){++col;continue;}
+                if(drawCellGlyph(painter,glyphGrid,cell,x,int(row)*ch,span*cw,ch,rgb(fg))){++col;continue;}
                 painter.setPen(rgb(fg));
                 painter.setFont(font->styles[(style&MYTERM_BOLD?1:0)|(style&MYTERM_ITALIC?2:0)]);
                 text.clear();
@@ -523,7 +569,7 @@ public:
             for(int r=16;r<18;++r)for(int c=0;c<2;++c)cells_[r*cols+c]={0x28ff,0xffffff,0,MYTERM_DEFAULT_BG,{}};
             // Non-braille symbols and braille+combining marks stay on the
             // previous text path. Include genuinely wide fallback cells.
-            const uint32_t mixed[]={0x2500,0x2502,0x253c,0x2588,0x2592,0xe0b0,0xe0b2,0x754c,0,0x1f642,0,0x28ff,0x03bb};
+            const uint32_t mixed[]={0x2500,0x2502,0x253c,0x25a0,0x2592,0xe0b0,0xe0b2,0x754c,0,0x1f642,0,0x28ff,0x03bb};
             for(unsigned c=0;c<std::size(mixed);++c) {
                 auto &cell=cells_[18*cols+c];cell.ch=mixed[c];cell.fg=0xffb376;
                 if(c==7||c==9)cell.flags|=MYTERM_WIDE;
@@ -641,6 +687,152 @@ public:
         }();
         meta_=savedMeta;cells_=std::move(savedCells);setSelectionFixture(savedSelection);defaultBg_=savedBg;
         return pass;
+    }
+    bool verifyBlockGrid() {
+        window()->activateWindow();setFocus(Qt::OtherFocusReason);QApplication::processEvents();
+        const auto savedMeta=meta_;auto savedCells=std::move(cells_);
+        const auto savedSelection=selection_;const auto savedBg=defaultBg_;
+        const bool pass=[&]() {
+            constexpr int cols=32,rows=6;
+            meta_={};meta_.cols=cols;meta_.rows=rows;meta_.cursor_shape=MYTERM_CURSOR_HIDDEN;
+            defaultBg_=Qt::black;
+            cells_.assign(cols*rows,MytermCell{0,0xffffff,0,MYTERM_DEFAULT_BG,{}});
+            for(int r=0;r<2;++r)for(int c=0;c<cols;++c)cells_[r*cols+c].ch=0x2588;
+            for(int c=0;c<cols;++c)cells_[2*cols+c].ch=c%2?0x2584:0x2580;
+            for(int r=3;r<5;++r)for(unsigned c=0;c<cols;++c) {
+                auto &cell=cells_[r*cols+c];cell.ch=0x2580+c;
+                if(cell.ch>=0x2591&&cell.ch<=0x2593)cell.ch=0; // shades tested by previous glyph oracle
+                cell.fg=(c%2)?0xef9f45:0x58c5ed;cell.bg=0x243546;
+                cell.flags=(c%2)?MYTERM_DEFAULT_BG:MYTERM_BOLD|MYTERM_ITALIC;
+            }
+            cells_[5*cols]={0x2588,0x80e0f0,0,MYTERM_WIDE|MYTERM_DEFAULT_BG,{}};
+            cells_[5*cols+1].flags|=MYTERM_SPACER;
+            MytermSelection sel{};sel.active=1;sel.anchor=4*cols;sel.end=5*cols-1;setSelectionFixture(sel);
+            const QRect rect(0,0,cols*cellWidth_,rows*cellHeight_);
+            // An independent 8x8 occupancy model; rounds absolute shared
+            // endpoints in device pixels, including odd-size halves.
+            auto lit=[](unsigned ch,int x,int y) {
+                if(ch==0x2580)return y<4;
+                if(ch>=0x2581&&ch<=0x2588)return y>=int(0x2588-ch);
+                if(ch>=0x2589&&ch<=0x258f)return x<int(0x2590-ch);
+                if(ch==0x2590)return x>=4;
+                if(ch==0x2594)return y==0;
+                if(ch==0x2595)return x==7;
+                const bool left=x<4,top=y<4;
+                switch(ch){
+                case 0x2596:return left&&!top;
+                case 0x2597:return !left&&!top;
+                case 0x2598:return left&&top;
+                case 0x2599:return left||!top;
+                case 0x259a:return left==top;
+                case 0x259b:return left||top;
+                case 0x259c:return !left||top;
+                case 0x259d:return !left&&top;
+                case 0x259e:return left!=top;
+                case 0x259f:return !left||!top;
+                default:return false;
+                }
+            };
+            for(qreal dpr:{1.,1.25,1.5,2.})for(qreal scale:{1.,.73}) {
+                const QPointF origin=scale==1.?QPointF():QPointF(.37,.61);
+                const auto px=[&](qreal x){return qRound((origin.x()+scale*x)*dpr);};
+                const auto py=[&](qreal y){return qRound((origin.y()+scale*y)*dpr);};
+                QImage image(QSize(qCeil((origin.x()+rect.width()*scale)*dpr)+2,qCeil((origin.y()+rect.height()*scale)*dpr)+2),QImage::Format_ARGB32_Premultiplied);
+                image.setDevicePixelRatio(dpr);image.fill(Qt::magenta);
+                {QPainter p(&image);p.translate(origin);p.scale(scale,scale);paintContents(p,QRegion(rect));}
+                auto verify=[&](const QImage &target,bool cursor) {
+                    for(int r=0;r<rows;++r)for(int c=0;c<cols;++c) {
+                        const size_t i=size_t(r)*cols+c;const auto &cell=cells_[i];
+                        if(cell.flags&MYTERM_SPACER)continue;
+                        const int span=cell.flags&MYTERM_WIDE?2:1;
+                        QColor fg=effectiveFg(i),bg=selected(i)?effectiveBg(i):(cell.flags&MYTERM_DEFAULT_BG?defaultBg_:rgb(cell.bg));
+                        if(cursor&&r==3&&c==0){fg=rgb(cell.bg);bg=rgb(cell.fg);}
+                        for(int sy=0;sy<8;++sy)for(int sx=0;sx<8;++sx){
+                            const auto expected=lit(cell.ch,sx,sy)?fg:bg;
+                            for(int yy=py((r+sy/8.)*cellHeight_);yy<py((r+(sy+1)/8.)*cellHeight_);++yy)
+                                for(int xx=px((c+sx*span/8.)*cellWidth_);xx<px((c+(sx+1)*span/8.)*cellWidth_);++xx)
+                                    if(target.pixelColor(xx,yy)!=expected) {
+                                        fprintf(stderr,"Block grid U+%04x pixel(%d,%d) expected=%08x got=%08x DPR %.2f scale %.2f cursor=%d\n",
+                                            cell.ch,xx,yy,expected.rgba(),target.pixelColor(xx,yy).rgba(),double(dpr),double(scale),int(cursor));
+                                        return false;
+                                    }
+                        }
+                    }
+                    // No spill into a neighbor or outside the terminal.
+                    for(int y=0;y<target.height();++y)for(int x=0;x<target.width();++x)
+                        if((x<px(0)||y<py(0)||x>=px(rect.width())||y>=py(rect.height()))&&target.pixelColor(x,y)!=Qt::magenta)return false;
+                    return true;
+                };
+                if(!verify(image,false))return false;
+                if(scale==1.) {
+                    // Distinct colored neighbor, selected lower block and
+                    // wide trailing spacer. Fractional clip and shared edges
+                    // must exactly match a complete production paint.
+                    QRegion dirty(QRect(11*cellWidth_,3*cellHeight_,cellWidth_,cellHeight_));
+                    dirty+=QRect(23*cellWidth_,4*cellHeight_,cellWidth_,cellHeight_);
+                    dirty+=QRect(cellWidth_,5*cellHeight_,cellWidth_,cellHeight_);
+                    QImage partial=image.copy();partial.setDevicePixelRatio(dpr);
+                    {QPainter p(&partial);p.setClipRegion(dirty);p.fillRect(rect,Qt::yellow);paintContents(p,dirty);}
+                    if(partial!=image){fprintf(stderr,"Block grid dirty mismatch DPR %.2f\n",double(dpr));return false;}
+                    if(hasFocus()) {
+                        meta_.cursor_shape=MYTERM_CURSOR_BLOCK;meta_.cursor_row=3;meta_.cursor_col=0;
+                        QImage cursor=image.copy();cursor.setDevicePixelRatio(dpr);
+                        {QPainter p(&cursor);paintContents(p,QRegion(rect));}
+                        meta_.cursor_shape=MYTERM_CURSOR_HIDDEN;
+                        if(!verify(cursor,true))return false;
+                    }
+                }
+            }
+            // Same 80x24 raster workload as the Braille benchmark, using
+            // the former font path and the production shared-edge painter.
+            QImage bench(QSize(80*cellWidth_,24*cellHeight_),QImage::Format_ARGB32_Premultiplied);
+            const MytermCell solid{0x2588,0xffffff,0,MYTERM_DEFAULT_BG,{}};
+            auto raster=[&](bool procedural) {
+                QElapsedTimer timer;timer.start();
+                for(int repeat=0;repeat<12;++repeat){
+                    QPainter p(&bench);p.fillRect(bench.rect(),Qt::black);p.setPen(Qt::white);p.setFont(fontSet_->styles[0]);
+                    const QString text(QChar(0x2588));const CellGrid grid(p);
+                    for(int r=0;r<24;++r)for(int c=0;c<80;++c){
+                        const int x=c*cellWidth_,y=r*cellHeight_;
+                        if(procedural)drawCellGlyph(p,grid,solid,x,y,cellWidth_,cellHeight_,Qt::white);
+                        else{p.save();p.setClipRect(QRect(x,y,cellWidth_,cellHeight_),Qt::IntersectClip);p.drawText(QPointF(x,y+baseline_),text);p.restore();}
+                    }
+                }return timer.nsecsElapsed()/1000;
+            };
+            const auto old=raster(false),now=raster(true);
+            fprintf(stderr,"Block grid all solid fractions/quadrants, full/half seams, colors, wide, selection, fractional DPR/preview transforms and dirty parity PASS (cursor focus=%d), legacy=%lldus procedural=%lldus\n",int(hasFocus()),(long long)old,(long long)now);
+            return true;
+        }();
+        meta_=savedMeta;cells_=std::move(savedCells);setSelectionFixture(savedSelection);defaultBg_=savedBg;
+        return pass;
+    }
+    bool verifyBlockPreview() {
+        // A real PTY updates the production overview snapshot. Use a
+        // fractional overview tile and color, not a synthetic painter-only
+        // invocation, to check that neither horizontal nor vertical seams
+        // reappear after scaling.
+        const auto blocks=QString(20,QChar(0x2588)).toUtf8();
+        auto command=QByteArray("stty -echo; printf '\\033[2J\\033[38;2;255;255;255m\\033[1;1H%s\\033[2;1H%s\\033[0m\\033[4;1H%s%s' '")+blocks+"' '"+blocks+"' BLOCK_ READY; read -r x; stty echo\n";
+        if(!sendInput(command))return false;
+        QElapsedTimer wait;wait.start();
+        while(wait.elapsed()<2000){QApplication::processEvents();refresh();if(visibleText().contains(u"BLOCK_READY"))break;QThread::msleep(5);}
+        if(!visibleText().contains(u"BLOCK_READY")||meta_.cols<20||meta_.rows<4)return false;
+        const auto font=fontSet_;
+        const qreal bw=meta_.cols*font->cellWidth,bh=meta_.rows*font->cellHeight;
+        const QRect target(3,5,qRound(bw*.73),qRound(bh*.73));
+        const qreal scale=std::min(target.width()/bw,target.height()/bh);
+        std::vector<MytermCell> scratch;QString text;
+        for(qreal dpr:{1.25,1.5,2.}) {
+            QImage image(QSize(qCeil((target.right()+3)*dpr),qCeil((target.bottom()+3)*dpr)),QImage::Format_ARGB32_Premultiplied);
+            image.setDevicePixelRatio(dpr);image.fill(Qt::magenta);
+            {QPainter p(&image);if(!paintPreview(p,target,scratch,text,font))return false;}
+            const qreal x=target.x()+(target.width()-bw*scale)/2,y=target.y()+(target.height()-bh*scale)/2;
+            const int l=qRound(x*dpr),rr=qRound((x+20*font->cellWidth*scale)*dpr),t=qRound(y*dpr),b=qRound((y+2*font->cellHeight*scale)*dpr);
+            for(int yy=t;yy<b;++yy)for(int xx=l;xx<rr;++xx)if(image.pixelColor(xx,yy)!=Qt::white) {
+                fprintf(stderr,"Block preview seam %d,%d DPR %.2f got=%08x\n",xx,yy,double(dpr),image.pixelColor(xx,yy).rgba());return false;
+            }
+        }
+        sendInput("\n",false);fprintf(stderr,"Block grid actual PTY overview scaling PASS\n");return true;
     }
     bool verifyDamagePainting() {
         const auto savedMeta=meta_;
@@ -970,6 +1162,7 @@ protected:
             }
         }
         if(!drawImages(painter, 1, damage,work))return;
+        const CellGrid glyphGrid(painter);
         for (int row = firstRow; row <= lastRow; ++row) {
             const int y = margin + row * cellHeight_;
             const size_t rowStart = static_cast<size_t>(row) * meta_.cols;
@@ -1015,7 +1208,7 @@ protected:
                 const uint32_t style = cell.flags & (MYTERM_BOLD | MYTERM_ITALIC | MYTERM_UNDERLINE | MYTERM_STRIKE);
                 const int x = margin + static_cast<int>(col) * cellWidth_;
                 const int span=(cell.flags&MYTERM_WIDE)&&col+1<meta_.cols?2:1;
-                if(drawBrailleCell(painter,cell,x,y,span*cellWidth_,cellHeight_,color)) {
+                if(drawCellGlyph(painter,glyphGrid,cell,x,y,span*cellWidth_,cellHeight_,color)) {
                     drawDecorations(painter,style,color,x,y,span*cellWidth_);
                     if(work)++work->fgCells;
                     ++col;
@@ -1050,7 +1243,7 @@ protected:
             }
         }
         if(!drawImages(painter, 2, damage,work))return;
-        drawCursor(painter);
+        drawCursor(painter,glyphGrid);
         if (meta_.exited) {
             painter.setFont(fontSet_->normal);
             painter.setPen(QColor(210, 160, 110));
@@ -1501,7 +1694,7 @@ private:
         if (style & MYTERM_STRIKE) painter.drawLine(x, y + baseline_ / 2, x + width - 1, y + baseline_ / 2);
     }
 
-    void drawCursor(QPainter &painter) const {
+    void drawCursor(QPainter &painter,const CellGrid &glyphGrid) const {
         if (meta_.exited || meta_.display_offset || meta_.cursor_shape == MYTERM_CURSOR_HIDDEN
                 || meta_.cursor_col >= meta_.cols || meta_.cursor_row >= meta_.rows) return;
         const size_t index = static_cast<size_t>(meta_.cursor_row) * meta_.cols + meta_.cursor_col;
@@ -1521,7 +1714,7 @@ private:
         } else {
             painter.fillRect(box, cursor);
             if (!(cell.flags & MYTERM_SPACER) && cell.ch) {
-                if(drawBrailleCell(painter,cell,box.x(),box.y(),box.width(),box.height(),rgb(cell.bg)))return;
+                if(drawCellGlyph(painter,glyphGrid,cell,box.x(),box.y(),box.width(),box.height(),rgb(cell.bg)))return;
                 painter.setPen(rgb(cell.bg));
                 painter.setFont(fontSet_->styles[(cell.flags & MYTERM_BOLD ? 1 : 0) | (cell.flags & MYTERM_ITALIC ? 2 : 0)]);
                 QString glyph;
@@ -2356,7 +2549,7 @@ int main(int argc, char **argv) {
     TestNotificationSink sink;
     if(damageTesting) {
         auto *view=window.activeView();if(!view||!view->ready())return 1;
-        return view->verifyBrailleGrid()&&view->verifyDamagePainting()&&view->verifyStaticImageDamage()?0:1;
+        return view->verifyBrailleGrid()&&view->verifyBlockGrid()&&view->verifyBlockPreview()&&view->verifyDamagePainting()&&view->verifyStaticImageDamage()?0:1;
     }
     if(notificationTesting) {
         auto bus=QDBusConnection::sessionBus();
