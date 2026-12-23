@@ -168,6 +168,8 @@ public:
 
     bool ready() const { return session_ != nullptr && error_.isEmpty(); }
     bool exited() const { return meta_.exited != 0; }
+    uint32_t exitCode() const { return meta_.exit_code; }
+    void setExitCallback(std::function<void()> cb) {exitCallback_=std::move(cb);}
     const FontSet *fontIdentity() const {return fontSet_.get();}
     void reportFont() const {if(fontSet_)fprintf(stderr,"MyTerm font %s %dpt, grid %dx%d, DPI %d\n",QFontInfo(fontSet_->normal).family().toUtf8().constData(),fontSize_,cellWidth_,cellHeight_,logicalDpiY());}
     void setZoomCallback(std::function<void()> cb) {zoomCallback_=std::move(cb);}
@@ -559,10 +561,11 @@ protected:
         if (meta_.exited) {
             painter.setFont(fontSet_->normal);
             painter.setPen(QColor(210, 160, 110));
-            const QString status = meta_.exit_code == UINT32_MAX ? QStringLiteral("Shell exited")
-                : QStringLiteral("Shell exited (%1)").arg(meta_.exit_code);
+            const QString status = meta_.exit_code == UINT32_MAX ? QStringLiteral("Shell exited — Enter to close")
+                : QStringLiteral("Shell exited (%1) — Enter to close").arg(meta_.exit_code);
             const QRect badge = QFontMetrics(fontSet_->normal, this).boundingRect(status).adjusted(-6, -4, 6, 4);
-            const QRect box(width() - badge.width() - margin, margin, badge.width(), badge.height());
+            const QRect box(std::max(margin,width() - badge.width() - margin), margin,
+                            std::min(badge.width(),std::max(0,width()-2*margin)), badge.height());
             painter.fillRect(box, QColor::fromRgba(background));
             painter.drawText(box, Qt::AlignCenter, status);
         }
@@ -627,6 +630,14 @@ protected:
         const bool ctrl = mods.testFlag(Qt::ControlModifier);
         const bool shift = mods.testFlag(Qt::ShiftModifier);
         const bool alt = mods.testFlag(Qt::AltModifier);
+        // Keep the final screen selectable. Only an unmodified, deliberate
+        // Enter closes this exact exited session; never close on key repeat.
+        if(exited() && (event->key()==Qt::Key_Return || event->key()==Qt::Key_Enter)
+                && !(mods & ~Qt::KeypadModifier)) {
+            event->accept();
+            if(!event->isAutoRepeat() && exitCallback_)exitCallback_();
+            return;
+        }
         if(ctrl && !alt && !mods.testFlag(Qt::MetaModifier) && (event->key()==Qt::Key_Tab || event->key()==Qt::Key_Backtab) && groupCallback_) {
             if(!event->isAutoRepeat())groupCallback_(shift || event->key()==Qt::Key_Backtab ? -1 : 1);
             event->accept(); return;
@@ -654,6 +665,7 @@ protected:
             changeFont(event->key() == Qt::Key_Minus ? -1 : 1);
             event->accept(); return;
         }
+        if(exited()) {event->accept();return;}
         // IME/pasted multi-character text is already composed, not a physical key.
         if(!event->key() && event->text().size()>1) {sendInput(event->text().toUtf8());event->accept();return;}
         const bool modifierOnly=event->key()==Qt::Key_Control||event->key()==Qt::Key_Shift||event->key()==Qt::Key_Alt||event->key()==Qt::Key_Meta||event->key()==Qt::Key_AltGr||event->key()==Qt::Key_CapsLock||event->key()==Qt::Key_NumLock||event->key()==Qt::Key_ScrollLock;
@@ -684,7 +696,7 @@ protected:
         QWidget::keyReleaseEvent(event);
     }
     void inputMethodEvent(QInputMethodEvent *event) override {
-        if (!event->commitString().isEmpty()) sendInput(event->commitString().toUtf8());
+        if (!exited() && !event->commitString().isEmpty()) sendInput(event->commitString().toUtf8());
         event->accept();
     }
 
@@ -1070,7 +1082,7 @@ private:
     }
 
     bool reportsMouse(Qt::KeyboardModifiers mods) const {
-        return !mods.testFlag(Qt::ShiftModifier)
+        return !exited() && !mods.testFlag(Qt::ShiftModifier)
             && (meta_.mode & (MYTERM_MOUSE_CLICK | MYTERM_MOUSE_DRAG | MYTERM_MOUSE_MOTION));
     }
 
@@ -1198,7 +1210,7 @@ private:
     QSocketNotifier *notifier_ = nullptr;
     QString error_;
     std::shared_ptr<const FontSet> fontSet_;
-    std::function<void()> zoomCallback_;
+    std::function<void()> zoomCallback_,exitCallback_;
     std::function<void(int)> groupCallback_;
     QColor defaultBg_ = QColor::fromRgba(background);
     int fontSize_ = 12;
@@ -1464,6 +1476,51 @@ public:
         return tabs_->count()==before && tabs_->currentIndex()==index;
     }
 
+    static bool finishTestShell(TerminalView *view) {
+        if(!view || !view->sendInput("printf '%s%s\\n' MYTERM_EXIT_ MARKER; exit 17\n"))return false;
+        QElapsedTimer elapsed;elapsed.start();
+        while(!view->exited() && elapsed.elapsed()<2000) {
+            QApplication::processEvents();view->repaint();QThread::msleep(5);
+        }
+        return view->exited() && view->exitCode()==17 && view->visibleText().contains("MYTERM_EXIT_MARKER");
+    }
+
+    bool verifyLastExitedSession() {
+        if(tabs_->count()!=1 || currentViews().size()!=1)return true;
+        auto *view=currentViews().front();
+        if(!finishTestShell(view) || !isVisible())return false;
+        QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+        QApplication::sendEvent(view,&enter);
+        return !isVisible() && tabs_->count()==0;
+    }
+
+    bool verifyExitedSession() {
+        const auto before=tabs_->count();
+        const int original=tabs_->currentIndex();
+        const auto sendKey=[](TerminalView *view,int key,Qt::KeyboardModifiers mods=Qt::NoModifier,bool repeat=false) {
+            QKeyEvent event(QEvent::KeyPress,key,mods,QString(),repeat);
+            QApplication::sendEvent(view,&event);
+        };
+        newTab(1,true);
+        if(tabs_->count()!=before+1)return false;
+        auto *tab=currentViews().value(0);
+        if(!finishTestShell(tab))return false;
+        sendKey(tab,Qt::Key_A);
+        sendKey(tab,Qt::Key_Return,Qt::ShiftModifier);
+        sendKey(tab,Qt::Key_Return,Qt::NoModifier,true);
+        if(tabs_->count()!=before+1 || !tab->exited())return false;
+        sendKey(tab,Qt::Key_Return);
+        if(tabs_->count()!=before || tabs_->currentIndex()!=original)return false;
+        // An exited split closes itself, not a neighboring shell or group.
+        newTab(2,true);
+        auto views=currentViews();
+        if(views.size()!=2 || !finishTestShell(views[1]))return false;
+        sendKey(views[1],Qt::Key_Enter,Qt::KeypadModifier);
+        if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
+        closeTab(tabs_->currentIndex());
+        return tabs_->count()==before && tabs_->currentIndex()==original;
+    }
+
     bool verifyZoom() {
         auto views=currentViews();
         if(views.isEmpty())return false;
@@ -1571,6 +1628,7 @@ private:
         view->setZoomCallback([this] {toggleOverview();});
         view->setPreviewCallback([this,view]{if(overview_)overview_->outputChanged(view);});
         view->setGroupCallback([this](int delta){switchGroup(delta);});
+        view->setExitCallback([this,view]{closePane(view);});
         view->setDamageCallback([this,view](const QRegion &r){queueDamage(view,r);});
         view->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(view, &QWidget::customContextMenuRequested, this, [this, view](const QPoint &pos) {
@@ -1682,11 +1740,11 @@ private:
         else focusCurrent();
     }
 
-    void closePane() {
+    void closePane(TerminalView *requested=nullptr) {
         if(surface_->currentWidget()==overview_)hideOverview();
         restoreAllPanes();
-        auto *view = activeView();
-        if (!view) return;
+        auto *view = requested ? requested : activeView();
+        if (!view || !currentViews().contains(view)) return;
         if (currentViews().size() <= 1) { closeTab(tabs_->currentIndex()); return; }
         auto *parent = qobject_cast<QSplitter *>(view->parentWidget());
         if (!parent) return;
@@ -1926,6 +1984,7 @@ int main(int argc, char **argv) {
         while(!window.isActiveWindow() && activation.elapsed()<200) {app.processEvents(); QThread::msleep(5);}
         app.processEvents();
         if (!window.verifyKittyBindings(window.isActiveWindow())) { fprintf(stderr,"MyTerm Kitty tab bindings self-test failed\n"); return 1; }
+        if (!window.verifyExitedSession()) { fprintf(stderr,"MyTerm exited session retention/Enter close self-test failed\n"); return 1; }
         if (!window.verifyZoom()) { fprintf(stderr,"MyTerm pane zoom/restore self-test failed\n"); return 1; }
         auto *view = window.activeView();
         if(view)view->reportFont();
@@ -1953,6 +2012,7 @@ int main(int argc, char **argv) {
                 if(!view->verifySelectionMarker(QStringView(u"MYTERM_UI_PASS"))){fprintf(stderr,"MyTerm selection marker test failed\n");QCoreApplication::exit(1);return;}
                 if(!window.verifyPreviewContent()){fprintf(stderr,"MyTerm overview image pixel test failed\n");QCoreApplication::exit(1);return;}
                 view->repaint();
+                if(!window.verifyLastExitedSession()){fprintf(stderr,"MyTerm closing final exited session failed\n");QCoreApplication::exit(1);return;}
                 qInfo("MyTerm graphical/PTY smoke test PASS (colored cells, pure black and rendered Kitty RGBA/PNG pixels)");
                 QCoreApplication::exit(0);
             }

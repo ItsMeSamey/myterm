@@ -35,13 +35,27 @@ static uint64_t hash(GhosttyTerminal t,unsigned cols) {
 }
 int main(int argc,char **argv) {
     assert(argc==3);
-    unsigned c=atoi(argv[1]);int sparse=atoi(argv[2]);assert(c>=20&&c<=200);
+    unsigned c=atoi(argv[1]);int mode=atoi(argv[2]);assert(c>=20&&c<=200&&mode>=0&&mode<=2);
     GhosttyTerminal t;assert(ghostty_terminal_new(NULL,&t,c,24)==GHOSTTY_SUCCESS);
     size_t bytes=128*1024*1024, lines=11000;
     assert(ghostty_terminal_set(t,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,&bytes)==GHOSTTY_SUCCESS);
     assert(ghostty_terminal_set(t,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,&lines)==GHOSTTY_SUCCESS);
     mem(t,"empty");double s=now_ms();
-    for(int y=0;y<10000;y++){char b[202];int n=sparse?12:c-1;for(int x=0;x<n;x++)b[x]=rnd();b[n++]='\r';b[n++]='\n';ghostty_terminal_vt_write(t,(uint8_t*)b,n);}
+    for(int y=0;y<10000;y++){
+        char b[512];int n;
+        if(mode==2){
+            // Deterministic code/log-oriented mix: indentation, real terminal
+            // attributes, wide/combining glyphs and short hyperlinks.
+            switch(y%5){
+            case 0:n=snprintf(b,sizeof(b),"\033[38;5;111m[%05d] info\033[0m  parsing src/module_%03d.rs:%d\r\n",y,y%97,y%300);break;
+            case 1:n=snprintf(b,sizeof(b),"    let value_%d = Some(%d);  // function call\r\n",y%37,y*7);break;
+            case 2:n=snprintf(b,sizeof(b),"\033[38;2;%d;%d;%dmwarning\033[0m: 漢 é ── item %05d\r\n",y%256,y*7%256,y*13%256,y);break;
+            case 3:n=snprintf(b,sizeof(b),"\033]8;;https://example.invalid/src/%d\033\\src/file_%d.rs\033]8;;\033\\:%d: checked\r\n",y%97,y%97,y%200);break;
+            default:n=snprintf(b,sizeof(b),"  ✓ done %d\r\n",y);break;
+            }
+        }else{n=mode==1?12:c-1;for(int x=0;x<n;x++)b[x]=rnd();b[n++]='\r';b[n++]='\n';}
+        assert(n>0&&(size_t)n<sizeof(b));ghostty_terminal_vt_write(t,(uint8_t*)b,n);
+    }
     printf("write_ms=%.3f\n",now_ms()-s);mem(t,"raw");
     s=now_ms();uint64_t h=hash(t,c);printf("raw_read_ms=%.3f hash=%"PRIx64"\n",now_ms()-s,h);
     GhosttyTerminalCompressionResult r;double max=0;s=now_ms();unsigned steps=0;

@@ -84,7 +84,7 @@
      return result;
  }
  
-+const tile = 1024;
++const tile = 8192;
 +const lanes = 8;
 +
 +fn shuffle(src: []const u8, dst: []u8) void {

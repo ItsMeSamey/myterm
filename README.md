@@ -31,6 +31,8 @@ width, and no external Python kitten.
   foreground PTY process group; then pastes clipboard text or places a private
   PNG/JPEG/WebP attachment path in the input. Attachments are deleted when the
   pane closes, and are individually limited to 32 MiB.
+- Exited shells retain their final output and status; press Enter to close
+  just the exited pane or tab (or the window if it was the last one).
 - Shift+PageUp/PageDown or Ctrl+Shift+PageUp/PageDown: scroll history.
 - Ctrl+Shift+Plus/Minus/Backspace: change/reset all pane font sizes;
   Ctrl+Plus/Minus also adjusts the focused pane.
@@ -121,7 +123,7 @@ raw RGBA and PNG image pixels, hidden-group cycling and group focus/restoration.
 `myterm --selection-bench --size 3840x2160` measures full versus damaged-row
 raster work in an isolated visual fixture. Package checks use private D-Bus
 for actual desktop-message delivery assertions. `tests/ghostty_scrollback.c`
-benchmarks exact retained cold-page data (sparse and dense) and verifies
+benchmarks exact retained cold-page data (sparse, dense, and mixed code/logs) and verifies
 readback hashes. `tests/bench_memory.py` is a private Wayland benchmark;
 RSS/PSS and GPU allocations are separate measurements.
 

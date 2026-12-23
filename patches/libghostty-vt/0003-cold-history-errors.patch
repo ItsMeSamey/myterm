@@ -1,0 +1,30 @@
+--- a/src/terminal/compress/Page.zig
++++ b/src/terminal/compress/Page.zig
+@@ -44,6 +44,10 @@
+ extern "c" fn ZSTD_compress(dst: [*]u8, dst_size: usize, src: [*]const u8, src_size: usize, level: c_int) usize;
+ extern "c" fn ZSTD_decompress(dst: [*]u8, dst_size: usize, src: [*]const u8, src_size: usize) usize;
+ extern "c" fn ZSTD_isError(result: usize) c_uint;
++extern "c" fn ZSTD_getErrorCode(result: usize) c_uint;
++// Stable error codes from zstd_errors.h (fixed by the public C ABI).
++const zstd_dst_too_small = 70;
++const zstd_src_size_wrong = 72;
+ 
+ 
+ /// Complete page metadata together with the retained resident mapping.
+@@ -209,8 +213,15 @@
+     switch (self.codec) {
+         .raw, .shuffled => { _ = try lz4.decompress(self.encoded, output); },
+         .zstd, .zstd_shuffled => {
++            // A standard Zstd frame header needs at least six bytes.
++            if (self.encoded.len < 6) return error.TruncatedInput;
+             const n = ZSTD_decompress(output.ptr, output.len, self.encoded.ptr, self.encoded.len);
+-            if (ZSTD_isError(n) != 0 or n != output.len) return error.OutputSizeMismatch;
++            if (ZSTD_isError(n) != 0) return switch (ZSTD_getErrorCode(n)) {
++                zstd_src_size_wrong => error.TruncatedInput,
++                zstd_dst_too_small => error.OutputTooSmall,
++                else => error.OutputSizeMismatch,
++            };
++            if (n != output.len) return error.OutputSizeMismatch;
+         },
+     }
+     if (self.codec == .shuffled or self.codec == .zstd_shuffled) unshuffle(output);
