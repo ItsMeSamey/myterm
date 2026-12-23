@@ -364,6 +364,8 @@ pub(super) struct Backend {
     last_image_screen: Option<GhosttyTerminalScreen>,
     trailing_escape: bool,
     image_bytes: u64,
+    #[cfg(test)]
+    full_memory_queries: std::cell::Cell<usize>,
     visible: bool,
     started: Instant,
     animation_due: Option<Instant>,
@@ -399,7 +401,10 @@ impl Backend {
             last_image_screen: None,
             trailing_escape: false,
             image_bytes: 0,
-            visible: true,
+            #[cfg(test)]
+            full_memory_queries: std::cell::Cell::new(0),
+            // Only the first full viewport snapshot activates animation.
+            visible: false,
             started: Instant::now(),
             animation_due: None,
         };
@@ -1311,6 +1316,8 @@ impl Backend {
             .unwrap_or(0)
     }
     fn raw_memory(&self) -> Option<GhosttyTerminalMemoryUsage> {
+        #[cfg(test)]
+        self.full_memory_queries.set(self.full_memory_queries.get()+1);
         let mut m: GhosttyTerminalMemoryUsage = unsafe { std::mem::zeroed() };
         m.size = size_of::<GhosttyTerminalMemoryUsage>();
         (unsafe {
@@ -1343,6 +1350,9 @@ impl Backend {
             compression_supported: m.compression_supported as u32,
         })
     }
+    fn kitty_image_bytes(&self)->Option<u64>{
+        out::<u64>(|v|unsafe{ghostty_terminal_kitty_image_bytes(self.term,v)})
+    }
     fn account_images(&mut self, force: bool) {
         let generation = self.storage_generation();
         let screen =
@@ -1352,9 +1362,9 @@ impl Backend {
         }
         self.last_image_generation = generation;
         self.last_image_screen = screen;
-        if let Some(m) = self.memory() {
+        if let Some(bytes) = self.kitty_image_bytes() {
             let previous = self.image_bytes;
-            self.image_bytes = m.image_bytes;
+            self.image_bytes = bytes;
             let total = if self.image_bytes >= previous {
                 IMAGE_TOTAL
                     .fetch_add(self.image_bytes - previous, Ordering::AcqRel)
@@ -1959,6 +1969,50 @@ mod tests {
         assert_eq!(images(&mut b).count, 0);
         assert_eq!(b.memory().unwrap().image_bytes, 0);
     }
+    #[test]
+    fn image_charge_does_not_scan_history_and_matches_both_screens() {
+        let size=Size::new(120,25).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let mut b=Backend::new(size,10_000,shared).unwrap();
+        for _ in 0..11_000 {b.write(b"a colored history line \x1b[31mred\x1b[0m\r\n");}
+        let initial=b.full_memory_queries.get();
+        for _ in 0..200 {
+            b.write(b"\x1b]0;title\x1b\\\x1b]7;file:///tmp\x1b\\\x1b]9;notice\x1b\\");
+        }
+        assert_eq!(b.full_memory_queries.get(),initial,"PTY command accounting scanned full page list");
+        let compare=|b:&Backend|{assert_eq!(b.kitty_image_bytes(),b.memory().map(|m|m.image_bytes));assert_eq!(Some(b.image_bytes),b.kitty_image_bytes());};
+        compare(&b);
+        b.write(b"\x1b_Ga=T,t=d,f=32,s=1,v=1,i=42,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        compare(&b);assert_eq!(b.image_bytes,4);
+        b.write(b"\x1b[?1049h\x1b_Ga=T,t=d,f=32,s=1,v=1,i=53,c=1,r=1,q=2;AAD//w==\x1b\\");
+        compare(&b);assert_eq!(b.image_bytes,8);
+        b.write(b"\x1b_Ga=d,d=I,i=53,q=2;\x1b\\");compare(&b);
+        b.write(b"\x1b[?1049l\x1b_Ga=d,d=I,i=42,q=2;\x1b\\");compare(&b);assert_eq!(b.image_bytes,0);
+    }
+
+    #[test]
+    fn animation_never_exposed_stays_parked_then_resumes() {
+        let mut b=backend();
+        b.write(b"\x1b_Ga=T,f=32,i=1,s=1,v=1,c=1,r=1;/wAA/w==\x1b\\\x1b_Ga=f,f=32,i=1,s=1,v=1,z=40;AAD//w==\x1b\\\x1b_Ga=a,i=1,r=1,z=30\x1b\\\x1b_Ga=a,i=1,s=3\x1b\\");
+        assert!(!b.visible && b.animation_due.is_none() && b.render.is_none());
+        assert!(b.deadline().is_none(),"never-exposed animation scheduled a worker wake");
+        let initial=b.storage_generation();
+        unsafe {b.snapshot(ptr::null_mut(),0,ptr::null_mut());}
+        b.run_timeouts();
+        assert_eq!(b.storage_generation(),initial);assert!(b.animation_due.is_none());
+        let mut cells=vec![MytermCell::default();80*25];
+        unsafe{b.snapshot(cells.as_mut_ptr(),cells.len(),ptr::null_mut());}
+        assert!(b.visible&&b.animation_due.is_some()&&b.render.is_some());
+        let first=images(&mut b);assert_eq!(first.pixels,[255,0,0,255]);
+        b.started=Instant::now()-Duration::from_millis(100);
+        b.animation_due=Some(Instant::now());b.run_timeouts();
+        assert_eq!(images(&mut b).pixels,[0,0,255,255]);
+        b.release_render();let frozen=b.storage_generation();b.run_timeouts();
+        assert!(!b.visible&&b.animation_due.is_none());assert_eq!(b.storage_generation(),frozen);
+        unsafe{b.snapshot(cells.as_mut_ptr(),cells.len(),ptr::null_mut());}
+        assert!(b.visible&&b.animation_due.is_some());
+    }
+
     #[test]
     fn memory_and_hidden_render_cache() {
         let mut b = backend();

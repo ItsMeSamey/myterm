@@ -3000,6 +3000,10 @@ unsafe extern "C" {
         out_activity: *mut u64,
     ) -> GhosttyResult;
 }
+// Local standalone VT patch: exact image charge without scanning history.
+unsafe extern "C" {
+    pub fn ghostty_terminal_kitty_image_bytes(terminal: GhosttyTerminal,out_bytes:*mut u64)->GhosttyResult;
+}
 unsafe extern "C" {
     pub fn ghostty_terminal_compress(
         terminal: GhosttyTerminal,

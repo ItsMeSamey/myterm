@@ -111,3 +111,15 @@ copy from retaining a second raw scrollback; at most a single decoded page
 plus the requested bounded clipboard output is needed. Endpoint checks may
 restore a page, so the Rust backend also observes compression activity after
 copy and lets the existing idle compression schedule reclaim it.
+
+
+## 0006: image-only storage accounting
+
+PTY OSC/DCS/APC termination can require checking the Kitty storage charge.
+The general memory usage API traverses every retained page on both screens;
+its two image byte fields are only the already-maintained storage counters.
+Expose a small constant-work query for those same counters, with saturating
+addition and no page traversal. Keep full diagnostics unchanged. A Rust
+fixture checks actual title/cwd/notification sequences against 10,000-line
+history without any general memory query, and matches the image charge
+against the full diagnostic through primary/alternate image add/delete.

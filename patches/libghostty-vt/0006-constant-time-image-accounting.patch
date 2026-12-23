@@ -1,0 +1,63 @@
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -1438,6 +1438,22 @@
+     const t: *ZigTerminal = (terminal_ orelse return .invalid_value).terminal;
+     const out_activity = out_activity_ orelse return .invalid_value;
+     out_activity.* = t.compressionActivity();
++    return .success;
++}
++
++/// Image-only accounting for embedders which enforce storage limits on
++/// the PTY path. Unlike TerminalMemoryUsage.init, never traverse pages.
++pub fn kitty_image_bytes(
++    terminal_: Terminal,
++    out_bytes_: ?*u64,
++) callconv(lib.calling_conv) Result {
++    const t: *ZigTerminal = (terminal_ orelse return .invalid_value).terminal;
++    const out_bytes = out_bytes_ orelse return .invalid_value;
++    out_bytes.* = 0;
++    if (comptime build_options.kitty_graphics) {
++        if (t.screens.get(.primary)) |screen| out_bytes.* = @intCast(screen.kitty_images.total_bytes);
++        if (t.screens.get(.alternate)) |screen| out_bytes.* +|= @intCast(screen.kitty_images.total_bytes);
++    }
+     return .success;
+ }
+ 
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -203,6 +203,7 @@
+ pub const terminal_vt_write_until = terminal.vt_write_until;
+ pub const terminal_scroll_viewport = terminal.scroll_viewport;
+ pub const terminal_compression_activity = terminal.compression_activity;
++pub const terminal_kitty_image_bytes = terminal.kitty_image_bytes;
+ pub const terminal_compress = terminal.compress;
+ pub const terminal_get = terminal.get;
+ pub const terminal_get_multi = terminal.get_multi;
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -320,6 +320,7 @@
+         @export(&c.terminal_vt_write_until, .{ .name = "ghostty_terminal_vt_write_until" });
+         @export(&c.terminal_scroll_viewport, .{ .name = "ghostty_terminal_scroll_viewport" });
+         @export(&c.terminal_compression_activity, .{ .name = "ghostty_terminal_compression_activity" });
++        @export(&c.terminal_kitty_image_bytes, .{ .name = "ghostty_terminal_kitty_image_bytes" });
+         @export(&c.terminal_compress, .{ .name = "ghostty_terminal_compress" });
+         @export(&c.terminal_get, .{ .name = "ghostty_terminal_get" });
+         @export(&c.terminal_get_multi, .{ .name = "ghostty_terminal_get_multi" });
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -3511,6 +3511,15 @@
+     uint64_t* out_activity);
+ 
+ /**
++ * Return the sum of completed/pending Kitty image storage charges in both
++ * screens, equal to the two image fields in TerminalMemoryUsage. This
++ * image-only query does not traverse scrollback pages.
++ */
++GHOSTTY_API GhosttyResult ghostty_terminal_kitty_image_bytes(
++    GhosttyTerminal terminal,
++    uint64_t* out_bytes);
++
++/**
+  * Compress eligible terminal scrollback.
+  *
+  * Incremental mode performs bounded work suitable for an idle callback. A
