@@ -2727,6 +2727,18 @@ public:
         return !isVisible() && tabs_->count()==0;
     }
 
+    static bool verifyNotificationReceiptBounds(){
+        NotificationRoutes routes;
+        for(uint i=1;i<=300;++i)routes.remember(i,i+1000);
+        if(routes.size()!=NotificationRoutes::limit||routes.take(1))return false;
+        routes.token(300,QString(4097,'x'));routes.token(299,"trusted-token");
+        auto newest=routes.take(300),tokened=routes.take(299);
+        if(!newest||newest->pane!=1300||!newest->token.isEmpty()||
+           !tokened||tokened->token!="trusted-token"||routes.take(299))return false;
+        routes.forget(1298);if(routes.take(298))return false;
+        routes.close(297);if(routes.take(297))return false;
+        routes.reset();return routes.size()==0&&!routes.take(296);
+    }
     bool verifyNotificationActions(TestNotificationSink &sink){
         newTab(1,true);auto *origin=activeView();if(!origin)return false;
         const auto originId=origin->paneId();
@@ -3260,7 +3272,7 @@ int main(int argc, char **argv) {
             view->sendInput("printf '\\033]9;fixture-one\\007\\033]777;notify;Codex;fixture-two\\007\\033]99;;fixture-three\\007\\033]9;4;1;50\\007\\007'\n");
         });
         QTimer::singleShot(700,&window,[&sink,&window] {
-            if(sink.correct && sink.received==3 && window.verifyNotificationActions(sink)){
+            if(sink.correct && sink.received==3 && Window::verifyNotificationReceiptBounds() && window.verifyNotificationActions(sink)){
                 fprintf(stderr,"MyTerm real D-Bus notification text and stable hidden pane action PASS\n");QCoreApplication::exit(0);
             }
             else{fprintf(stderr,"MyTerm notification failure count=%d correct=%d\n",sink.received,int(sink.correct));QCoreApplication::exit(1);}

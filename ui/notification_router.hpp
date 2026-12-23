@@ -8,8 +8,44 @@
 #include <QHash>
 #include <QVariantMap>
 #include <functional>
+#include <optional>
 #include <cstdint>
 #include <algorithm>
+
+// Bounded native notification-receipt state, independent of Qt window lifetime.
+// IDs are only meaningful for one daemon owner generation.
+class NotificationRoutes {
+public:
+    struct Route{uint32_t pane;uint64_t order;QString token;};
+    static constexpr qsizetype limit=256;
+    void remember(uint id,uint32_t pane){
+        if(!id||!pane)return;
+        if(!routes_.contains(id)&&routes_.size()>=limit){
+            auto oldest=std::min_element(routes_.begin(),routes_.end(),
+                [](const Route &a,const Route &b){return a.order<b.order;});
+            if(oldest!=routes_.end())routes_.erase(oldest);
+        }
+        routes_.insert(id,Route{pane,++order_,{}});
+    }
+    void forget(uint32_t pane){
+        for(auto it=routes_.begin();it!=routes_.end();)
+            if(it->pane==pane)it=routes_.erase(it);else ++it;
+    }
+    void token(uint id,const QString &value){
+        auto it=routes_.find(id);
+        if(it!=routes_.end()&&value.size()<=4096)it->token=value;
+    }
+    std::optional<Route> take(uint id){
+        auto it=routes_.find(id);if(it==routes_.end())return {};
+        Route route=std::move(*it);routes_.erase(it);return route;
+    }
+    void close(uint id){routes_.remove(id);}
+    void reset(){routes_.clear();order_=0;}
+    qsizetype size()const{return routes_.size();}
+private:
+    QHash<uint,Route> routes_;
+    uint64_t order_=0;
+};
 
 // Native D-Bus adapter. The Rust UI model owns topology and stable pane IDs.
 // No notification signal can create a pane or target a replacement pane.
@@ -25,16 +61,13 @@ public:
         connect(&ownerWatch_,&QDBusServiceWatcher::serviceOwnerChanged,this,
             [this](const QString&,const QString &oldOwner,const QString &newOwner){
                 // First activation of a daemon is not a restart of an old one.
-                if(!oldOwner.isEmpty()){++generation_;routes_.clear();}
+                if(!oldOwner.isEmpty()){++generation_;routes_.reset();}
                 owner_=newOwner;
             });
     }
     std::function<void(uint32_t,const QString&)> activate;
     std::function<bool(uint32_t)> live;
-    void forget(uint32_t pane){
-        for(auto it=routes_.begin();it!=routes_.end();)
-            if(it->pane==pane)it=routes_.erase(it);else ++it;
-    }
+    void forget(uint32_t pane){routes_.forget(pane);}
     void send(uint32_t pane,const QString &title,const QString &body){
         // A hung daemon cannot turn unbounded terminal output into pending calls.
         if(!pane||pending_>=64)return;
@@ -52,34 +85,23 @@ public:
             if(reply.isError()||!reply.value()||epoch!=generation_||!live||!live(pane))return;
             if(!owner_.isEmpty()&&sender.startsWith(':')&&sender!=owner_)return;
             if(owner_.isEmpty()&&sender.startsWith(':'))owner_=sender;
-            if(routes_.size()>=256){
-                auto oldest=std::min_element(routes_.begin(),routes_.end(),
-                    [](const Route &a,const Route &b){return a.order<b.order;});
-                if(oldest!=routes_.end())routes_.erase(oldest);
-            }
-            routes_.insert(reply.value(),Route{pane,++order_,{}});
+            routes_.remember(reply.value(),pane);
         });
     }
 private slots:
-    void token(uint id,const QString &value){
-        auto it=routes_.find(id);
-        if(it!=routes_.end()&&value.size()<=4096)it->token=value;
-    }
+    void token(uint id,const QString &value){routes_.token(id,value);}
     void invoked(uint id,const QString &action){
         if(action!="default")return;
-        auto it=routes_.find(id);
-        if(it==routes_.end())return;
-        const auto route=*it;routes_.erase(it);
-        if(activate&&live&&live(route.pane))activate(route.pane,route.token);
+        auto route=routes_.take(id);
+        if(route&&activate&&live&&live(route->pane))activate(route->pane,route->token);
     }
-    void closed(uint id,uint){routes_.remove(id);}
+    void closed(uint id,uint){routes_.close(id);}
 private:
     static QString service(){return QStringLiteral("org.freedesktop.Notifications");}
     static QString path(){return QStringLiteral("/org/freedesktop/Notifications");}
-    struct Route{uint32_t pane;uint64_t order;QString token;};
     QDBusServiceWatcher ownerWatch_;
-    QHash<uint,Route> routes_;
+    NotificationRoutes routes_;
     QString owner_;
-    uint64_t order_=0,generation_=0;
+    uint64_t generation_=0;
     unsigned pending_=0;
 };
