@@ -833,6 +833,81 @@ fn cards(count: usize, width: i32, height: i32, out: &mut [MytermUiRect]) -> i32
     }
     cols as i32
 }
+// Grouped overview: the same logical pixels as Qt, no raster buffers.
+// A lone group deliberately occupies a compact centered card. Groups have
+// a small separation, panes within a group share edges beneath its title.
+fn grouped_cards(entries:&[MytermUiEntry],width:i32,height:i32,
+                 panes:&mut [MytermUiRect],groups:&mut [MytermUiRect])->i32{
+    let count=entries.len();
+    if count==0||count>PANE_LIMIT||panes.len()<count||groups.len()<PANE_LIMIT{return 1;}
+    let mut offsets=[0usize;PANE_LIMIT+1];
+    let mut gc=0usize;
+    for (i,e) in entries.iter().enumerate(){
+        let g=e.group as usize;
+        if g==gc {offsets[gc]=i;gc+=1;}
+        else if gc==0||g+1!=gc{return 1;}
+    }
+    offsets[gc]=count;
+    let w=width.max(0);let h=height.saturating_sub(28).max(0);
+    let compact=gc==1;
+    let outer_w=if compact{w.saturating_mul(3)/4}else{w};
+    let outer_h=if compact{h.saturating_mul(3)/4}else{h};
+    let origin_x=(w-outer_w)/2;let origin_y=28+(h-outer_h)/2;
+    let ratio=f64::from(outer_w.max(1))/f64::from(outer_h.max(1));
+    let cols=((gc as f64*ratio/1.25).sqrt().ceil() as usize).clamp(1,gc);
+    let rows=gc.div_ceil(cols);
+    let gap=if compact{0}else{8.min(outer_w/(cols as i32*2)).min(outer_h/(rows as i32*2))};
+    for g in 0..gc{
+        let row=g/cols;let col=g%cols;let in_row=cols.min(gc-row*cols);
+        let x=origin_x+(i64::from(outer_w)*col as i64/in_row as i64)as i32+gap/2;
+        let right=origin_x+(i64::from(outer_w)*(col+1)as i64/in_row as i64)as i32-(gap+1)/2;
+        let y=origin_y+(i64::from(outer_h)*row as i64/rows as i64)as i32+gap/2;
+        let bottom=origin_y+(i64::from(outer_h)*(row+1)as i64/rows as i64)as i32-(gap+1)/2;
+        let gw=(right-x).max(0);let gh=(bottom-y).max(0);
+        groups[g]=MytermUiRect{x,y,w:gw,h:gh};
+        let title=22.min(gh);let ph=gh-title;
+        let n=offsets[g+1]-offsets[g];
+        let ratio=f64::from(gw.max(1))/f64::from(ph.max(1));
+        let pc=((n as f64*ratio/1.65).sqrt().ceil()as usize).clamp(1,n);
+        let pr=n.div_ceil(pc);
+        for (i,p) in panes[offsets[g]..offsets[g+1]].iter_mut().enumerate(){
+            let row=i/pc;let col=i%pc;let in_row=pc.min(n-row*pc);
+            let l=x+(i64::from(gw)*col as i64/in_row as i64)as i32;
+            let r=x+(i64::from(gw)*(col+1)as i64/in_row as i64)as i32;
+            let t=y+title+(i64::from(ph)*row as i64/pr as i64)as i32;
+            let b=y+title+(i64::from(ph)*(row+1)as i64/pr as i64)as i32;
+            *p=MytermUiRect{x:l,y:t,w:r-l,h:b-t};
+        }
+    }
+    cols as i32
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_ui_group_cards(entries:*const MytermUiEntry,count:usize,
+    width:i32,height:i32,panes:*mut MytermUiRect,groups:*mut MytermUiRect,capacity:usize)->i32{
+    if entries.is_null()||panes.is_null()||groups.is_null()||count>PANE_LIMIT||capacity<PANE_LIMIT{return 1;}
+    grouped_cards(unsafe{std::slice::from_raw_parts(entries,count)},width,height,
+        unsafe{std::slice::from_raw_parts_mut(panes,capacity.min(PANE_LIMIT))},
+        unsafe{std::slice::from_raw_parts_mut(groups,capacity.min(PANE_LIMIT))})
+}
+// Arrow navigation follows the actual compact card geometry. Tab retains
+// stable model order; no wrap into an arbitrary distant row on arrow edges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_ui_card_neighbor(rects:*const MytermUiRect,count:usize,
+    selected:usize,direction:u8)->i32{
+    if rects.is_null()||count>PANE_LIMIT||selected>=count||direction>3{return 0;}
+    let r=unsafe{std::slice::from_raw_parts(rects,count)};
+    let center=|a:MytermUiRect|(i64::from(a.x)*2+i64::from(a.w),i64::from(a.y)*2+i64::from(a.h));
+    let (sx,sy)=center(r[selected]);let mut best=None;
+    for (i,&a) in r.iter().enumerate(){
+        if i==selected||a.w<=0||a.h<=0{continue;}
+        let (x,y)=center(a);
+        let (forward,cross)=match direction{0=>(sx-x,y-sy),1=>(x-sx,y-sy),2=>(sy-y,x-sx),_=>(y-sy,x-sx)};
+        if forward<=0{continue;}
+        let score=forward.saturating_mul(forward).saturating_add(cross.saturating_mul(cross).saturating_mul(4));
+        if best.is_none_or(|(s,_)|score<s){best=Some((score,i));}
+    }
+    best.map_or(0,|(_,i)|i as i32-selected as i32)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_ui_cards(
     count: usize,
@@ -1034,4 +1109,28 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn compact_group_cards_are_disjoint_and_panes_fill_below_titles(){
+        for counts in [&[1usize][..],&[4][..],&[16][..],&[1,3,2][..],&[1,1,1,1][..],&[16,16][..]]{
+            let mut entries=Vec::new();
+            for (g,&n) in counts.iter().enumerate(){for p in 0..n{
+                entries.push(MytermUiEntry{pane:entries.len()as u32+1,group:g as u32,pane_index:p as u32,font:12});
+            }}
+            let mut panes=[MytermUiRect::default();PANE_LIMIT];let mut groups=panes;
+            for (w,h) in [(997,617),(160,100),(0,0)]{
+                grouped_cards(&entries,w,h,&mut panes,&mut groups);
+                if counts.len()==1&&w>0 {assert!(groups[0].w<w);}
+                for (g,&n) in counts.iter().enumerate(){
+                    let a=groups[g];let title=22.min(a.h);
+                    let start=counts[..g].iter().sum::<usize>();
+                    assert_eq!(panes[start..start+n].iter().map(|p|p.w*p.h).sum::<i32>(),a.w*(a.h-title));
+                    for p in &panes[start..start+n]{
+                        assert!(p.x>=a.x&&p.y>=a.y+title&&p.x+p.w<=a.x+a.w&&p.y+p.h<=a.y+a.h);
+                    }
+                    for b in &groups[..g]{assert!(a.x+a.w<=b.x||b.x+b.w<=a.x||a.y+a.h<=b.y||b.y+b.h<=a.y);}
+                }
+            }
+        }
+    }
+
 }

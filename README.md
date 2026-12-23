@@ -110,11 +110,21 @@ Arch package recipe is in `PKGBUILD`.
   protocol negotiation are not advertised.
 - Text selection preserves hues with a slightly desaturated foreground and
   tinted background, damages only changed rows and copies Unicode without a
-  temporary string per cell. The overview draws directly into the same
-  window buffer, reusing one cell scratch vector and freeing it on close.
-- The terminal uses its own minimal Fusion/black style rather than loading
-  the system GTK3 platform theme. PTY children retain the original desktop
-  environment. Set `MYTERM_DESKTOP_THEME=1` before launch to opt out.
+  temporary string per cell. Overview groups use compact titled cards;
+  only the active group previews live terminal output. Inactive groups
+  retain a bounded, trailing-blank-compacted cell snapshot (no pixel
+  framebuffer or atlas), released when overview closes. Inactive graphics
+  are represented by a stable paused-image label rather than copied pixels.
+- Wayland refresh conversion and paints coalesce behind the window update
+  request; a genuinely unexposed/minimized window releases recreatable
+  visual grids, fonts and Ghostty render state while PTYs, history and
+  notification delivery remain live. Released surplus Wayland buffers may
+  be trimmed, but compositor-owned/front buffers are never forcibly freed.
+- Terminal colors and black background remain explicit terminal RGB values.
+  Surrounding UI uses the installed desktop palette and native Breeze
+  style when available, with no custom menu stylesheet. Set
+  `MYTERM_DESKTOP_THEME=0` before launch for the minimal Fusion fallback;
+  PTY children retain their original desktop environment.
 
 ## Verification
 

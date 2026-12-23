@@ -40,6 +40,8 @@ uint32_t myterm_ui_group_id(const MytermUiModel *,uint32_t index);
 uint32_t myterm_ui_pane_font(const MytermUiModel *,uint32_t pane);
 size_t myterm_ui_overview_entries(const MytermUiModel *,MytermUiEntry *,size_t capacity);
 int32_t myterm_ui_cards(size_t count,int32_t width,int32_t height,MytermUiRect *,size_t capacity);
+int32_t myterm_ui_group_cards(const MytermUiEntry*,size_t count,int32_t width,int32_t height,MytermUiRect *panes,MytermUiRect *groups,size_t capacity);
+int32_t myterm_ui_card_neighbor(const MytermUiRect*,size_t count,size_t selected,uint8_t direction);
 int32_t myterm_ui_hit_card(const MytermUiRect *,size_t count,int32_t x,int32_t y);
 typedef struct MytermPaneUi MytermPaneUi;
 typedef struct {uint32_t active,anchor,end;} MytermSelection;

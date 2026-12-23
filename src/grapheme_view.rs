@@ -61,6 +61,17 @@ pub unsafe extern "C" fn myterm_graphemes_suffix(
     value.as_ptr()
 }
 
+/// Conservative retained bytes for the sparse preview budget (payload
+/// capacity plus per-entry tree/Vec allowance; not a whole-process RSS).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_graphemes_bytes(store: *const MytermGraphemes) -> usize {
+    unsafe { store.as_ref() }.map_or(0, |s| {
+        s.entries.values().fold(0usize, |n, v| {
+            n.saturating_add(64)
+                .saturating_add(v.capacity().saturating_mul(std::mem::size_of::<u32>()))
+        })
+    })
+}
 // Transfer a GUI-owned opaque handle into a Rust owner during a snapshot,
 // then restore it. A viewport containing only inline cells has a null handle.
 pub(crate) unsafe fn with_store<T>(
