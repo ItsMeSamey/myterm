@@ -2380,9 +2380,10 @@ public:
         // keeps one merged entry and one outstanding native request.
         QCoreApplication::processEvents();
         if(!pendingDamage_.isEmpty()&&requestedHandle_!=windowHandle())return false;
-        for(int i=0;i<1000;++i)queueDamage(view,QRegion(QRect(0,0,8+i%4,8)));
+        for(int i=0;i<1000;++i){queueDamage(view,QRegion(QRect(0,0,8+i%4,8)));queueRefresh(view);}
         const auto found=std::count_if(pendingDamage_.cbegin(),pendingDamage_.cend(),[view](const auto& e){return e.first==view;});
-        if(found!=1||requestedHandle_!=windowHandle())return false;
+        const auto refreshes=std::count_if(pendingRefresh_.cbegin(),pendingRefresh_.cend(),[view](const auto& e){return e==view;});
+        if(found!=1||refreshes!=1||requestedHandle_!=windowHandle())return false;
         return true;
     }
 
@@ -2443,8 +2444,17 @@ public:
         setVisualSuspended(false);
         wait.restart();
         while(wait.elapsed()<1800&&!view->visibleText().contains(u"HIDDEN_MARKER")){QCoreApplication::processEvents();view->repaint();QThread::msleep(5);}
-        const bool ok=!view->visualSuspended()&&view->fontIdentity()!=nullptr&&view->visibleText().contains(u"HIDDEN_MARKER");
-        if(ok)fprintf(stderr,"Unexposed visual release, hidden PTY continuation, resume current snapshot PASS\n");
+        if(view->visualSuspended()||!view->fontIdentity()||!view->visibleText().contains(u"HIDDEN_MARKER"))return false;
+        // Also exercise actual QWidget hide/show (not just the admission
+        // model). Native Wayland xdg-suspended is qualified separately.
+        hide();QCoreApplication::processEvents();
+        if(!view->visualSuspended()||view->visualCells()!=0||!view->sendInput("printf '\\033[2J\\033[H%s%s' REMAP_ MARKER\n"))return false;
+        wait.restart();while(wait.elapsed()<120){QCoreApplication::processEvents();QThread::msleep(5);}
+        if(view->visualCells()!=0)return false;
+        show();wait.restart();
+        while(wait.elapsed()<1800&&!view->visibleText().contains(u"REMAP_MARKER")){QCoreApplication::processEvents();view->repaint();QThread::msleep(5);}
+        const bool ok=!view->visualSuspended()&&view->fontIdentity()!=nullptr&&view->visibleText().contains(u"REMAP_MARKER");
+        if(ok)fprintf(stderr,"Unexposed visual release, actual hide/show, hidden PTY continuation, resume current snapshot PASS\n");
         return ok;
     }
 
