@@ -209,6 +209,8 @@ const CLIPBOARD_WRITE_LIMIT:usize=8*1024*1024;
 struct PendingClipboard{serial:u64,bytes:Vec<u8>}
 static CLIPBOARD_SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 fn next_clipboard_serial()->u64{CLIPBOARD_SERIAL.fetch_add(1,Ordering::Relaxed)}
+#[derive(Default)]
+struct TitleMailbox{value:String,changed:bool}
 struct Shared {
     command: Wake,
     ready: Wake,
@@ -218,6 +220,7 @@ struct Shared {
     notices: Mutex<NoticeQueue>,
     clipboard: Mutex<[Option<PendingClipboard>;2]>,
     clipboard_primary:AtomicBool,
+    title:Mutex<TitleMailbox>,
     pixels: AtomicU32,
     stop: AtomicBool,
     exited: AtomicBool,
@@ -234,6 +237,7 @@ impl Shared {
             notices: Mutex::new(NoticeQueue::default()),
             clipboard:Mutex::new([None,None]),
             clipboard_primary:AtomicBool::new(false),
+            title:Mutex::new(TitleMailbox::default()),
             pixels: AtomicU32::new((8 << 16) | 16),
             stop: AtomicBool::new(false),
             exited: AtomicBool::new(false),

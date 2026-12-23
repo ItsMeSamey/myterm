@@ -216,6 +216,36 @@ unsafe extern "C" fn bell_notice(_: GhosttyTerminal, data: *mut c_void) {
     });
     s.ready.signal();
 }
+unsafe extern "C" fn color_scheme(term:GhosttyTerminal,_:*mut c_void,out:*mut GhosttyColorScheme)->bool{
+    let Some(out)=(unsafe{out.as_mut()})else{return false;};
+    let bg=term_get::<GhosttyColorRgb>(term,GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND).unwrap_or(rgb(0));
+    *out=if unsafe{ghostty_color_perceived_luminance(&bg)}>=0.5{GHOSTTY_COLOR_SCHEME_LIGHT}else{GHOSTTY_COLOR_SCHEME_DARK};
+    true
+}
+unsafe extern "C" fn xtversion(_:GhosttyTerminal,_:*mut c_void)->GhosttyString{
+    const VERSION:&str=concat!("MyTerm ",env!("CARGO_PKG_VERSION"));
+    GhosttyString{ptr:VERSION.as_ptr(),len:VERSION.len()}
+}
+fn note_title(term:GhosttyTerminal,shared:&Shared){
+    let Some(raw)=term_get::<GhosttyString>(term,GHOSTTY_TERMINAL_DATA_TITLE)else{return;};
+    // Bounded plain display text, never interpreted as a command or local path.
+    let mut clean=[0u8;256];let mut n=0;
+    if raw.len>0&&!raw.ptr.is_null(){
+        let bytes=unsafe{std::slice::from_raw_parts(raw.ptr,raw.len.min(256))};
+        for ch in String::from_utf8_lossy(bytes).chars(){
+            if ch.is_control()||matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {continue;}
+            let len=ch.len_utf8();if n+len>clean.len(){break;}
+            ch.encode_utf8(&mut clean[n..n+len]);n+=len;
+        }
+    }
+    let value=std::str::from_utf8(&clean[..n]).unwrap_or("");
+    let mut title=mutex(&shared.title);
+    if title.value==value{return;}
+    title.value.clear();title.value.push_str(value);title.changed=true;drop(title);shared.ready.signal();
+}
+unsafe extern "C" fn title_changed(term:GhosttyTerminal,data:*mut c_void){
+    if let Some(shared)=unsafe{data.cast::<Shared>().as_ref()}{note_title(term,shared);}
+}
 /// OSC 52/Kitty text clipboard writes are accepted into a latest-value
 /// mailbox per destination. The synchronous borrowed callback never calls Qt
 /// or waits on the GUI while the terminal mutex is held. Reads stay denied
@@ -394,6 +424,9 @@ impl Backend {
                 GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
                 desktop_notice as *const () as *const c_void,
             ))?;
+            checked(ghostty_terminal_set(term,GHOSTTY_TERMINAL_OPT_COLOR_SCHEME,color_scheme as *const () as *const c_void))?;
+            checked(ghostty_terminal_set(term,GHOSTTY_TERMINAL_OPT_XTVERSION,xtversion as *const () as *const c_void))?;
+            checked(ghostty_terminal_set(term,GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,title_changed as *const () as *const c_void))?;
             checked(ghostty_terminal_set(
                 term,GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,clipboard_write as *const () as *const c_void,
             ))?;
@@ -489,9 +522,17 @@ impl Backend {
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
         self.dirty();
         self.observe_activity();
-        let command_finished = (self.trailing_escape && bytes.first() == Some(&b'\\'))
-            || bytes.windows(2).any(|v| v == b"\x1b\\")
-            || bytes.contains(&0x9c);
+        // One pass for both ST (image accounting) and RIS (title reset).
+        let mut command_finished=self.trailing_escape&&bytes.first()==Some(&b'\\');
+        let mut reset_seen=self.trailing_escape&&bytes.first()==Some(&b'c');
+        for (i,&v) in bytes.iter().enumerate(){
+            if v==0x9c{command_finished=true;}
+            else if v==0x1b {match bytes.get(i+1){
+                Some(b'\\')=>command_finished=true,Some(b'c')=>reset_seen=true,_=>{}
+            }}
+            if command_finished&&reset_seen{break;}
+        }
+        if reset_seen{note_title(self.term,&self.shared);}
         self.trailing_escape = bytes.last() == Some(&0x1b);
         self.account_images(command_finished);
         mutex(&self.shared.hold).is_none()
@@ -1612,6 +1653,20 @@ mod tests {
         let size = Size::new(80, 25).unwrap();
         let shared = Arc::new(Shared::new(size).unwrap());
         Backend::new(size, 2000, shared).unwrap()
+    }
+    #[test]
+    fn real_color_scheme_version_title_and_reset_callbacks(){
+        let mut b=backend();
+        b.write(b"\x1b[?996n");let reply:Vec<_>=mutex(&b.shared.commands).input.drain(..).collect();
+        assert_eq!(reply,b"\x1b[?997;2n");
+        b.write(b"\x1b]11;#ffffff\x07\x1b[?996n");let reply:Vec<_>=mutex(&b.shared.commands).input.drain(..).collect();
+        assert_eq!(reply,b"\x1b[?997;1n");
+        b.write(b"\x1b[>q");let reply:Vec<_>=mutex(&b.shared.commands).input.drain(..).collect();
+        assert!(String::from_utf8_lossy(&reply).contains(concat!("MyTerm ",env!("CARGO_PKG_VERSION"))));
+        b.write(b"\x1b]2;active title\x07");
+        {let mut title=mutex(&b.shared.title);assert!(title.changed);assert_eq!(title.value,"active title");title.changed=false;}
+        b.write(b"\x1b]2;active title\x07");assert!(!mutex(&b.shared.title).changed);
+        b.write(b"\x1b");b.write(b"c");let title=mutex(&b.shared.title);assert!(title.changed&&title.value.is_empty());
     }
     #[test]
     fn osc52_clipboard_write_clear_invalid_and_read_privacy(){

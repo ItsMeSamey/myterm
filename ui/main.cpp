@@ -273,7 +273,7 @@ public:
                 // Drain the edge even for hidden panes. Hidden panes retain the
                 // terminal model/PTY, but allocate no UI grid.
                 myterm_drain(session_.get());
-                dispatchNotices();dispatchClipboard();
+                dispatchNotices();dispatchClipboard();dispatchTitle();
                 snapshotDirty_=true;
                 if(visualSuspended_)return;
                 if(isVisible()){
@@ -318,6 +318,13 @@ public:
     void setPaneId(uint32_t id){paneId_=id;}
     uint32_t paneId() const{return paneId_;}
     void setFocusCallback(std::function<void()> cb){focusCallback_=std::move(cb);}
+    void setTitleCallback(std::function<void()> cb){titleCallback_=std::move(cb);}
+    const QString &terminalTitle()const{return terminalTitle_;}
+    void dispatchTitle(){
+        if(retired_||!session_)return;
+        std::array<uint8_t,256> buf;const int n=myterm_pane_take_title(session_.get(),buf.data(),buf.size());
+        if(n<0)return;terminalTitle_=QString::fromUtf8(reinterpret_cast<const char*>(buf.data()),n);if(titleCallback_)titleCallback_();
+    }
     void setFontCallback(std::function<void(int)> cb){fontCallback_=std::move(cb);}
     void setZoomCallback(std::function<void()> cb) {zoomCallback_=std::move(cb);}
     void setGroupCallback(std::function<void(int)> cb){groupCallback_=std::move(cb);}
@@ -2109,7 +2116,8 @@ private:
     QString error_;
     std::shared_ptr<const FontSet> fontSet_;
     uint32_t paneId_=0;
-    std::function<void()> zoomCallback_,exitCallback_,focusCallback_;
+    std::function<void()> zoomCallback_,exitCallback_,focusCallback_,titleCallback_;
+    QString terminalTitle_;
     std::function<void(int)> fontCallback_;
     std::function<void(int)> groupCallback_;
     QColor defaultBg_ = QColor::fromRgba(background);
@@ -2504,6 +2512,7 @@ public:
     TerminalView *activeView() const {
         return paneWidget(uiState().pane);
     }
+    void updateActiveTitle(){const auto *view=activeView();const QString title=view&&!view->terminalTitle().isEmpty()?view->terminalTitle():QStringLiteral("MyTerm");if(windowTitle()!=title)setWindowTitle(title);}
 
     bool verifyKittyBindings(bool dispatchKeyEvents) {
         auto *original = activeView(); if(!original) return false;
@@ -2703,6 +2712,17 @@ public:
         return !isVisible() && tabs_->count()==0;
     }
 
+    bool verifyActiveTitle(){
+        const auto before=tabs_->count();newTab(1,true);auto *first=activeView();if(!first)return false;
+        const auto wait=[&](auto condition){QElapsedTimer t;t.start();while(t.elapsed()<1500){QCoreApplication::processEvents();if(condition())return true;QThread::msleep(5);}return false;};
+        if(!first->sendInput("printf '\\033]2;MyTerm title one\\007'\n")||!wait([&]{return windowTitle()=="MyTerm title one";}))return false;
+        newTab(1,true);auto *second=activeView();if(!second||second==first)return false;
+        if(!second->sendInput("printf '\\033]2;MyTerm title two\\007'\n")||!wait([&]{return windowTitle()=="MyTerm title two";}))return false;
+        if(!first->sendInput("printf '\\033]2;MyTerm title hidden\\007'\n")||!wait([&]{return first->terminalTitle()=="MyTerm title hidden";})||windowTitle()!="MyTerm title two")return false;
+        closeTab(tabs_->currentIndex());if(activeView()!=first||windowTitle()!="MyTerm title hidden")return false;
+        if(!first->sendInput("printf '\\033c'\n")||!wait([&]{return windowTitle()=="MyTerm";}))return false;
+        closeTab(tabs_->currentIndex());return tabs_->count()==before;
+    }
     bool verifyAppMouse() {
         const int before=tabs_->count(),original=tabs_->currentIndex();
         newTab(1,true);
@@ -2914,7 +2934,8 @@ private:
     TerminalView *makeView(QWidget *parent,uint32_t id,const QByteArray &dir = {}) {
         auto *view=new TerminalView(dir.isEmpty()?cwd_:dir,shell_,history_,myterm_ui_pane_font(model_.get(),id),parent);
         view->setPaneId(id);
-        view->setFocusCallback([this,id]{if(livePane(id))dispatchUi(MYTERM_UI_FOCUS_CHANGED,id,0);});
+        view->setFocusCallback([this,id]{if(livePane(id)){dispatchUi(MYTERM_UI_FOCUS_CHANGED,id,0);updateActiveTitle();}});
+        view->setTitleCallback([this,id]{if(livePane(id)==activeView())updateActiveTitle();});
         view->setFontCallback([this,id](int delta){if(livePane(id))dispatchUi(MYTERM_UI_FONT_PANE,id,delta);});
         view->setZoomCallback([this,id] {if(livePane(id))toggleOverview();});
         view->setPreviewCallback([this,view]{if(overview_)overview_->outputChanged(view);});
@@ -2984,8 +3005,8 @@ private:
         case MYTERM_UI_REMOVE_GROUP:{
             auto *page=groupRoots_.value(a.a).data();Q_ASSERT(page);groupRoots_.remove(a.a);
             tabs_->removeWidget(page);page->deleteLater();break;}
-        case MYTERM_UI_SET_GROUP:{auto *page=groupRoots_.value(a.a).data();Q_ASSERT(page);tabs_->setCurrentWidget(page);break;}
-        case MYTERM_UI_FOCUS:{auto *view=paneWidget(a.a);Q_ASSERT(view);view->setFocus(Qt::ShortcutFocusReason);break;}
+        case MYTERM_UI_SET_GROUP:{auto *page=groupRoots_.value(a.a).data();Q_ASSERT(page);tabs_->setCurrentWidget(page);updateActiveTitle();break;}
+        case MYTERM_UI_FOCUS:{auto *view=paneWidget(a.a);Q_ASSERT(view);view->setFocus(Qt::ShortcutFocusReason);updateActiveTitle();break;}
         case MYTERM_UI_RESTORE_ZOOM:projectRestoreZoom();break;
         case MYTERM_UI_SET_ZOOM:projectZoom(nodeWidget(a.a),paneWidget(a.b));break;
         case MYTERM_UI_REFRESH_OVERVIEW:projectOverview(a.a);break;
@@ -3204,6 +3225,7 @@ int main(int argc, char **argv) {
         if(paneCount==1&&(!window.verifyFrozenOverview()||!window.verifyHiddenVisualResume()||!window.verifyMenuIcons())){
             fprintf(stderr,"MyTerm frozen overview/hidden resume/native menu self-test failed\n");return 1;
         }
+        if(paneCount==1&&!window.verifyActiveTitle()){fprintf(stderr,"MyTerm active title self-test failed\n");return 1;}
         if (!window.verifyAppMouse()) { fprintf(stderr,"MyTerm app mouse routing self-test failed\n"); return 1; }
         if (!window.verifyExitedSession()) { fprintf(stderr,"MyTerm exited session retention/Enter close self-test failed\n"); return 1; }
         if (!window.verifyZoom()) { fprintf(stderr,"MyTerm pane zoom/restore self-test failed\n"); return 1; }

@@ -86,6 +86,7 @@ uint32_t myterm_overview_key(uint32_t,uint32_t,uint32_t,int32_t,int32_t *);
 uint32_t myterm_pane_key_policy(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 int myterm_pane_modifier_only(uint32_t);
 uint32_t myterm_pane_copy(MytermSession *,MytermOwnedBytes *);
+int myterm_pane_take_title(MytermSession *,uint8_t *buffer,size_t capacity);
 uint64_t myterm_clipboard_serial(void);
 void myterm_pane_clipboard_primary(MytermSession *,uint8_t supported);
 int myterm_pane_take_clipboard(MytermSession *,uint32_t *location,uint64_t *serial,MytermOwnedBytes *);

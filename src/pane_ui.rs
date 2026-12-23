@@ -806,6 +806,14 @@ pub unsafe extern "C" fn myterm_ui_bytes_free(b: MytermOwnedBytes) {
     }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_pane_take_title(session:*mut MytermSession,buffer:*mut u8,cap:usize)->i32{
+    let Some(s)=(unsafe{session.as_ref()})else{return -1;};
+    let mut title=mutex(&s.shared.title);
+    if !title.changed||buffer.is_null()||cap<title.value.len(){return -1;}
+    unsafe{std::ptr::copy_nonoverlapping(title.value.as_ptr(),buffer,title.value.len());}
+    title.changed=false;title.value.len() as i32
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn myterm_clipboard_serial()->u64{crate::next_clipboard_serial()}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_clipboard_primary(session:*mut MytermSession,supported:u8){
