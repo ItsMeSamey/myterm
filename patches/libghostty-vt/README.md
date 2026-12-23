@@ -136,3 +136,22 @@ existing decoder and MyTerm's separate bounded PNG validation. The small
 128-byte synthetic protocol regression exercises chunked exact-cap output,
 oversize dimensions, surplus compressed output, truncation and recovery
 without allocating large images.
+
+### Verification plan (v31 candidate; results pending)
+
+Run the full existing package test gate against a newly patched pinned VT
+build. The ignored `bench_image_accounting_query_cost` release test compares
+20,000 general-memory and image-only queries on identical 0/1k/10k-history
+terminals, four alternating-order passes, with exact charge agreement and
+actual retained line count. Run it separately on a quiet core; compare
+median per-query latency and history scaling, not absolute CI thresholds.
+Use the existing private Weston `tests/bench_memory.py` on both exact v30
+and candidate binaries, same 16 panes, geometry, history and settled samples;
+include dense and sparse histories plus image workload as separate fixtures,
+record PSS/Pss_Anon, active PTY throughput, idle CPU/context switches and
+package bytes. For image tests, compare exact RGBA and charge for primary,
+alternate, replacement, chunked exact-cap, malformed and budget rejection;
+check hidden animation deadline and first-exposure equivalence. No claims of
+RSS reduction for ordinary text from the image-only patch alone, nor VRAM
+savings from logical image accounting. The full history compression codec
+and existing selection semantics are unchanged.

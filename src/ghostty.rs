@@ -1990,6 +1990,43 @@ mod tests {
         b.write(b"\x1b[?1049l\x1b_Ga=d,d=I,i=42,q=2;\x1b\\");compare(&b);assert_eq!(b.image_bytes,0);
     }
 
+    // Diagnostic only: compare the previous general memory walk with the
+    // image-only ABI on the identical terminal and retained pages. Alternate
+    // order to reduce thermal/cache bias; no flaky timing threshold in CI.
+    #[test]
+    #[ignore = "matched release-build accounting microbenchmark"]
+    fn bench_image_accounting_query_cost() {
+        use std::hint::black_box;
+        const QUERIES: usize = 20_000;
+        for lines in [0, 1_000, 10_000] {
+            let size = Size::new(120, 25).unwrap();
+            let shared = Arc::new(Shared::new(size).unwrap());
+            let mut b = Backend::new(size, 10_000, shared).unwrap();
+            for _ in 0..lines {
+                b.write(b"deterministic colored history \x1b[31mxyz\x1b[0m\r\n");
+            }
+            b.write(b"\x1b_Ga=T,t=d,f=32,s=1,v=1,i=42,c=1,r=1,q=2;/wAA/w==\x1b\\");
+            let expected = b.memory().unwrap().image_bytes;
+            assert_eq!(expected, 4);
+            let sb = term_get::<GhosttyTerminalScrollbar>(b.term, GHOSTTY_TERMINAL_DATA_SCROLLBAR).unwrap();
+            let retained = sb.total.saturating_sub(sb.len);
+            assert_eq!(b.kitty_image_bytes(), Some(expected));
+            for pass in 0..4 {
+                for full in if pass % 2 == 0 { [true, false] } else { [false, true] } {
+                    let start = Instant::now();
+                    let mut sum = 0u64;
+                    for _ in 0..QUERIES {
+                        let charge = if full { b.memory().unwrap().image_bytes } else { b.kitty_image_bytes().unwrap() };
+                        sum = sum.wrapping_add(black_box(charge));
+                    }
+                    let ns = start.elapsed().as_nanos() as f64 / QUERIES as f64;
+                    assert_eq!(sum, expected * QUERIES as u64);
+                    eprintln!("image_accounting lines={lines} retained={retained} pass={pass} full={full} ns_per_query={ns:.2}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn animation_never_exposed_stays_parked_then_resumes() {
         let mut b=backend();
