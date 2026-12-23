@@ -8,5 +8,18 @@ Rust dependencies are pinned in Cargo.lock. The PNG decoder is png
 their respective upstream licenses. MyTerm does not include the Ghostty
 application, Alacritty, Kitty or any of their GPU renderers in its runtime.
 
-This documents the dependency provenance; MyTerm's own source license
-has not been selected.
+MyTerm's original source code and documentation are licensed under the
+MIT license, see the repository LICENSE. This does not change the licenses
+of upstream dependency code (including context in the Ghostty patches).
+The package includes the original upstream notice files, including
+simdutf's dual Apache-2.0/MIT licenses, and Highway's dual
+Apache-2.0/BSD-3-Clause licenses; Rust dependency notices list their SPDX
+expressions individually. The aggregate package license also covers the
+Unicode-3.0 data and Zlib dependency code.
+
+The pinned Ghostty dependency archive ships uucode's LICENSE.md but omits
+its linked `licenses/` files. `packaging/licenses/uucode/` preserves the
+original Hoehrmann decoder and Unicode notices from uucode commit
+`1fb73433bba5d93366c57f23ff2e9d7939746500` (the source pin in
+Ghostty's `build.zig.zon`). Both are installed with the package.
+Upstream sources retain their original copyrights and permissions.

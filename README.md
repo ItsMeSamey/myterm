@@ -153,3 +153,9 @@ This is the initial Linux implementation. Full Ghostty app protocol/UI
 parity, real platform-specific GPU accounting, arbitrary image file
 transfers, and every complex Unicode shaping/terminal edge case are
 not implied by the core choice.
+
+## License
+
+MyTerm's original project code is released under the [MIT license](LICENSE).
+Bundled and linked third-party components retain their own licenses; see
+[third-party notices](packaging/THIRD_PARTY.md).

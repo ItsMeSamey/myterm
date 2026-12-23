@@ -6,7 +6,8 @@ pkgver=0.1.0
 pkgrel=29
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
-license=('custom:Unspecified')
+# Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
+license=('MIT AND Unicode-3.0 AND Zlib AND (Apache-2.0 OR BSD-3-Clause)')
 depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'ncurses' 'zstd' 'wayland' 'dbus')
 makedepends=('rust' 'gcc' 'make' 'pkgconf' 'curl' 'patch' 'tar' 'xz' 'python')
 options=('!debug' '!lto')
@@ -53,12 +54,22 @@ package() {
     fi
     install -Dm644 packaging/myterm.desktop "$pkgdir/usr/share/applications/myterm.desktop"
     install -Dm644 packaging/myterm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 packaging/THIRD_PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY.md"
     python3 scripts/collect-rust-notices.py "$pkgdir/usr/share/licenses/$pkgname/rust"
     local prefix ghost_source dep
     prefix=$(cat .tmp/ghostty-prefix-path)
     ghost_source="${prefix%/prefix}/libghostty-vt-1.1.0"
     install -Dm644 "$ghost_source/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/ghostty-MIT"
+    # libghostty-vt's pinned archive carries simdutf in its source tree.
+    for notice in "$ghost_source"/pkg/simdutf/vendor/LICENSE*; do
+        install -Dm644 "$notice" "$pkgdir/usr/share/licenses/$pkgname/ghostty-source/simdutf/${notice##*/}"
+    done
+    # The pinned uucode release archive omits the two notices linked by its
+    # LICENSE.md; preserve the exact notices from the matching source commit.
+    for notice in packaging/licenses/uucode/LICENSE*; do
+        install -Dm644 "$notice" "$pkgdir/usr/share/licenses/$pkgname/uucode/${notice##*/}"
+    done
     for dep in .tmp/ghostty-bootstrap/libghostty-vt-1.1.0-deps/*; do
         for notice in "$dep"/LICENSE* "$dep"/NOTICE*; do
             [ -f "$notice" ] || continue
