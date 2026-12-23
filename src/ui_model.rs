@@ -795,7 +795,8 @@ fn grouped_cards(entries: &[MytermUiEntry], width:i32, height:i32,
                  panes:&mut [MytermUiRect], groups:&mut [MytermUiRect])->i32 {
     if panes.len() < entries.len() { return 4; }
     let w=width.max(0);
-    let cols=if w>=1400 {6} else if w>=800 {5} else {4};
+    // Four or five columns retain three or four full, useful rows in the viewport.
+    let cols=if w>=800 {5} else {4};
     let step=(w/cols).max(1);
     let card_w=(step-3).max(1);
     let ph=((i64::from((card_w-2).max(1))*i64::from(height.max(1)))/i64::from(w.max(1))).clamp(1,i64::from(i32::MAX-30)) as i32;
