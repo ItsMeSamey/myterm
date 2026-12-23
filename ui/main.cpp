@@ -1736,8 +1736,8 @@ protected:
         // physical detents carry NotSynthesized even with pixel deltas.
         if(e->source()==Qt::MouseEventSynthesizedBySystem||e->phase()!=Qt::NoScrollPhase)
             m.wheel_flags|=MYTERM_WHEEL_PIXEL_SOURCE;
-        if(e->phase()==Qt::ScrollBegin||e->phase()==Qt::ScrollEnd)
-            m.wheel_flags|=MYTERM_WHEEL_GESTURE_RESET;
+        if(e->phase()==Qt::ScrollBegin)m.wheel_flags|=MYTERM_WHEEL_GESTURE_BEGIN;
+        if(e->phase()==Qt::ScrollEnd)m.wheel_flags|=MYTERM_WHEEL_GESTURE_END;
         runMousePlan(m);e->accept();
     }
 

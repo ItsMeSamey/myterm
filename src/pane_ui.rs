@@ -25,7 +25,8 @@ const MOUSE_WHEEL: u32 = 5;
 const MOUSE_FINISH: u32 = 6;
 const MOUSE_AUTOSCROLL: u32 = 7;
 const WHEEL_PIXEL_SOURCE: u32 = 1;
-const WHEEL_GESTURE_RESET: u32 = 2;
+const WHEEL_GESTURE_BEGIN: u32 = 2;
+const WHEEL_GESTURE_END: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -332,7 +333,7 @@ impl MytermPaneUi {
                             || (!has_angles && has_pixels)
                     );
                     if app != self.wheel_app || precise != self.wheel_precise
-                        || (!app && e.wheel_flags & WHEEL_GESTURE_RESET != 0)
+                        || (!app && e.wheel_flags & WHEEL_GESTURE_BEGIN != 0)
                     {
                         self.wheel_angle = (0, 0);
                         self.wheel_pixel = (0, 0);
@@ -372,6 +373,12 @@ impl MytermPaneUi {
                         }else if self.dragging && self.local_buttons & LEFT != 0 {
                             op = SelectOp::Extend(index_at(e), false);
                         }
+                    }
+                    if !app && e.wheel_flags & WHEEL_GESTURE_END != 0 {
+                        // The final update may carry real movement. Apply
+                        // it above, then discard only the leftover fraction.
+                        self.wheel_angle = (0, 0);
+                        self.wheel_pixel = (0, 0);
                     }
                     plan.handled = 1;
                 }
@@ -1321,8 +1328,12 @@ mod tests {
         e.wheel_flags=WHEEL_PIXEL_SOURCE;e.pixel_y=1;e.angle_y=12;
         assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0); // no stale 20px remainder
         e.pixel_y=19;e.angle_y=228;assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
-        e.wheel_flags=WHEEL_PIXEL_SOURCE|WHEEL_GESTURE_RESET;e.pixel_y=0;e.angle_y=0;
+        e.wheel_flags=WHEEL_PIXEL_SOURCE|WHEEL_GESTURE_END;e.pixel_y=0;e.angle_y=0;
         assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
+        e.wheel_flags=WHEEL_PIXEL_SOURCE|WHEEL_GESTURE_BEGIN;e.pixel_y=19;e.angle_y=228;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
+        e.wheel_flags=WHEEL_PIXEL_SOURCE|WHEEL_GESTURE_END;e.pixel_y=2;e.angle_y=24;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,1);
         e.wheel_flags=WHEEL_PIXEL_SOURCE;e.pixel_y=1;e.angle_y=12;
         assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
         // Local pixel-only devices also move one row per cell, not three.
