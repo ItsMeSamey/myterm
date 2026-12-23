@@ -30,11 +30,12 @@ enum {
 };
 
 /* UI model is owned by one GUI thread; no callback or widget pointer is stored.
-   event() returns a borrowed action batch valid until next event() or free.
+   event() returns a borrowed action batch valid until finish_event(), next event() or free.
    The caller must finish projection before dispatching another event. */
 MytermUiModel *myterm_ui_new(uint32_t font);
 void myterm_ui_free(MytermUiModel *);
 size_t myterm_ui_event(MytermUiModel *,uint32_t kind,uint32_t id,int32_t arg,const MytermUiAction **);
+void myterm_ui_finish_event(MytermUiModel *);
 int myterm_ui_state(const MytermUiModel *,MytermUiState *);
 size_t myterm_ui_group_panes(const MytermUiModel *,uint32_t group,uint32_t *,size_t capacity);
 uint32_t myterm_ui_group_id(const MytermUiModel *,uint32_t index);

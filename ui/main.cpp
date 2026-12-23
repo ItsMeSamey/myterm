@@ -2920,7 +2920,7 @@ private:
         const size_t count=myterm_ui_event(model_.get(),event,id,arg,&actions);
         projecting_=true;
         for(size_t i=0;i<count;++i)project(actions[i]);
-        projecting_=false;
+        myterm_ui_finish_event(model_.get());projecting_=false;
     }
     void project(const MytermUiAction &a){
         // Widget topology is only the rendering projection of the validated

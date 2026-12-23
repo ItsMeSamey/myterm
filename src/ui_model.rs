@@ -638,6 +638,27 @@ impl MytermUiModel {
             font: self.font,
         }
     }
+    fn finish_projection(&mut self) {
+        // The borrowed C action batch has just been consumed. Ordinary
+        // projection retains capacity; a genuinely huge removed topology
+        // must not leave an equally huge idle action/model reservation.
+        self.actions.clear();
+        if self.actions.capacity()>256 && self.actions.capacity()/4>self.nodes.len() {
+            self.actions=Vec::new();
+        }
+        if self.groups.capacity()>256 && self.groups.len()<self.groups.capacity()/4 {
+            let mut compact=Vec::new();
+            if compact.try_reserve_exact(self.groups.len()).is_ok(){
+                compact.append(&mut self.groups);self.groups=compact;
+            }
+        }
+        if self.nodes.capacity()>256 && self.nodes.len()<self.nodes.capacity()/4 {
+            let mut compact=std::collections::HashMap::new();
+            if compact.try_reserve(self.nodes.len()).is_ok(){
+                compact.extend(self.nodes.drain());self.nodes=compact;
+            }
+        }
+    }
     fn event(&mut self, kind: u32, id: u32, arg: i32) {
         self.actions.clear();
         match kind {
@@ -720,6 +741,10 @@ pub unsafe extern "C" fn myterm_ui_event(
     model.event(kind, id, arg);
     unsafe { *out = model.actions.as_ptr(); }
     model.actions.len()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_ui_finish_event(model:*mut MytermUiModel) {
+    if let Some(model)=unsafe{model.as_mut()} {model.finish_projection();}
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_ui_state(
@@ -1010,6 +1035,23 @@ mod tests {
         m.next_id=u32::MAX-1;
         m.event(SPLIT,0,2);
         assert_eq!(m.total(),old);
+    }
+    #[test]
+    fn action_receipt_releases_removed_large_topology_capacity(){
+        let mut m=MytermUiModel::new(12);
+        m.event(NEW_GROUP,0,512);m.finish_projection();
+        let old_nodes=m.nodes.capacity();let old_actions=m.actions.capacity();
+        assert!(old_nodes>256&&old_actions>256);
+        m.event(NEW_GROUP,0,1);m.finish_projection();
+        let old=m.groups[0].id;
+        m.event(CLOSE_GROUP,old,0);
+        assert!(m.actions.len()>512);
+        m.finish_projection();
+        assert_eq!(m.total(),1);assert!(m.nodes.capacity()<old_nodes/4);assert!(m.actions.capacity()<old_actions/4);
+        m.event(SPLIT,0,HORIZONTAL as i32);m.finish_projection();
+        let cap=m.actions.capacity();
+        for _ in 0..20 {m.event(CYCLE_PANE,0,1);m.finish_projection();assert_eq!(m.actions.capacity(),cap);}
+        assert_invariants(&m);
     }
     #[test]
     fn fixed_group_cards_same_aspect_and_scroll_geometry(){
