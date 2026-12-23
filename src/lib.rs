@@ -1047,3 +1047,6 @@ pub unsafe extern "C" fn myterm_kitty_keyboard_flags(session: *mut MytermSession
     };
     mutex(&s.terminal).kitty_keyboard()
 }
+
+mod ui_model;
+mod pane_ui;

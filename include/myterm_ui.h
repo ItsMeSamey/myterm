@@ -1,0 +1,76 @@
+#ifndef MYTERM_UI_H
+#define MYTERM_UI_H
+#include <stdint.h>
+#include <stddef.h>
+#include "myterm.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct MytermUiModel MytermUiModel;
+typedef struct MytermUiAction {uint32_t kind,a,b,c,d;} MytermUiAction;
+typedef struct MytermUiEntry {uint32_t pane,group,pane_index,font;} MytermUiEntry;
+typedef struct MytermUiRect {int32_t x,y,w,h;} MytermUiRect;
+typedef struct MytermUiState {
+ uint32_t group,pane,group_index,groups,panes,zoom,overview,overview_selected,font;
+} MytermUiState;
+enum {
+ MYTERM_UI_ADD_GROUP=1,MYTERM_UI_ADD_SPLIT,MYTERM_UI_ADD_PANE,MYTERM_UI_WRAP_PANE,
+ MYTERM_UI_ORIENT,MYTERM_UI_EQUALIZE,MYTERM_UI_REMOVE_PANE,MYTERM_UI_COLLAPSE,
+ MYTERM_UI_REMOVE_SPLIT,MYTERM_UI_REMOVE_GROUP,MYTERM_UI_SET_GROUP,MYTERM_UI_FOCUS,
+ MYTERM_UI_RESTORE_ZOOM,MYTERM_UI_SET_ZOOM,MYTERM_UI_SHOW_OVERVIEW,MYTERM_UI_HIDE_OVERVIEW,
+ MYTERM_UI_REFRESH_OVERVIEW,MYTERM_UI_SET_FONT,MYTERM_UI_CLOSE_WINDOW,MYTERM_UI_BEEP,
+ MYTERM_UI_FORGET_NODE,MYTERM_UI_SELECT_OVERVIEW
+};
+enum {
+ MYTERM_UI_NEW_GROUP=1,MYTERM_UI_SPLIT,MYTERM_UI_CLOSE_GROUP,MYTERM_UI_CLOSE_PANE,
+ MYTERM_UI_SWITCH_GROUP,MYTERM_UI_SWITCH_GROUP_DIRECT,MYTERM_UI_CYCLE_PANE,MYTERM_UI_FOCUS_INDEX,
+ MYTERM_UI_TOGGLE_ZOOM,MYTERM_UI_TOGGLE_OVERVIEW,MYTERM_UI_CHOOSE_PREVIEW,MYTERM_UI_CLOSE_OVERVIEW,
+ MYTERM_UI_OVERVIEW_CYCLE,MYTERM_UI_FONT_ALL,MYTERM_UI_FONT_PANE,MYTERM_UI_FOCUS_CHANGED,
+ MYTERM_UI_SELECT_GROUP,MYTERM_UI_UNZOOM
+};
+enum { MYTERM_UI_ACTION_LIMIT=160, MYTERM_UI_PANE_LIMIT=32 };
+/* UI model is owned by one GUI thread; no callback or widget pointer is stored.
+   event() requires a full action-limit buffer, otherwise state isn't changed. */
+MytermUiModel *myterm_ui_new(uint32_t font);
+void myterm_ui_free(MytermUiModel *);
+size_t myterm_ui_event(MytermUiModel *,uint32_t kind,uint32_t id,int32_t arg,MytermUiAction *,size_t capacity);
+int myterm_ui_state(const MytermUiModel *,MytermUiState *);
+size_t myterm_ui_group_panes(const MytermUiModel *,uint32_t group,uint32_t *,size_t capacity);
+uint32_t myterm_ui_group_id(const MytermUiModel *,uint32_t index);
+uint32_t myterm_ui_pane_font(const MytermUiModel *,uint32_t pane);
+size_t myterm_ui_overview_entries(const MytermUiModel *,MytermUiEntry *,size_t capacity);
+int32_t myterm_ui_cards(size_t count,int32_t width,int32_t height,MytermUiRect *,size_t capacity);
+int32_t myterm_ui_hit_card(const MytermUiRect *,size_t count,int32_t x,int32_t y);
+typedef struct MytermPaneUi MytermPaneUi;
+typedef struct {uint32_t active,anchor,end,dragging,mode,origin_first,origin_last;} MytermSelection;
+typedef struct {uint32_t kind,button,buttons,mods,mode,exited,display_offset,cols,rows;double x,y;uint32_t cell_w,cell_h;int32_t angle_x,angle_y,pixel_x,pixel_y;uint32_t double_click_ms,drag_distance;} MytermPaneMouseEvent;
+typedef struct {uint32_t action,button,pressed,mods;double x,y;} MytermPaneMouseReport;
+typedef struct {uint32_t handled,focus,paste,return_bottom;int32_t scroll,zoom;uint32_t reports;} MytermPaneMousePlan;
+typedef struct {uint8_t *ptr;size_t len,cap;} MytermOwnedBytes;
+MytermPaneUi *myterm_pane_ui_new(void);
+void myterm_pane_ui_free(MytermPaneUi *);
+int myterm_pane_selection(const MytermPaneUi *,MytermSelection *);
+void myterm_pane_selection_clear(MytermPaneUi *);
+void myterm_pane_selection_fixture(MytermPaneUi *,const MytermSelection *);
+void myterm_pane_reset_click(MytermPaneUi *);
+int myterm_pane_mouse(MytermPaneUi *,MytermSession *,const MytermPaneMouseEvent *,const MytermCell *,size_t,MytermPaneMousePlan *,MytermPaneMouseReport *,size_t);
+int myterm_pane_context_owned(MytermPaneUi *,uint32_t,uint32_t,uint32_t);
+int myterm_pane_pointer_local(const MytermPaneUi *,uint32_t,uint32_t);
+uint16_t myterm_pane_right_mods(const MytermPaneUi *);
+int myterm_pane_key_send(MytermPaneUi *,MytermSession *,uint32_t,uint32_t,uint16_t,uint16_t,uint32_t,const uint8_t *,size_t);
+int myterm_pane_key_release(MytermPaneUi *,MytermSession *,uint32_t,uint16_t);
+void myterm_pane_release_keys(MytermPaneUi *,MytermSession *);
+enum { MYTERM_PANE_PROTOCOL,MYTERM_PANE_CLOSE_EXIT,MYTERM_PANE_GROUP_NEXT,MYTERM_PANE_GROUP_PREV,MYTERM_PANE_OVERVIEW,MYTERM_PANE_CODEX_PASTE,MYTERM_PANE_COPY,MYTERM_PANE_PASTE,MYTERM_PANE_PRIMARY,MYTERM_PANE_PAGE_UP,MYTERM_PANE_PAGE_DOWN,MYTERM_PANE_FONT_UP,MYTERM_PANE_FONT_DOWN,MYTERM_PANE_IGNORE_EXIT };
+int myterm_pane_take_notice(MytermSession *,MytermNotice *);
+uint32_t myterm_overview_key(uint32_t,uint32_t,uint32_t,int32_t,int32_t *);
+uint32_t myterm_pane_key_policy(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+int myterm_pane_modifier_only(uint32_t);
+MytermOwnedBytes myterm_pane_copy(const MytermPaneUi *,const MytermCell *,size_t,uint32_t);
+MytermOwnedBytes myterm_pane_prepare_paste(const uint8_t *,size_t,uint32_t);
+void myterm_ui_bytes_free(MytermOwnedBytes);
+int myterm_pane_input(MytermPaneUi *,MytermSession *,const uint8_t *,size_t,uint32_t,uint32_t);
+MytermOwnedBytes myterm_pane_legacy_key(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t *,size_t);
+#ifdef __cplusplus
+}
+#endif
+#endif
