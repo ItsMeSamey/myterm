@@ -830,10 +830,11 @@ fn grouped_cards(entries: &[MytermUiEntry], width:i32, height:i32,
                  panes:&mut [MytermUiRect], groups:&mut [MytermUiRect])->i32 {
     if panes.len() < entries.len() { return 4; }
     let w=width.max(0);
+    if w<4||height<=0{panes.fill(MytermUiRect::default());groups.fill(MytermUiRect::default());return 4;}
     // Four or five columns retain three or four full, useful rows in the viewport.
     let cols=if w>=800 {5} else {4};
     let step=(w/cols).max(1);
-    let card_w=(step-3).max(1);
+    let card_w=(step-if step>=12{3}else{0}).max(1);
     let ph=((i64::from((card_w-2).max(1))*i64::from(height.max(1)))/i64::from(w.max(1))).clamp(1,i64::from(i32::MAX-30)) as i32;
     let ch=ph+2;
     let mut y=0i64; let mut col=0i32; let mut i=0;
@@ -1088,6 +1089,18 @@ mod tests {
         let cap=m.actions.capacity();
         for _ in 0..20 {m.event(CYCLE_PANE,0,1);m.finish_projection();assert_eq!(m.actions.capacity(),cap);}
         assert_invariants(&m);
+    }
+    #[test]
+    fn extreme_overview_geometry_is_bounded_and_safe(){
+        let entries:Vec<_>=(0..64).map(|i|MytermUiEntry{pane:i+1,group:i/17,pane_index:i%17,font:12}).collect();
+        let mut panes=vec![MytermUiRect::default();entries.len()];let mut groups=vec![MytermUiRect::default();4];
+        for (w,h) in [(0,0),(1,1),(3,500),(5,50),(20,5),(160,100),(100,1600),(8192,100),(100,8192),(3840,2160)]{
+            grouped_cards(&entries,w,h,&mut panes,&mut groups);
+            for (i,p) in panes.iter().enumerate(){
+                assert!(p.x>=0&&p.y>=0&&p.w>=0&&p.h>=0&&p.x+p.w<=w);
+                if w>=4&&h>0{assert!(p.w>0&&p.h>0);for b in &panes[..i]{assert!(p.x+p.w<=b.x||b.x+b.w<=p.x||p.y+p.h<=b.y||b.y+b.h<=p.y);}}
+            }
+        }
     }
     #[test]
     fn fixed_group_cards_same_aspect_and_scroll_geometry(){

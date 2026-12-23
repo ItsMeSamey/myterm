@@ -1719,7 +1719,7 @@ private:
     }
     QRect scrollThumbStrip()const{return QRect(std::max(0,width()-3),0,3,height());}
     void showScrollThumb(){
-        if(!meta_.history_size||!isVisible()||visualSuspended_||retired_)return;
+        if(!meta_.history_size||width()<12||height()<12||!isVisible()||visualSuspended_||retired_)return;
         scrollThumbVisible_=true;if(!scrollDragging_)scrollThumbTimer_.start(850,this);
         schedulePaint(scrollThumbStrip());
     }
@@ -2192,8 +2192,15 @@ public:
     int renderedTiles()const{return renderedTiles_;}
     QRect cardRect(int i)const{return cards_.value(i).translated(0,toolbar-scroll_->value());}
     int visibleTiles()const{auto [a,b]=visibleRange();int count=0;for(int i=a;i<b;++i)if(viewport().intersects(previewRect(i)))++count;return count;}
-    QRect closeRect(int i)const{const auto card=cardRect(i);return QRect(card.right()-closeSize+1,card.top(),closeSize,closeSize).intersected(card);}
-    QRect addRect()const{return QRect(std::max(0,width()-96),0,std::min(96,width()),toolbar);}
+    QRect closeRect(int i)const{
+        const auto card=cardRect(i);
+        const int extent=std::min({closeSize,card.width()/3,card.height()/2});
+        // Do not make a tiny unreadable close overlay consume the whole tile.
+        // Middle click and the close shortcut remain available.
+        if(extent<7)return {};
+        return QRect(card.right()-extent+1,card.top(),extent,extent).intersected(card);
+    }
+    QRect addRect()const{return QRect(std::max(0,width()-96),0,std::min(96,width()),std::min(toolbar,height()));}
     bool verifyZeroPadding()const{
         if(cards_.isEmpty()||groupCards_.isEmpty())return false;
         const auto size=cards_[0].size();
@@ -2276,7 +2283,7 @@ protected:
     void hideEvent(QHideEvent *event)override{for(auto &v:liveVisible_)if(v)v->setLivePreview(false);liveVisible_.clear();QWidget::hideEvent(event);}
     void wheelEvent(QWheelEvent *event)override{
         const int delta=event->pixelDelta().y()?event->pixelDelta().y():event->angleDelta().y()/2;
-        scroll_->setValue(scroll_->value()-delta);event->accept();
+        scroll_->setValue(int(std::clamp<int64_t>(int64_t(scroll_->value())-delta,0,scroll_->maximum())));event->accept();
     }
     void resizeEvent(QResizeEvent*)override{std::fill(previewDirty_.begin(),previewDirty_.end(),false);layoutCards();}
     bool event(QEvent *event)override{
@@ -2293,7 +2300,7 @@ protected:
         if(event->region().intersects(addRect())){
             painter.fillRect(addRect(),addHovered_?pal.highlight():pal.button());
             painter.setPen(addHovered_?pal.highlightedText().color():pal.buttonText().color());
-            painter.drawText(addRect(),Qt::AlignCenter,QStringLiteral("+  New tab"));
+            painter.drawText(addRect(),Qt::AlignCenter,addRect().width()>=70?QStringLiteral("+  New tab"):QStringLiteral("+"));
         }
         const QRegion visibleDamage=event->region().intersected(viewport());if(visibleDamage.isEmpty())return;
         painter.setClipRegion(visibleDamage,Qt::IntersectClip);
@@ -2341,7 +2348,9 @@ protected:
             if(visibleDamage.intersects(close)){
                 painter.fillRect(close,hovered?pal.highlight():pal.button());
                 painter.setPen(hovered?pal.highlightedText().color():pal.buttonText().color());
-                painter.setFont(QApplication::font());painter.drawText(close,Qt::AlignCenter,QStringLiteral("×"));
+                const int inset=std::max(2,close.width()/4);
+                painter.drawLine(close.topLeft()+QPoint(inset,inset),close.bottomRight()-QPoint(inset,inset));
+                painter.drawLine(close.topRight()+QPoint(-inset,inset),close.bottomLeft()+QPoint(inset,-inset));
             }
         }
         if(visibleDamage.contains(viewport())&&peakScratch&&scratch_.capacity()>8192&&peakScratch<scratch_.capacity()/4){scratch_.resize(peakScratch);std::vector<MytermCell>(scratch_).swap(scratch_);}
@@ -2402,7 +2411,7 @@ private:
     void setSelected(int index){if(index==selected_)return;QRegion r=borderRegion(selected_);selected_=index;ensureVisible(index);r+=borderRegion(selected_);damage(r);}
     int viewportHeight()const{return std::max(0,height()-toolbar);}
     QRect viewport()const{return QRect(0,toolbar,std::max(0,width()-scrollWidth()),viewportHeight());}
-    int scrollWidth()const{return scroll_->sizeHint().width();}
+    int scrollWidth()const{return std::min(scroll_->sizeHint().width(),std::max(1,width()/6));}
     std::pair<int,int> visibleRange()const{
         const int y=scroll_->value(),end=y+viewportHeight();
         auto first=std::lower_bound(cards_.cbegin(),cards_.cend(),y,[](const QRect&r,int y){return r.bottom()<y;});
