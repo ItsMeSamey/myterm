@@ -860,6 +860,20 @@ pub unsafe extern "C" fn myterm_snapshot_update_spans(
     let force = previous_cols != size.cols || previous_rows != size.rows;
     unsafe { b.snapshot_detail(cells, capacity, meta, damage, spans, force) }
 }
+/// Versioned detail snapshot: a zero image revision requests the legacy
+/// full graphics path; a nonzero token permits exact static-image damage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_snapshot_update_spans_images(
+    session:*mut MytermSession,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
+    previous_cols:u32,previous_rows:u32,damage:*mut u64,spans:*mut MytermDamageSpan,
+    previous_image:u64,image:*mut u64,
+)->usize{
+    let Some(s)=(unsafe{session.as_ref()}) else{return 0;};
+    let mut b=mutex(&s.terminal);
+    let size=b.viewport_size();
+    let force=previous_cols!=size.cols||previous_rows!=size.rows;
+    unsafe{b.snapshot_detail_images(cells,capacity,meta,damage,spans,force,previous_image,image)}
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_set_cell_size(
     session: *mut MytermSession,
@@ -902,6 +916,15 @@ pub unsafe extern "C" fn myterm_visit_images(
         return 0;
     };
     mutex(&s.terminal).visit_images(layer, cb, userdata)
+}
+/// 1: matching complete placement snapshot; 0: stale/error, recover full paint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_visit_images_at(
+    session:*mut MytermSession,layer:u32,revision:u64,
+    callback:Option<unsafe extern "C" fn(*mut c_void,*const MytermImage)>,userdata:*mut c_void
+)->c_int{
+    let (Some(s),Some(cb))=(unsafe{session.as_ref()},callback) else{return 0;};
+    mutex(&s.terminal).visit_images_at(layer,revision,cb,userdata) as c_int
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_memory(

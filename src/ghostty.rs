@@ -217,7 +217,10 @@ struct Render {
     images: GhosttyRenderStateImageIterator,
     generation: u64,
     placements: Vec<Placement>,
+    placements_next: Vec<Placement>,
     placements_revision: u64,
+    image_key: Option<(u64, Option<GhosttyTerminalScreen>, (u32,u32))>,
+    image_complete: bool,
     snapshot_colors: Option<GhosttyRenderStateColors>,
 }
 impl Render {
@@ -229,7 +232,10 @@ impl Render {
             images: ptr::null_mut(),
             generation: 0,
             placements: vec![],
+            placements_next: vec![],
             placements_revision: 0,
+            image_key: None,
+            image_complete: false,
             snapshot_colors: None,
         };
         unsafe {
@@ -279,6 +285,7 @@ pub(super) struct Backend {
     activity: u64,
     compression_due: Option<Instant>,
     last_image_generation: u64,
+    image_revision: u64,
     last_image_screen: Option<GhosttyTerminalScreen>,
     trailing_escape: bool,
     image_bytes: u64,
@@ -311,6 +318,7 @@ impl Backend {
             activity: 0,
             compression_due: None,
             last_image_generation: 0,
+            image_revision: 0,
             last_image_screen: None,
             trailing_escape: false,
             image_bytes: 0,
@@ -634,6 +642,13 @@ impl Backend {
         spans: *mut MytermDamageSpan,
         force: bool,
     ) -> usize {
+        unsafe {self.snapshot_detail_images(cells,capacity,meta,damage,spans,force,0,ptr::null_mut())}
+    }
+    pub unsafe fn snapshot_detail_images(
+        &mut self,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
+        damage:*mut u64,spans:*mut MytermDamageSpan,force:bool,previous_image:u64,image:*mut u64
+    )->usize{
+        if !image.is_null(){unsafe{image.write(0)};}
         let incremental = !damage.is_null();
         let exact = !spans.is_null() && incremental;
         let mut changed_spans = [MytermDamageSpan::default(); 256];
@@ -672,7 +687,22 @@ impl Backend {
                 self.shared.command.signal();
             }
             if self.update_render().is_ok() {
+                // Text and graphics share a render snapshot, but graphics
+                // placement mutations need not mark text rows dirty.
+                let revision=if exact&&!image.is_null()&&m.has_images!=0 {
+                    self.prepare_images().unwrap_or(0)
+                }else{0};
+                if !image.is_null(){unsafe{image.write(revision)};}
+                let stable_images=revision!=0&&revision==previous_image;
                 let r = self.render.as_mut().unwrap();
+                if m.has_images==0&&r.image_key.take().is_some(){
+                    // Release large image-placement high-water allocations
+                    // once the graphics store is empty; small buffers are reused.
+                    r.placements.clear();r.placements_next.clear();
+                    if r.placements.capacity()>64{r.placements=Vec::new();}
+                    if r.placements_next.capacity()>64{r.placements_next=Vec::new();}
+                    r.placements_revision=0;r.image_complete=false;
+                }
                 let mut cursor: GhosttyRenderStateCursor = unsafe { std::mem::zeroed() };
                 cursor.size = size_of::<GhosttyRenderStateCursor>();
                 if unsafe {
@@ -734,7 +764,7 @@ impl Backend {
                 let full = !incremental
                     || force
                     || colors_changed
-                    || m.has_images != 0
+                    || (m.has_images != 0 && !stable_images)
                     || dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL;
                 if (full || dirty == GHOSTTY_RENDER_STATE_DIRTY_PARTIAL)
                     && unsafe {
@@ -782,7 +812,7 @@ impl Backend {
                             })
                         })
                         .unwrap_or(false);
-                        let compare = exact && !force && m.has_images == 0;
+                        let compare = exact && !force && (m.has_images == 0 || stable_images);
                         let mut change = RowDamage::new(cols as u16);
                         let mut emit = |x: usize, mut value: MytermCell| {
                             if wrap && x + 1 == cols as usize {
@@ -912,52 +942,61 @@ impl Backend {
         };
         required
     }
+    // The identity is exact (not a hash): ordered viewport placements,
+    // image generations, storage, active screen and cell pixel geometry.
+    // Cache the image list once per render generation, sharing it with paint.
+    fn prepare_images(&mut self)->Option<u64>{
+        let storage_generation=self.storage_generation();
+        if storage_generation==0 || self.update_render().is_err(){return None;}
+        let key=(storage_generation,term_get::<GhosttyTerminalScreen>(self.term,GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN),self.shared.cell_pixels());
+        let r=self.render.as_mut().unwrap();
+        if r.placements_revision!=r.generation||r.image_key!=Some(key){
+            r.placements_next.clear();
+            if r.images.is_null() && unsafe {ghostty_render_state_image_iterator_new(ptr::null(),&mut r.images)}!=GHOSTTY_SUCCESS{return None;}
+            if unsafe {ghostty_render_state_get(r.state,GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR,(&mut r.images as *mut GhosttyRenderStateImageIterator).cast())}!=GHOSTTY_SUCCESS{return None;}
+            let mut complete=true;
+            while unsafe{ghostty_render_state_image_iterator_next(r.images)}{
+                if let Some(p)=read_placement(r.images){
+                    if r.placements_next.len()>=4096{complete=false;break;}
+                    r.placements_next.push(p);
+                }else{complete=false;}
+            }
+            r.placements_next.sort_unstable_by_key(|p|(p.layer,p.z,p.id));
+            if r.image_key!=Some(key)||r.placements_next!=r.placements||complete!=r.image_complete{
+                self.image_revision=self.image_revision.wrapping_add(1).max(1);
+            }
+            std::mem::swap(&mut r.placements,&mut r.placements_next);
+            r.image_key=Some(key);
+            r.image_complete=complete;
+            r.placements_revision=r.generation;
+        }
+        // Never certify a synchronized-output render that hasn't consumed the
+        // current graphics storage state, nor an incomplete iterator.
+        Some(if r.image_complete&&r.generation==self.generation&&key.1.is_some(){self.image_revision}else{0})
+    }
     pub fn visit_images(
-        &mut self,
-        layer: u32,
-        callback: unsafe extern "C" fn(*mut c_void, *const MytermImage),
-        userdata: *mut c_void,
-    ) -> usize {
-        if layer > 2 || self.storage_generation() == 0 || self.update_render().is_err() {
-            return 0;
-        }
-        let Some(storage) = self.storage() else {
-            return 0;
-        };
-        let r = self.render.as_mut().unwrap();
-        if r.placements_revision != r.generation {
-            r.placements.clear();
-            if r.images.is_null()
-                && unsafe { ghostty_render_state_image_iterator_new(ptr::null(), &mut r.images) }
-                    != GHOSTTY_SUCCESS
-            {
-                return 0;
-            }
-            if unsafe {
-                ghostty_render_state_get(
-                    r.state,
-                    GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR,
-                    (&mut r.images as *mut GhosttyRenderStateImageIterator).cast(),
-                )
-            } != GHOSTTY_SUCCESS
-            {
-                return 0;
-            }
-            while unsafe { ghostty_render_state_image_iterator_next(r.images) } {
-                if let Some(p) = read_placement(r.images) {
-                    r.placements.push(p);
-                    if r.placements.len() >= 4096 {
-                        break;
-                    }
-                }
-            }
-            r.placements.sort_unstable_by_key(|p| (p.layer, p.z, p.id));
-            r.placements_revision = r.generation;
-        }
+        &mut self,layer:u32,callback:unsafe extern "C" fn(*mut c_void,*const MytermImage),userdata:*mut c_void,
+    )->usize{
+        self.visit_images_inner(layer,None,callback,userdata).unwrap_or(0)
+    }
+    pub fn visit_images_at(
+        &mut self,layer:u32,revision:u64,callback:unsafe extern "C" fn(*mut c_void,*const MytermImage),userdata:*mut c_void,
+    )->bool{
+        self.visit_images_inner(layer,Some(revision),callback,userdata).is_some()
+    }
+    fn visit_images_inner(
+        &mut self,layer:u32,expected:Option<u64>,callback:unsafe extern "C" fn(*mut c_void,*const MytermImage),userdata:*mut c_void,
+    )->Option<usize>{
+        if layer>2{return None;}
+        let revision=self.prepare_images()?;
+        if expected.is_some_and(|e|e==0||e!=revision){return None;}
+        let storage=self.storage()?;
+        let r=self.render.as_mut().unwrap();
         let mut n = 0;
         for p in r.placements.iter().filter(|p| p.layer == layer) {
             let image = unsafe { ghostty_kitty_graphics_image(storage, p.id) };
             if image.is_null() {
+                if expected.is_some(){r.image_complete=false;return None;}
                 continue;
             }
             let get = |key| -> Option<u32> {
@@ -968,6 +1007,7 @@ impl Backend {
                 get(GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT),
                 get(GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT),
             ) else {
+                if expected.is_some(){r.image_complete=false;return None;}
                 continue;
             };
             let current = out::<u64>(|v| unsafe {
@@ -978,11 +1018,13 @@ impl Backend {
                 )
             });
             if current != Some(p.generation) {
+                if expected.is_some(){r.image_complete=false;return None;}
                 continue;
             }
             let Some(pixels) = out::<GhosttyString>(|v| unsafe {
                 ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS, v)
             }) else {
+                if expected.is_some(){r.image_complete=false;return None;}
                 continue;
             };
             let bpp = match format {
@@ -990,7 +1032,7 @@ impl Backend {
                 1 => 4,
                 3 => 2,
                 4 => 1,
-                _ => continue,
+                _ => { if expected.is_some(){r.image_complete=false;return None;} continue; },
             };
             let expected = (width as usize)
                 .checked_mul(height as usize)
@@ -1001,6 +1043,7 @@ impl Backend {
                 || width > 8192
                 || height > 8192
             {
+                if expected.is_some(){r.image_complete=false;return None;}
                 continue;
             }
             if p.src_x.checked_add(p.src_w).is_none_or(|x| x > width)
@@ -1008,6 +1051,7 @@ impl Backend {
                 || p.dest_w == 0
                 || p.dest_h == 0
             {
+                if expected.is_some(){r.image_complete=false;return None;}
                 continue;
             }
             let view = MytermImage {
@@ -1032,7 +1076,7 @@ impl Backend {
             unsafe { callback(userdata, &view) };
             n += 1;
         }
-        n
+        Some(n)
     }
     fn observe_activity(&mut self) {
         let mut activity = 0;
@@ -1363,6 +1407,7 @@ pub struct MytermMemory {
     pub image_bytes: u64,
     pub compression_supported: u32,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Placement {
     id: u32,
     generation: u64,
@@ -1438,6 +1483,55 @@ mod tests {
         b.visit_images(2, capture, (&mut o as *mut Observed).cast());
         o
     }
+    #[test]
+    fn versioned_images_preserve_static_damage_and_reject_stale_paints(){
+        let mut b=backend();
+        let mut cells=vec![MytermCell::default();80*25];
+        let mut meta=MytermSnapshot::default();
+        let mut damage=[0u64;4];
+        let mut spans=[MytermDamageSpan::default();256];
+        let snap=|b:&mut Backend,cells:&mut Vec<MytermCell>,meta:&mut MytermSnapshot,damage:&mut [u64;4],spans:&mut [MytermDamageSpan;256],previous:u64,force:bool|{
+            let mut revision=0;
+            unsafe{b.snapshot_detail_images(cells.as_mut_ptr(),cells.len(),meta,damage.as_mut_ptr(),spans.as_mut_ptr(),force,previous,&mut revision)};
+            revision
+        };
+        b.write(b"\x1b[3;2H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2;/wAA/w==\x1b\\");
+        let a=snap(&mut b,&mut cells,&mut meta,&mut damage,&mut spans,0,true);
+        assert_ne!(a,0);
+        let mut o=Observed::default();
+        assert!(b.visit_images_at(2,a,capture,(&mut o as *mut Observed).cast()));
+        assert_eq!(o.pixels,[255,0,0,255]);
+        b.write(b"\x1b[9;10Hhello");
+        let same=snap(&mut b,&mut cells,&mut meta,&mut damage,&mut spans,a,false);
+        assert_eq!(same,a,"text-only mutation must not change graphics revision");
+        assert_eq!(spans[8],MytermDamageSpan{first:9,last:14});
+        assert!(spans.iter().enumerate().all(|(y,s)|y==8||s.first==s.last));
+        let mut full=vec![MytermCell::default();80*25];
+        unsafe{b.snapshot(full.as_mut_ptr(),full.len(),&mut meta)};
+        assert_eq!(cells,full);
+        // Same ID and dimensions, different image bytes: reject before callbacks.
+        b.write(b"\x1b[3;2H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2;AP8A/w==\x1b\\");
+        let mut stale=Observed::default();
+        for layer in 0..3{assert!(!b.visit_images_at(layer,a,capture,(&mut stale as *mut Observed).cast()));}
+        assert_eq!(stale.count,0);
+        let changed=snap(&mut b,&mut cells,&mut meta,&mut damage,&mut spans,a,false);
+        assert_ne!(changed,0);assert_ne!(changed,a);
+        let mut current=Observed::default();
+        assert!(b.visit_images_at(2,changed,capture,(&mut current as *mut Observed).cast()));
+        assert_eq!(current.pixels,[0,255,0,255]);
+        b.write(b"\x1b[25;1H\n");
+        assert!(!b.visit_images_at(2,changed,capture,(&mut stale as *mut Observed).cast()));
+        let moved=snap(&mut b,&mut cells,&mut meta,&mut damage,&mut spans,changed,false);
+        assert_ne!(moved,0);assert_ne!(moved,changed);
+        b.release_render();
+        let reopened=snap(&mut b,&mut cells,&mut meta,&mut damage,&mut spans,moved,false);
+        assert_ne!(reopened,0);assert_ne!(reopened,moved);
+        b.write(b"\x1b[?1049h");
+        assert!(!b.visit_images_at(2,reopened,capture,(&mut stale as *mut Observed).cast()));
+        b.write(b"\x1b[?1049l\x1b_Ga=d,d=I,i=42,q=2;\x1b\\");
+        assert!(!b.visit_images_at(2,reopened,capture,(&mut stale as *mut Observed).cast()));
+    }
+
     #[test]
     fn actual_kitty_query_render_scroll_alt_and_delete() {
         let mut b = backend();

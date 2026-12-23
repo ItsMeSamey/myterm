@@ -271,8 +271,10 @@ int myterm_set_cell_size(MytermSession*,uint32_t,uint32_t);
  * Pass previous dimensions=0 on first use or any invalidated buffer. */
 size_t myterm_snapshot_update(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t previous_cols,uint32_t previous_rows,uint64_t *damage);
 size_t myterm_snapshot_update_spans(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t previous_cols,uint32_t previous_rows,uint64_t *damage,MytermDamageSpan *spans);
+size_t myterm_snapshot_update_spans_images(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t,uint32_t,uint64_t*,MytermDamageSpan*,uint64_t,uint64_t*);
 void myterm_release_render_cache(MytermSession*);
 size_t myterm_visit_images(MytermSession*,uint32_t,MytermImageFn,void*);
+int myterm_visit_images_at(MytermSession*, uint32_t, uint64_t, void (*)(void*,const MytermImage*), void*);
 int myterm_memory(MytermSession*,MytermMemory*);
 #ifdef __cplusplus
 }

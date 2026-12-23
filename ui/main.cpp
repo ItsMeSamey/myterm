@@ -477,6 +477,34 @@ public:
         return same&&partialWork.bgCells<fullWork.bgCells&&partialWork.fgCells<fullWork.fgCells
             &&imagePartial.grayPixels<imageFull.grayPixels;
     }
+    bool verifyStaticImageDamage(){
+        // A real PTY renders a Kitty placement, then waits for an input
+        // line before changing unrelated terminal cells.
+        if(!sendInput(QByteArray(R"(stty -echo; printf '\033[2J\033[3;2H\033_Ga=T,t=d,f=32,s=1,v=1,i=42,c=2,r=2,C=1,q=2;/wAA/w==\033\\\033[10;10H%s%s' IMG_ READY; read -r x; printf '\033[12;20H%s%s' IMG_ CHANGE; read -r x; stty echo)")+"\n"))return false;
+        auto wait=[&](QStringView marker){QElapsedTimer t;t.start();while(t.elapsed()<2000){QApplication::processEvents();refresh();if(meta_.has_images&&imageRevision_&&visibleText().contains(marker))return true;QThread::msleep(5);}return false;};
+        if(!wait(u"IMG_READY")){fprintf(stderr,"static image fixture not ready: image=%u revision=%llu text=%s\n",meta_.has_images,(unsigned long long)imageRevision_,visibleText().toUtf8().constData());return false;}
+        const auto revision=imageRevision_;
+        QImage old(size(),QImage::Format_ARGB32_Premultiplied);old.fill(Qt::black);
+        {QPainter p(&old);paintContents(p,QRegion(rect()));}
+        const QPoint pixel(margin+cellWidth_+cellWidth_/2,margin+2*cellHeight_+cellHeight_/2);
+        auto red=old.pixelColor(pixel);
+        if(red.red()<200||red.green()>30){fprintf(stderr,"static fixture pixel %d %d %d\n",red.red(),red.green(),red.blue());return false;}
+        auto saved=std::move(damageCallback_);
+        QRegion dirty;damageCallback_=[&](const QRegion &r){dirty+=r;};
+        if(!sendInput("\n",false)||!wait(u"IMG_CHANGE")){damageCallback_=std::move(saved);return false;}
+        damageCallback_=std::move(saved);
+        if(imageRevision_!=revision||dirty.isEmpty()||dirty.boundingRect()==rect()){
+            fprintf(stderr,"static image damage revision %llu -> %llu, changed %dx%d / %dx%d\n",(unsigned long long)revision,(unsigned long long)imageRevision_,dirty.boundingRect().width(),dirty.boundingRect().height(),width(),height());return false;
+        }
+        QImage full(size(),QImage::Format_ARGB32_Premultiplied);full.fill(Qt::black);
+        PaintWork allWork{},dirtyWork{};
+        {QPainter p(&full);paintContents(p,QRegion(rect()),&allWork);}
+        {QPainter p(&old);p.setClipRegion(dirty);paintContents(p,dirty,&dirtyWork);}
+        const bool same=old==full;
+        fprintf(stderr,"Static image damage parity=%d dirty=%dx%d / %dx%d, bg=%zu/%zu fg=%zu/%zu\n",int(same),dirty.boundingRect().width(),dirty.boundingRect().height(),width(),height(),dirtyWork.bgCells,allWork.bgCells,dirtyWork.fgCells,allWork.fgCells);
+        sendInput("\n",false);
+        return same&&dirtyWork.bgCells<allWork.bgCells&&dirtyWork.fgCells<allWork.fgCells;
+    }
     bool verifySelectionPerformance() {
         if(!meta_.rows || !meta_.cols || cells_.empty())return false;
         const int steps=std::min<int>(60,meta_.rows-1);
@@ -686,7 +714,7 @@ protected:
             if(left>=right)return {0,0};
             return {uint32_t(left/cellWidth_),uint32_t((right+cellWidth_-1)/cellWidth_)};
         };
-        drawImages(painter, 0, damage,work);
+        if(!drawImages(painter, 0, damage,work))return;
         for (int row = firstRow; row <= lastRow; ++row) {
             const int y = margin + row * cellHeight_;
             const size_t rowStart = static_cast<size_t>(row) * meta_.cols;
@@ -708,7 +736,7 @@ protected:
                                       static_cast<int>(col - start) * cellWidth_, cellHeight_), color);
             }
         }
-        drawImages(painter, 1, damage,work);
+        if(!drawImages(painter, 1, damage,work))return;
         for (int row = firstRow; row <= lastRow; ++row) {
             const int y = margin + row * cellHeight_;
             const size_t rowStart = static_cast<size_t>(row) * meta_.cols;
@@ -782,7 +810,7 @@ protected:
                 }
             }
         }
-        drawImages(painter, 2, damage,work);
+        if(!drawImages(painter, 2, damage,work))return;
         drawCursor(painter);
         if (meta_.exited) {
             painter.setFont(fontSet_->normal);
@@ -1154,16 +1182,30 @@ private:
         }
     }
 
-    void drawImages(QPainter &painter, uint32_t layer,const QRegion &damage,PaintWork *work) const {
-        if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return;
+    bool drawImages(QPainter &painter, uint32_t layer,const QRegion &damage,PaintWork *work) {
+        if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return true;
         const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
         painter.save();
         painter.setClipRect(grid, Qt::IntersectClip);
         const qreal sx=static_cast<qreal>(cellWidth_)/std::max(1,sentCellWidth_);
         const qreal sy=static_cast<qreal>(cellHeight_)/std::max(1,sentCellHeight_);
         ImageContext context{painter, grid, cellWidth_, cellHeight_,sx,sy,&damage,work};
-        myterm_visit_images(session_.get(), layer, visitImage, &context);
+        const bool stable=imageRevision_?myterm_visit_images_at(session_.get(),layer,imageRevision_,visitImage,&context)!=0:
+            (myterm_visit_images(session_.get(),layer,visitImage,&context),true);
         painter.restore();
+        if(!stable){
+            // A PTY mutation between snapshot and a paint layer must never
+            // leave partial pixels from an unexpected image generation.
+            snapshotDirty_=true;
+            if(!imageRecoveryQueued_){
+                imageRecoveryQueued_=true;
+                QTimer::singleShot(0,this,[this]{
+                    imageRecoveryQueued_=false;
+                    if(isVisible()&&ready()){refresh();schedulePaint();}
+                });
+            }
+        }
+        return stable;
     }
 
     void resizeModel() {
@@ -1192,8 +1234,10 @@ private:
         MytermSnapshot current{};
         std::array<uint64_t,4> rows{};std::array<MytermDamageSpan,maxRows> spans{};
         const auto previous=meta_;
-        const auto snapshot=[&](bool force){return myterm_snapshot_update_spans(session_.get(),cells_.data(),cells_.size(),&current,
-            force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data());};
+        uint64_t imageRevision=0;
+        const auto previousImage=imageRevision_;
+        const auto snapshot=[&](bool force){return myterm_snapshot_update_spans_images(session_.get(),cells_.data(),cells_.size(),&current,
+            force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&imageRevision);};
         size_t required=snapshot(cells_.empty());
         if(required>static_cast<size_t>(maxCols)*maxRows)return;
         if(required>cells_.size()){
@@ -1206,11 +1250,13 @@ private:
         if(selectionActive_&&(moved||geometry))clearSelection();
         cells_.resize(required);
         if(cells_.capacity()>8192 && cells_.capacity()>required*3)std::vector<MytermCell>(cells_).swap(cells_);
-        meta_=current;updatePointer(QApplication::keyboardModifiers());
+        meta_=current;imageRevision_=imageRevision;updatePointer(QApplication::keyboardModifiers());
         QRegion damage;
         const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
         const auto oldBg=defaultBg_;defaultBg_=rgb(current.default_bg);
-        if(oldBg!=defaultBg_||geometry||moved||current.exited!=previous.exited||current.exit_code!=previous.exit_code||current.has_images||previous.has_images)damage=rect();
+        const bool imagesChanged=(current.has_images||previous.has_images)&&
+            (current.has_images!=previous.has_images||!imageRevision||imageRevision!=previousImage);
+        if(oldBg!=defaultBg_||geometry||moved||current.exited!=previous.exited||current.exit_code!=previous.exit_code||imagesChanged)damage=rect();
         else {
             const int halo=int(fontSet_->horizontalBleed)+1;
             for(uint32_t y=0;y<current.rows;++y){const auto span=spans[y];if(span.first>=span.last)continue;
@@ -1556,7 +1602,8 @@ private:
     bool wheelApp_=false,rightGestureKnown_=false,rightAppOwned_=false;
     bool selectionActive_ = false, selecting_ = false,wordSelecting_=false,lineSelecting_=false;
     std::pair<size_t,size_t> wordOrigin_{};QElapsedTimer lastDoubleClick_;QPointF lastDoublePoint_;
-    bool snapshotDirty_=false,snapshotQueued_=false;
+    bool snapshotDirty_=false,snapshotQueued_=false,imageRecoveryQueued_=false;
+    uint64_t imageRevision_=0;
     size_t selectionAnchor_ = 0, selectionEnd_ = 0;
 };
 
@@ -2409,7 +2456,7 @@ int main(int argc, char **argv) {
     TestNotificationSink sink;
     if(damageTesting) {
         auto *view=window.activeView();if(!view||!view->ready())return 1;
-        return view->verifyDamagePainting()?0:1;
+        return view->verifyDamagePainting()&&view->verifyStaticImageDamage()?0:1;
     }
     if(notificationTesting) {
         auto bus=QDBusConnection::sessionBus();
