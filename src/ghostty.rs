@@ -312,6 +312,12 @@ impl Backend {
         )?;
         set(term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &rgb(0xffffff))?;
         set(term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &rgb(0x000000))?;
+        // Default to a steady typing caret; applications retain full DECSCUSR
+        // authority. CSI 0 q restores this configured default.
+        set(term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &GHOSTTY_CURSOR_STYLE_BAR)?;
+        set(term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &false)?;
+        let cursor_default = b"\x1b[0 q";
+        unsafe { ghostty_terminal_vt_write(term, cursor_default.as_ptr(), cursor_default.len()) };
         let palette: [GhosttyColorRgb; 256] = std::array::from_fn(|i| rgb(default_color(i)));
         set(term, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, &palette)?;
         let name = b"xterm-256color";
@@ -1842,6 +1848,33 @@ mod converter_bench {
             }
         }
         v
+    }
+    #[test]
+    fn default_beam_respects_application_cursor_shapes() {
+        let size = Size::new(80, 24).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut b = Backend::new(size, 0, shared).unwrap();
+        let mut cells = vec![MytermCell::default(); 80 * 24];
+        let mut m = MytermSnapshot::default();
+        let mut shape = |b: &mut Backend| {
+            unsafe { b.snapshot(cells.as_mut_ptr(), cells.len(), &mut m) };
+            m.cursor_shape
+        };
+        assert_eq!(shape(&mut b), 3, "new shell defaults to a beam");
+        b.write(b"\x1b[2 q");
+        assert_eq!(shape(&mut b), 1, "application block cursor");
+        b.write(b"\x1b[4 q");
+        assert_eq!(shape(&mut b), 2, "application underline cursor");
+        b.write(b"\x1b[6 q");
+        assert_eq!(shape(&mut b), 3, "application beam cursor");
+        b.write(b"\x1b[2 q\x1b[0 q");
+        assert_eq!(shape(&mut b), 3, "DECSCUSR reset restores beam");
+        b.write(b"\x1b[?1049h\x1b[2 q");
+        assert_eq!(shape(&mut b), 1, "alternate screen app may choose block");
+        b.write(b"\x1b[?1049l\x1b[0 q");
+        assert_eq!(shape(&mut b), 3, "application reset restores beam");
+        b.write(b"\x1b[2 q\x1bc");
+        assert_eq!(shape(&mut b), 3, "full terminal reset restores configured beam");
     }
     #[test]
     fn fast_converter_matches_reference() {
