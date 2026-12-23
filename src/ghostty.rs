@@ -3,6 +3,7 @@ use super::{
     history_cap, mutex,
 };
 use crate::ghostty_ffi::*;
+use crate::grapheme_view::{MAX_CLUSTER, OVERFLOW, MytermGraphemes};
 use crate::history_selection::{HistorySelection,Projection,SelectOp};
 use std::{
     ffi::c_void,
@@ -44,7 +45,7 @@ impl Run {
     }
 }
 fn ascii_cell(c: MytermCell) -> bool {
-    (32..=126).contains(&c.ch) && c.combining[0] == 0 && c.flags & 48 == 0
+    (32..=126).contains(&c.ch) && c.combining[0] == 0 && c.flags & (48|OVERFLOW) == 0
 }
 struct RowDamage {
     span: MytermDamageSpan,
@@ -63,7 +64,10 @@ impl RowDamage {
         }
     }
     fn cell(&mut self, x: u16, old: MytermCell, new: MytermCell) -> bool {
-        let changed = old != new;
+        self.cell_with_suffix(x, old, new, false)
+    }
+    fn cell_with_suffix(&mut self, x: u16, old: MytermCell, new: MytermCell, suffix_changed: bool) -> bool {
+        let changed = old != new || suffix_changed;
         if changed {
             self.span.first = self.span.first.min(x);
             self.span.last = self.span.last.max(x + 1);
@@ -666,6 +670,13 @@ impl Backend {
         &mut self,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
         damage:*mut u64,spans:*mut MytermDamageSpan,force:bool,previous_image:u64,image:*mut u64
     )->usize{
+        unsafe { self.snapshot_detail_graphemes(cells,capacity,meta,damage,spans,force,previous_image,image,None) }
+    }
+    pub unsafe fn snapshot_detail_graphemes(
+        &mut self,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
+        damage:*mut u64,spans:*mut MytermDamageSpan,force:bool,previous_image:u64,image:*mut u64,
+        mut graphemes:Option<&mut Option<Box<MytermGraphemes>>>
+    )->usize{
         if !image.is_null(){unsafe{image.write(0)};}
         let incremental = !damage.is_null();
         let exact = !spans.is_null() && incremental;
@@ -700,6 +711,8 @@ impl Backend {
         };
         let mut render_snapshot_ok=false;
         if !cells.is_null() && capacity >= required {
+            let extended=graphemes.is_some();
+            let mut long=[0u32;MAX_CLUSTER];
             if !self.visible {
                 self.visible = true;
                 self.tick_animation(false);
@@ -795,6 +808,9 @@ impl Backend {
                         )
                     } == GHOSTTY_SUCCESS
                 {
+                    // Geometry changes and full preview reset index ownership
+                    // only once the row iterator is valid (not capacity queries).
+                    if (force || !incremental) && let Some(store)=graphemes.as_deref_mut().and_then(Option::as_mut) {store.clear();}
                     let mut next = 0usize;
                     loop {
                         let y = if full {
@@ -834,12 +850,22 @@ impl Backend {
                         .unwrap_or(false);
                         let compare = exact && !force && (m.has_images == 0 || revision!=0);
                         let mut change = RowDamage::new(cols as u16);
-                        let mut emit = |x: usize, mut value: MytermCell| {
+                        let mut emit = |x: usize, mut value: MytermCell, suffix:&[u32]| {
                             if wrap && x + 1 == cols as usize {
                                 value.flags |= 256;
                             }
-                            let dst = unsafe { cells.add(y * cols as usize + x) };
-                            if !compare || change.cell(x as u16, unsafe { dst.read() }, value) {
+                            let index=y*cols as usize+x;
+                            let dst = unsafe { cells.add(index) };
+                            let mut suffix_changed=false;
+                            if let Some(slot)=graphemes.as_deref_mut() {
+                                if !suffix.is_empty() {
+                                    value.flags|=OVERFLOW;
+                                    suffix_changed=slot.get_or_insert_with(Default::default).set(index,suffix);
+                                } else if slot.is_some() && incremental && !force && unsafe{dst.read()}.flags&OVERFLOW!=0 {
+                                    if let Some(store)=slot.as_mut(){suffix_changed=store.set(index,&[]);}
+                                }
+                            }
+                            if !compare || change.cell_with_suffix(x as u16, unsafe { dst.read() }, value,suffix_changed) {
                                 unsafe { dst.write(value) };
                             }
                         };
@@ -857,10 +883,10 @@ impl Backend {
                             let mut selected = false;
                             let mut blocked = false;
                             for (x, &cell) in row.iter().enumerate() {
-                                let value = if blocked || cell == 0 {
-                                    blank
+                                let (value,n) = if blocked || cell == 0 {
+                                    (blank,0)
                                 } else if let Some(v) = simple_cell(cell, &colors) {
-                                    v
+                                    (v,0)
                                 } else {
                                     if !selected {
                                         selected = unsafe {
@@ -880,12 +906,12 @@ impl Backend {
                                             ghostty_render_state_row_cells_select(r.cells, x as u16)
                                         } == GHOSTTY_SUCCESS
                                     {
-                                        read_cell_full(r, &colors, cell)
+                                        read_cell_full_extended(r, &colors, cell,extended.then_some(&mut long))
                                     } else {
-                                        blank
+                                        (blank,0)
                                     }
                                 };
-                                emit(x, value);
+                                emit(x, value, if n>3{&long[3..n]}else{&[]});
                             }
                         } else {
                             let mut available = unsafe {
@@ -900,14 +926,10 @@ impl Backend {
                                     available =
                                         unsafe { ghostty_render_state_row_cells_next(r.cells) };
                                 }
-                                emit(
-                                    x,
-                                    if available {
-                                        read_cell(r, &colors)
-                                    } else {
-                                        blank
-                                    },
-                                );
+                                let (value,n)=if available {
+                                    read_cell_extended(r,&colors,extended.then_some(&mut long))
+                                }else{(blank,0)};
+                                emit(x,value,if n>3{&long[3..n]}else{&[]});
                             }
                         }
                         if exact {
@@ -929,6 +951,7 @@ impl Backend {
                     }
                 }
             } else {
+                if let Some(store)=graphemes.as_deref_mut().and_then(Option::as_mut){store.clear();}
                 let blank = MytermCell {
                     fg: 0xffffff,
                     bg: 0x000000,
@@ -1295,10 +1318,13 @@ impl Drop for Backend {
     }
 }
 fn read_cell(r: &Render, colors: &GhosttyRenderStateColors) -> MytermCell {
+    read_cell_extended(r,colors,None).0
+}
+fn read_cell_extended(r:&Render,colors:&GhosttyRenderStateColors,long:Option<&mut [u32;MAX_CLUSTER]>)->(MytermCell,usize){
     let Some(raw) = r.cell::<GhosttyCell>(GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW) else {
-        return read_cell_full(r, colors, 0);
+        return read_cell_full_extended(r, colors, 0,long);
     };
-    simple_cell(raw, colors).unwrap_or_else(|| read_cell_full(r, colors, raw))
+    if let Some(cell)=simple_cell(raw,colors){(cell,0)}else{read_cell_full_extended(r,colors,raw,long)}
 }
 fn simple_cell(raw: GhosttyCell, colors: &GhosttyRenderStateColors) -> Option<MytermCell> {
     // The pinned build's zero cell is verified as a plain default blank by
@@ -1356,6 +1382,9 @@ fn simple_cell(raw: GhosttyCell, colors: &GhosttyRenderStateColors) -> Option<My
     None
 }
 fn read_cell_full(r: &Render, colors: &GhosttyRenderStateColors, raw: GhosttyCell) -> MytermCell {
+    read_cell_full_extended(r,colors,raw,None).0
+}
+fn read_cell_full_extended(r:&Render,colors:&GhosttyRenderStateColors,raw:GhosttyCell,long:Option<&mut [u32;MAX_CLUSTER]>)->(MytermCell,usize){
     let wide =
         out::<GhosttyCellWide>(|p| unsafe { ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, p) })
             .unwrap_or(GHOSTTY_CELL_WIDE_NARROW);
@@ -1396,6 +1425,7 @@ fn read_cell_full(r: &Render, colors: &GhosttyRenderStateColors, raw: GhosttyCel
         std::mem::swap(&mut fg, &mut bg);
     }
     let mut code = [0u32; 3];
+    let mut n=0;
     if !spacer && !invisible {
         let mut buf = GhosttyCodepointBuffer {
             ptr: code.as_mut_ptr(),
@@ -1409,7 +1439,18 @@ fn read_cell_full(r: &Render, colors: &GhosttyRenderStateColors, raw: GhosttyCel
                 (&mut buf as *mut GhosttyCodepointBuffer).cast(),
             )
         };
-        if status != GHOSTTY_SUCCESS && status != GHOSTTY_OUT_OF_SPACE {
+        if status == GHOSTTY_OUT_OF_SPACE {
+            if let Some(long)=long {
+                // The pinned Ghostty bound is 65 including base. Fail visibly
+                // if the dependency ABI/cap changes instead of showing a prefix.
+                if buf.len<=long.len() && buf.len>3 {
+                    let mut full=GhosttyCodepointBuffer{ptr:long.as_mut_ptr(),cap:long.len(),len:0};
+                    if unsafe{ghostty_render_state_row_cells_get(r.cells,GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,(&mut full as *mut GhosttyCodepointBuffer).cast())}==GHOSTTY_SUCCESS && full.len==buf.len {
+                        n=full.len;
+                    }else{code=[0xfffd,0,0];}
+                }else{code=[0xfffd,0,0];}
+            }
+        }else if status != GHOSTTY_SUCCESS {
             code = [0; 3];
         }
     }
@@ -1421,13 +1462,13 @@ fn read_cell_full(r: &Render, colors: &GhosttyRenderStateColors, raw: GhosttyCel
         | ((spacer as u32) << 5)
         | ((faint as u32) << 6)
         | (((own_bg.is_none() && !inverse) as u32) << 7);
-    MytermCell {
-        ch: if code[0] == 32 { 0 } else { code[0] },
+    (MytermCell {
+        ch: if code[0] == 32 && code[1]==0 { 0 } else { code[0] },
         fg,
         bg,
         flags: style_flags,
         combining: [code[1], code[2]],
-    }
+    },n)
 }
 #[repr(C)]
 pub struct MytermImage {
@@ -1508,6 +1549,105 @@ mod tests {
         let size = Size::new(80, 25).unwrap();
         let shared = Arc::new(Shared::new(size).unwrap());
         Backend::new(size, 2000, shared).unwrap()
+    }
+    #[test]
+    fn full_graphemes_sparse_damage_and_preview_lifetime() {
+        use crate::grapheme_view::with_store;
+        let mut b=backend();
+        let mut cells=vec![MytermCell::default();80*25];
+        let mut store=None;
+        let mut m=MytermSnapshot::default();
+        let mut damage=[0u64;4];
+        let mut spans=[MytermDamageSpan::default();256];
+        let snap=|b:&mut Backend,cells:&mut Vec<MytermCell>,store:&mut Option<Box<MytermGraphemes>>,
+                  m:&mut MytermSnapshot,damage:&mut [u64;4],spans:&mut [MytermDamageSpan;256],force|{
+            unsafe{ b.snapshot_detail_graphemes(cells.as_mut_ptr(),cells.len(),m,damage.as_mut_ptr(),
+                 spans.as_mut_ptr(),force,0,ptr::null_mut(),Some(store)); }
+        };
+        let suffix=|store:&Option<Box<MytermGraphemes>>,index|{
+            let mut len=0;
+            let p=unsafe{crate::grapheme_view::myterm_graphemes_suffix(
+                store.as_deref().map_or(ptr::null(),|s|s as *const _),index,&mut len)};
+            if len==0{Vec::new()}else{unsafe{std::slice::from_raw_parts(p,len)}.to_vec()}
+        };
+        let full_text=|cells:&[MytermCell],store:&Option<Box<MytermGraphemes>>|{
+            let mut text=String::new();
+            for (i,c) in cells.iter().enumerate(){
+                if c.flags&32!=0{continue;}
+                for cp in std::iter::once(if c.ch==0{32}else{c.ch}).chain(c.combining.into_iter().filter(|cp|*cp!=0)).chain(suffix(store,i)){
+                    text.push(char::from_u32(cp).unwrap());
+                }
+            }
+            text
+        };
+        assert_eq!(size_of::<MytermCell>(),24);
+        b.write(b"ordinary");
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,true);
+        assert!(store.is_none());
+        let long="a\u{301}\u{327}\u{308}";
+        let changed="a\u{301}\u{327}\u{304}";
+        b.write(format!("\x1b[2J\x1b[H{long}|界|👩🏽‍💻|👨‍👩‍👧‍👦|🇦🇺|1️⃣|").as_bytes());
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,false);
+        assert_eq!(cells[0].flags&OVERFLOW,OVERFLOW);
+        assert_eq!(suffix(&store,0),vec![0x308]);
+        let text=full_text(&cells,&store);
+        for expected in [long,"|界|","👩🏽‍💻","👨‍👩‍👧‍👦","🇦🇺","1️⃣"]{
+            assert!(text.contains(expected),"missing {expected:?} in {text:?}");
+        }
+        assert_eq!(cells[1].ch,b'|' as u32);
+        assert_ne!(cells[2].flags&16,0);assert_ne!(cells[3].flags&32,0);
+        assert!(b.selection_apply(SelectOp::Start(0,0)));
+        assert!(b.selection_apply(SelectOp::Extend(1,false)));
+        assert_eq!(b.selection_copy().unwrap(),format!("{long}|").as_bytes());
+        assert!(b.selection_apply(SelectOp::Clear));
+        let before=cells[0];
+        b.write(format!("\x1b[H{changed}").as_bytes());
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,false);
+        assert_eq!(before,cells[0],"inline prefix identical");
+        assert_eq!(suffix(&store,0),vec![0x304]);
+        assert_eq!(spans[0].first,0);assert!(spans[0].last>=1);
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,false);
+        assert_eq!(spans[0],MytermDamageSpan::default());
+        // Full preview never aliases the live store or consumes incremental damage.
+        let mut preview=vec![MytermCell::default();cells.len()];
+        let mut preview_store=None;
+        unsafe{b.snapshot_detail_graphemes(preview.as_mut_ptr(),preview.len(),ptr::null_mut(),
+            ptr::null_mut(),ptr::null_mut(),true,0,ptr::null_mut(),Some(&mut preview_store));}
+        assert_eq!(preview,cells);
+        assert_eq!(full_text(&preview,&preview_store),full_text(&cells,&store));
+        b.write(b"\x1b[Ha");
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,false);
+        assert_eq!(cells[0].flags&OVERFLOW,0);assert!(suffix(&store,0).is_empty());
+        assert_eq!(spans[0].first,0);assert!(spans[0].last>=1);
+        assert_eq!(suffix(&preview_store,0),vec![0x304]);
+        b.write(format!("\x1b[2J\x1b[H{long}\r\n").as_bytes());
+        for _ in 0..26 {b.write(b"row\r\n");}
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,false);
+        assert!(!full_text(&cells,&store).contains(long));
+        b.scroll(Some(10));
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,false);
+        assert!(full_text(&cells,&store).contains(long));
+        b.scroll(None);
+        b.resize(Size::new(40,15).unwrap()).unwrap();cells.resize(40*15,MytermCell::default());
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,true);
+        assert!(!full_text(&cells,&store).contains(long));
+        assert!(store.as_ref().is_none_or(|s|s.is_empty()));
+        let max_cluster=format!("x{}", "\u{301}".repeat(MAX_CLUSTER-1));
+        b.write(format!("\x1b[2J\x1b[H{max_cluster}|").as_bytes());
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,false);
+        assert_eq!(suffix(&store,0).len(),MAX_CLUSTER-3);
+        assert!(full_text(&cells,&store).contains(&max_cluster));
+        b.write(b"\x1b[2J\x1b[Hplain");
+        snap(&mut b,&mut cells,&mut store,&mut m,&mut damage,&mut spans,false);
+        assert!(store.as_ref().is_none_or(|s|s.is_empty()));
+        // FFI lifecycle must release an empty sidecar to zero ordinary allocation.
+        let mut handle=ptr::null_mut();
+        unsafe{with_store(&mut handle,|slot|{
+            slot.unwrap().get_or_insert_with(Default::default).set(0,&[0x308]);
+        });}
+        assert!(!handle.is_null());
+        unsafe{with_store(&mut handle,|slot|slot.unwrap().as_mut().unwrap().clear());}
+        assert!(handle.is_null());
     }
     #[derive(Default, Debug)]
     struct Observed {

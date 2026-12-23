@@ -76,6 +76,14 @@ struct SessionDeleter {
     void operator()(MytermSession *session) const { myterm_free(session); }
 };
 using Session = std::unique_ptr<MytermSession, SessionDeleter>;
+struct GraphemeViewport {
+    MytermGraphemes *store=nullptr;
+    GraphemeViewport()=default;
+    GraphemeViewport(const GraphemeViewport&)=delete;
+    GraphemeViewport&operator=(const GraphemeViewport&)=delete;
+    ~GraphemeViewport(){reset();}
+    void reset(){myterm_graphemes_free(store);store=nullptr;}
+};
 
 // Braille is often used as a 2x4 subcell graphics grid. Font glyph ink
 // occupies only its em box, leaving an extra seam at every cell boundary.
@@ -269,6 +277,7 @@ public:
         selectionScrollTimer_.stop();
         if(notifier_)notifier_->setEnabled(false);
         snapshotDirty_=false;
+        graphemes_.reset();
         if(contextMenu_)contextMenu_->close();
     }
     bool retired() const{return retired_;}
@@ -299,12 +308,12 @@ public:
     void setDamageCallback(std::function<void(const QRegion &)> cb) {damageCallback_=std::move(cb);}
     void setPreviewCallback(std::function<void()> cb){previewChanged_=std::move(cb);}
     int previewFontSize()const{return fontSize_;}
-    bool paintPreview(QPainter &painter,const QRect &target,std::vector<MytermCell> &scratch,QString &text,const std::shared_ptr<const FontSet>&font) {
+    bool paintPreview(QPainter &painter,const QRect &target,std::vector<MytermCell> &scratch,GraphemeViewport &graphemes,QString &text,const std::shared_ptr<const FontSet>&font) {
         if(retired_ || !session_ || target.isEmpty())return false;
         MytermSnapshot meta{};
-        size_t n=myterm_snapshot(session_.get(),scratch.data(),scratch.size(),&meta);
+        size_t n=myterm_snapshot_graphemes(session_.get(),scratch.data(),scratch.size(),&meta,&graphemes.store);
         if(n>size_t(maxCols)*maxRows || !n)return false;
-        if(n>scratch.size()){scratch.resize(n);n=myterm_snapshot(session_.get(),scratch.data(),scratch.size(),&meta);}
+        if(n>scratch.size()){scratch.resize(n);n=myterm_snapshot_graphemes(session_.get(),scratch.data(),scratch.size(),&meta,&graphemes.store);}
         // Hidden groups never retain an extra Ghostty render state or font set
         // merely because they were previewed. The scratch vector is shared.
         struct Release {MytermSession *session;bool hidden;~Release(){if(hidden)myterm_release_render_cache(session);} } release{session_.get(),!isVisible()};
@@ -341,7 +350,7 @@ public:
             const auto *cells=scratch.data()+size_t(row)*meta.cols;
             for(uint32_t col=0;col<meta.cols;){
                 const auto &cell=cells[col];
-                if(!cell.ch || cell.ch==' ' || (cell.flags&MYTERM_SPACER)){++col;continue;}
+                if(!cell.ch || (cell.ch==' '&&!cell.combining[0]) || (cell.flags&MYTERM_SPACER)){++col;continue;}
                 const uint32_t fg=cell.fg, style=cell.flags&(MYTERM_BOLD|MYTERM_ITALIC);
                 const int x=int(col)*cw;
                 const int span=(cell.flags&MYTERM_WIDE)&&col+1<meta.cols?2:1;
@@ -351,7 +360,11 @@ public:
                 text.clear();
                 if(asciiCell(cell)){
                     do{appendCell(text,cells[col]);++col;}while(col<meta.cols&&asciiCell(cells[col])&&cells[col].fg==fg&&(cells[col].flags&(MYTERM_BOLD|MYTERM_ITALIC))==style);
-                }else{appendCell(text,cell);++col;}
+                }else{
+                    appendCell(text,cell,graphemes.store,size_t(row)*meta.cols+col);++col;
+                    painter.save();painter.setClipRect(QRect(x,int(row)*ch,span*cw,ch),Qt::IntersectClip);
+                    painter.drawText(QPointF(x,int(row)*ch+font->baseline),text);painter.restore();continue;
+                }
                 painter.drawText(QPointF(x,int(row)*ch+font->baseline),text);
             }
         }
@@ -551,6 +564,48 @@ public:
     }
     // A deterministic raster oracle uses the same paintContents/visitImage
     // entry points as the widget, with no readback or counters in normal use.
+    bool verifyGraphemeOverflow() {
+        const auto full=QStringLiteral("a\u0301\u0327\u0308");
+        const auto prefix=QStringLiteral("a\u0301\u0327");
+        // Real PTY/terminal/parser, not a synthetic cell. Clear command
+        // echo before placing the two clusters at identical columns.
+        const QByteArray cmd="printf '\\033[2J\\033[H\\033[?25l"+full.toUtf8()+"|LONG\\r\\n"
+            +prefix.toUtf8()+"|SHORT\\r\\n'\n";
+        if(!sendInput(cmd))return false;
+        QElapsedTimer wait;wait.start();
+        while(wait.elapsed()<1800 && !visibleText().contains(prefix+"|SHORT")){
+            QCoreApplication::processEvents();QThread::msleep(5);refresh(false);
+        }
+        if(!visibleText().contains(full+"|LONG") || !visibleText().contains(prefix+"|SHORT") ||
+            cells_.empty() || !(cells_[0].flags&MYTERM_GRAPHEME_OVERFLOW))return false;
+        QString actual;appendCell(actual,cells_[0],graphemes_.store,0);
+        if(actual!=full)return false;
+        // A separate overview scratch has the same complete cluster and
+        // does not mutate the live store. Render both via production painter.
+        std::vector<MytermCell> previewCells;
+        GraphemeViewport previewStore;QString previewText;
+        const QSize rasterSize(int(meta_.cols)*cellWidth_,int(meta_.rows)*cellHeight_);
+        if(rasterSize.isEmpty())return false;
+        QImage preview(rasterSize,QImage::Format_RGB32);preview.fill(Qt::black);
+        {QPainter p(&preview);if(!paintPreview(p,QRect(QPoint(),rasterSize),previewCells,previewStore,previewText,fontSet_))return false;}
+        actual.clear();appendCell(actual,previewCells[0],previewStore.store,0);
+        if(actual!=full)return false;
+        const QRect cellBox(margin,margin,cellWidth_,cellHeight_);
+        QImage original(size(),QImage::Format_RGB32),truncated(size(),QImage::Format_RGB32);
+        original.fill(Qt::black);truncated.fill(Qt::black);
+        {QPainter p(&original);paintContents(p,QRegion(rect()));}
+        const auto saved=cells_[0];cells_[0].flags&=~MYTERM_GRAPHEME_OVERFLOW;
+        {QPainter p(&truncated);paintContents(p,QRegion(rect()));}
+        cells_[0]=saved;
+        const auto fullInk=original.copy(cellBox),prefixInk=truncated.copy(cellBox);
+        // Font engines are allowed to produce identical ink for a mark with
+        // no supported glyph. Explicitly distinguish this from pixel proof.
+        const bool distinct=fullInk!=prefixInk;
+        if(distinct && preview.copy(QRect(0,0,cellWidth_,cellHeight_))==prefixInk)return false;
+        fprintf(stderr,"Full Grapheme visible/preview UTF-16 PASS; combining raster %s\n",
+                distinct?"different from truncated prefix PASS":"indistinguishable with current font (text parity PASS)");
+        return sendInput("printf '\\033[?25h'\n");
+    }
     bool verifyBrailleGrid() {
         const auto savedMeta=meta_;auto savedCells=std::move(cells_);
         const auto savedSelection=selection_;const auto savedBg=defaultBg_;
@@ -821,11 +876,11 @@ public:
         const qreal bw=meta_.cols*font->cellWidth,bh=meta_.rows*font->cellHeight;
         const QRect target(3,5,qRound(bw*.73),qRound(bh*.73));
         const qreal scale=std::min(target.width()/bw,target.height()/bh);
-        std::vector<MytermCell> scratch;QString text;
+        std::vector<MytermCell> scratch;GraphemeViewport graphemes;QString text;
         for(qreal dpr:{1.25,1.5,2.}) {
             QImage image(QSize(qCeil((target.right()+3)*dpr),qCeil((target.bottom()+3)*dpr)),QImage::Format_ARGB32_Premultiplied);
             image.setDevicePixelRatio(dpr);image.fill(Qt::magenta);
-            {QPainter p(&image);if(!paintPreview(p,target,scratch,text,font))return false;}
+            {QPainter p(&image);if(!paintPreview(p,target,scratch,graphemes,text,font))return false;}
             const qreal x=target.x()+(target.width()-bw*scale)/2,y=target.y()+(target.height()-bh*scale)/2;
             const int l=qRound(x*dpr),rr=qRound((x+20*font->cellWidth*scale)*dpr),t=qRound(y*dpr),b=qRound((y+2*font->cellHeight*scale)*dpr);
             for(int yy=t;yy<b;++yy)for(int xx=l;xx<rr;++xx)if(image.pixelColor(xx,yy)!=Qt::white) {
@@ -1010,7 +1065,7 @@ public:
             for (uint32_t col = 0; col < meta_.cols; ++col) {
                 auto &cell = cells_[static_cast<size_t>(row) * meta_.cols + col];
                 if (cell.flags & MYTERM_SPACER) continue;
-                appendCell(result, cell);
+                appendCell(result, cell,graphemes_.store,size_t(row)*meta_.cols+col);
             }
             result.append(QLatin1Char('\n'));
         }
@@ -1196,7 +1251,7 @@ protected:
             for (uint32_t col = first; col < last;) {
                 const size_t index = rowStart + col;
                 const MytermCell &cell = cells_[index];
-                if (cell.flags & MYTERM_SPACER || cell.ch == 0 || cell.ch == ' ') {
+                if (cell.flags & MYTERM_SPACER || cell.ch == 0 || (cell.ch == ' '&&!cell.combining[0])) {
                     if ((cell.flags & (MYTERM_UNDERLINE | MYTERM_STRIKE)) && !(cell.flags & MYTERM_SPACER))
                         drawDecorations(painter, cell.flags, effectiveFg(index),
                                         margin + static_cast<int>(col) * cellWidth_, y, cellWidth_);
@@ -1231,7 +1286,7 @@ protected:
                                     static_cast<int>(col - start) * cellWidth_);
                 } else {
                     glyph_.clear();
-                    appendCell(glyph_, cell);
+                    appendCell(glyph_, cell,graphemes_.store,index);
                     painter.save();
                     painter.setClipRect(QRect(x, y, span * cellWidth_, cellHeight_), Qt::IntersectClip);
                     painter.drawText(QPointF(x, y + baseline_), glyph_);
@@ -1302,6 +1357,7 @@ protected:
         QWidget::hideEvent(event);
         // Hidden tabs retain only the Rust model, not a duplicate visual grid.
         std::vector<MytermCell>().swap(cells_);
+        graphemes_.reset();
         meta_ = {};
         clearSelection();
         fontSet_.reset();
@@ -1557,13 +1613,13 @@ private:
         const auto previous=meta_;
         MytermImageDamage graphics{};
         const auto previousImage=imageRevision_;
-        const auto snapshot=[&](bool force){return myterm_snapshot_update_image_damage(session_.get(),cells_.data(),cells_.size(),&current,
-            force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&graphics);};
+        const auto snapshot=[&](bool force){return myterm_snapshot_update_graphemes(session_.get(),cells_.data(),cells_.size(),&current,
+            force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&graphics,&graphemes_.store);};
         size_t required=snapshot(cells_.empty());
         if(required>static_cast<size_t>(maxCols)*maxRows)return;
         if(required>cells_.size()){
             cells_.resize(required);required=snapshot(true);
-            if(required>cells_.size()){cells_.clear();return;}
+            if(required>cells_.size()){cells_.clear();graphemes_.reset();return;}
         }
         if(!required || required!=size_t(current.cols)*current.rows)return;
         const bool geometry=current.cols!=previous.cols||current.rows!=previous.rows;
@@ -1614,20 +1670,28 @@ private:
         if(repaint)schedulePaint(damage);
     }
 
-    static void appendCell(QString &target, const MytermCell &cell) {
+    static void appendCell(QString &target, const MytermCell &cell,const MytermGraphemes *store=nullptr,size_t index=0) {
         // No temporary QString per cell, including UTF-16 surrogate pairs.
         const auto appendScalar=[&target](uint32_t cp) {
-            if(cp<=0xffff)target.append(QChar(ushort(cp)));
-            else if(cp<=0x10ffff){target.append(QChar::highSurrogate(cp));target.append(QChar::lowSurrogate(cp));}
+            if(cp<=0xffff&&(cp<0xd800||cp>0xdfff))target.append(QChar(ushort(cp)));
+            else if(cp>=0x10000&&cp<=0x10ffff){target.append(QChar::highSurrogate(cp));target.append(QChar::lowSurrogate(cp));}
             else target.append(QChar::ReplacementCharacter);
         };
-        appendScalar(cell.ch?cell.ch:' ');
-        for(auto cp:cell.combining)if(cp)appendScalar(cp);
+        if(cell.flags&MYTERM_GRAPHEME_OVERFLOW){
+            size_t n=0;const auto *suffix=myterm_graphemes_suffix(store,index,&n);
+            if(!suffix||!n){appendScalar(0xfffd);return;}
+            appendScalar(cell.ch?cell.ch:' ');
+            for(auto cp:cell.combining)if(cp)appendScalar(cp);
+            for(size_t i=0;i<n;++i)appendScalar(suffix[i]);
+        }else{
+            appendScalar(cell.ch?cell.ch:' ');
+            for(auto cp:cell.combining)if(cp)appendScalar(cp);
+        }
     }
 
     static bool asciiCell(const MytermCell &cell) {
         return cell.ch >= ' ' && cell.ch <= '~' && !cell.combining[0]
-            && !(cell.flags & (MYTERM_WIDE | MYTERM_SPACER));
+            && !(cell.flags & (MYTERM_WIDE | MYTERM_SPACER | MYTERM_GRAPHEME_OVERFLOW));
     }
 
     std::pair<size_t, size_t> selectionRange() const {
@@ -1718,8 +1782,11 @@ private:
                 painter.setPen(rgb(cell.bg));
                 painter.setFont(fontSet_->styles[(cell.flags & MYTERM_BOLD ? 1 : 0) | (cell.flags & MYTERM_ITALIC ? 2 : 0)]);
                 QString glyph;
-                appendCell(glyph, cell);
-                painter.drawText(QPointF(box.x(), box.y() + baseline_), glyph);
+                appendCell(glyph, cell,graphemes_.store,index);
+                if(cell.flags&MYTERM_GRAPHEME_OVERFLOW){
+                    painter.save();painter.setClipRect(box,Qt::IntersectClip);
+                    painter.drawText(QPointF(box.x(), box.y() + baseline_),glyph);painter.restore();
+                }else painter.drawText(QPointF(box.x(), box.y() + baseline_), glyph);
             }
         }
     }
@@ -1807,6 +1874,7 @@ private:
     QString run_, glyph_;
     MytermSnapshot meta_{};
     std::vector<MytermCell> cells_;
+    GraphemeViewport graphemes_;
     std::unique_ptr<MytermPaneUi,decltype(&myterm_pane_ui_free)> paneUi_{myterm_pane_ui_new(),myterm_pane_ui_free};
     MytermSelection selection_{};
     QBasicTimer selectionScrollTimer_;
@@ -1867,7 +1935,7 @@ public:
     void release() {
         refresh_.stop();entries_.clear();cards_.clear();pending_=QRegion();fonts_.clear();
         // No screenshot cache; release the shared scratch when not in overview.
-        std::vector<MytermCell>().swap(scratch_);QString().swap(text_);
+        std::vector<MytermCell>().swap(scratch_);graphemes_.reset();QString().swap(text_);
     }
 protected:
     void resizeEvent(QResizeEvent*)override{pending_=QRegion();layoutCards();}
@@ -1896,7 +1964,7 @@ protected:
                 const int size=entries_[i].view->previewFontSize();
                 auto &font=fonts_[size];
                 if(!font)font=sharedFonts(size,this);
-                if(entries_[i].view->paintPreview(painter,preview,scratch_,text_,font))++renderedTiles_;
+                if(entries_[i].view->paintPreview(painter,preview,scratch_,graphemes_,text_,font))++renderedTiles_;
             }
             painter.setPen(selected?Qt::white:QColor(185,185,190));
             painter.setFont(QApplication::font());
@@ -1957,7 +2025,7 @@ private:
         for(size_t i=0;i<count;++i){const auto &r=cardGeometry_[i];cards_.append(QRect(r.x,r.y,r.w,r.h));}
     }
     std::array<MytermUiRect,MYTERM_UI_PANE_LIMIT> cardGeometry_{};
-    QList<Entry> entries_;QList<QRect> cards_;std::vector<MytermCell> scratch_;QString text_;
+    QList<Entry> entries_;QList<QRect> cards_;std::vector<MytermCell> scratch_;GraphemeViewport graphemes_;QString text_;
     static constexpr int toolbar=28,footer=24;
     int selected_=0,hovered_=-1,columns_=1,renderedTiles_=0;bool addHovered_=false;QTimer refresh_;
     QRegion pending_;QHash<int,std::shared_ptr<const FontSet>> fonts_;
@@ -2549,7 +2617,7 @@ int main(int argc, char **argv) {
     TestNotificationSink sink;
     if(damageTesting) {
         auto *view=window.activeView();if(!view||!view->ready())return 1;
-        return view->verifyBrailleGrid()&&view->verifyBlockGrid()&&view->verifyBlockPreview()&&view->verifyDamagePainting()&&view->verifyStaticImageDamage()?0:1;
+        return view->verifyBrailleGrid()&&view->verifyBlockGrid()&&view->verifyBlockPreview()&&view->verifyDamagePainting()&&view->verifyGraphemeOverflow()&&view->verifyStaticImageDamage()?0:1;
     }
     if(notificationTesting) {
         auto bus=QDBusConnection::sessionBus();

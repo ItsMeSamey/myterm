@@ -7,12 +7,14 @@
 extern "C" {
 #endif
 typedef struct MytermSession MytermSession;
+typedef struct MytermGraphemes MytermGraphemes;
 enum {
  MYTERM_BOLD = 1u << 0, MYTERM_ITALIC = 1u << 1,
  MYTERM_UNDERLINE = 1u << 2, MYTERM_STRIKE = 1u << 3,
  MYTERM_WIDE = 1u << 4, MYTERM_SPACER = 1u << 5,
  MYTERM_DIM = 1u << 6, MYTERM_DEFAULT_BG = 1u << 7,
- MYTERM_WRAPPED_ROW = 1u << 8 /* only on last cell of a soft-wrapped row */
+ MYTERM_WRAPPED_ROW = 1u << 8, /* only on last cell of a soft-wrapped row */
+ MYTERM_GRAPHEME_OVERFLOW = 1u << 9 /* suffix in corresponding sparse store */
 };
 enum {
  MYTERM_APP_CURSOR = 1u << 0, MYTERM_APP_KEYPAD = 1u << 1,
@@ -281,6 +283,14 @@ size_t myterm_snapshot_update(MytermSession*,MytermCell*,size_t,MytermSnapshot*,
 size_t myterm_snapshot_update_spans(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t previous_cols,uint32_t previous_rows,uint64_t *damage,MytermDamageSpan *spans);
 size_t myterm_snapshot_update_spans_images(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t,uint32_t,uint64_t*,MytermDamageSpan*,uint64_t,uint64_t*);
 size_t myterm_snapshot_update_image_damage(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t,uint32_t,uint64_t*,MytermDamageSpan*,uint64_t,MytermImageDamage*);
+/* A store belongs to one persistent viewport; start with NULL. It is
+ * allocated only when a cluster exceeds the inline cell and freed when empty.
+ * Suffix pointers are borrowed until the next update/free. Preview uses its
+ * own store; never share it with the live incremental cell buffer. */
+size_t myterm_snapshot_graphemes(MytermSession*,MytermCell*,size_t,MytermSnapshot*,MytermGraphemes**);
+size_t myterm_snapshot_update_graphemes(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t,uint32_t,uint64_t*,MytermDamageSpan*,uint64_t,MytermImageDamage*,MytermGraphemes**);
+const uint32_t *myterm_graphemes_suffix(const MytermGraphemes*,size_t index,size_t *len);
+void myterm_graphemes_free(MytermGraphemes*);
 void myterm_release_render_cache(MytermSession*);
 size_t myterm_visit_images(MytermSession*,uint32_t,MytermImageFn,void*);
 int myterm_visit_images_at(MytermSession*, uint32_t, uint64_t, void (*)(void*,const MytermImage*), void*);

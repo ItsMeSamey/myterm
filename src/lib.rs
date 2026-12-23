@@ -1,6 +1,8 @@
 //! Small Linux PTY/event-loop frontend around libghostty-vt's renderer-independent grid.
 //! Qt sees only the current viewport and owns its own reusable paint buffer.
 mod ghostty;
+mod grapheme_view;
+pub use grapheme_view::MytermGraphemes;
 #[allow(
     non_upper_case_globals,
     non_camel_case_types,
@@ -903,6 +905,38 @@ pub unsafe extern "C" fn myterm_snapshot_update_image_damage(
     let force=previous_cols!=size.cols||previous_rows!=size.rows;
     let mut revision=0u64;
     let needed=unsafe{b.snapshot_detail_images(cells,capacity,meta,damage,spans,force,previous_image,&mut revision)};
+    if !image.is_null(){
+        let d=if capacity<needed||cells.is_null()||force{MytermImageDamage{revision,previous:previous_image,kind:2,..Default::default()}}
+            else{b.image_damage(previous_image,revision)};
+        unsafe{image.write(d);}
+    }
+    needed
+}
+/// Full preview snapshot with a separate sparse overflow store.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_snapshot_graphemes(
+    session:*mut MytermSession,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
+    store:*mut *mut MytermGraphemes,
+)->usize{
+    let Some(s)=(unsafe{session.as_ref()})else{return 0;};
+    let mut b=mutex(&s.terminal);
+    unsafe{grapheme_view::with_store(store,|store| b.snapshot_detail_graphemes(
+        cells,capacity,meta,std::ptr::null_mut(),std::ptr::null_mut(),true,0,std::ptr::null_mut(),store))}
+}
+/// Incremental visible snapshot; store and cell buffer belong to one viewport.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_snapshot_update_graphemes(
+    session:*mut MytermSession,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
+    previous_cols:u32,previous_rows:u32,damage:*mut u64,spans:*mut MytermDamageSpan,
+    previous_image:u64,image:*mut MytermImageDamage,store:*mut *mut MytermGraphemes
+)->usize{
+    let Some(s)=(unsafe{session.as_ref()})else{return 0;};
+    let mut b=mutex(&s.terminal);
+    let size=b.viewport_size();
+    let force=previous_cols!=size.cols||previous_rows!=size.rows;
+    let mut revision=0u64;
+    let needed=unsafe{grapheme_view::with_store(store,|store| b.snapshot_detail_graphemes(
+        cells,capacity,meta,damage,spans,force,previous_image,&mut revision,store))};
     if !image.is_null(){
         let d=if capacity<needed||cells.is_null()||force{MytermImageDamage{revision,previous:previous_image,kind:2,..Default::default()}}
             else{b.image_damage(previous_image,revision)};
