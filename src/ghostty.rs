@@ -216,6 +216,43 @@ unsafe extern "C" fn bell_notice(_: GhosttyTerminal, data: *mut c_void) {
     });
     s.ready.signal();
 }
+/// OSC 52/Kitty text clipboard writes are accepted into a latest-value
+/// mailbox per destination. The synchronous borrowed callback never calls Qt
+/// or waits on the GUI while the terminal mutex is held. Reads stay denied
+/// by leaving the read callback unregistered.
+unsafe extern "C" fn clipboard_write(
+    _:GhosttyTerminal,data:*mut c_void,request:*const GhosttyClipboardWrite
+){
+    let (Some(shared),Some(write))=(unsafe{data.cast::<Shared>().as_ref()},unsafe{request.as_ref()})else{return;};
+    let result=(||{
+        let i=match write.location{
+            GHOSTTY_CLIPBOARD_LOCATION_STANDARD=>0,
+            GHOSTTY_CLIPBOARD_LOCATION_SELECTION|GHOSTTY_CLIPBOARD_LOCATION_PRIMARY=>1,
+            _=>return GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED,
+        };
+        let bytes=match write.contents_len{
+            0=>Vec::new(),
+            1=>{
+                let Some(c)=(unsafe{write.contents.as_ref()})else{return GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;};
+                if c.mime.len>128||c.mime.ptr.is_null(){return GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;}
+                let mime=unsafe{std::slice::from_raw_parts(c.mime.ptr,c.mime.len)};
+                if !mime.eq_ignore_ascii_case(b"text/plain")&&!mime.eq_ignore_ascii_case(b"text/plain;charset=utf-8"){return GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED;}
+                if c.data.len>crate::CLIPBOARD_WRITE_LIMIT||c.data.len!=0&&c.data.ptr.is_null(){return GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;}
+                let text=if c.data.len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(c.data.ptr,c.data.len)}};
+                if std::str::from_utf8(text).is_err(){return GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;}
+                let mut bytes=Vec::new();
+                if bytes.try_reserve_exact(text.len()).is_err(){return GHOSTTY_CLIPBOARD_WRITE_RESULT_IO_ERROR;}
+                bytes.extend_from_slice(text);bytes
+            }
+            _=>return GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED,
+        };
+        let mut pending=mutex(&shared.clipboard);
+        pending[i]=Some(crate::PendingClipboard{serial:crate::next_clipboard_serial(),bytes});
+        drop(pending);shared.ready.signal();
+        GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+    })();
+    if let Some(reply)=write.reply{unsafe{reply(request,&GhosttyClipboardWriteReply{size:size_of::<GhosttyClipboardWriteReply>(),result,remember:false})};}
+}
 struct Render {
     state: GhosttyRenderState,
     rows: GhosttyRenderStateRowIterator,
@@ -358,6 +395,9 @@ impl Backend {
                 desktop_notice as *const () as *const c_void,
             ))?;
             checked(ghostty_terminal_set(
+                term,GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,clipboard_write as *const () as *const c_void,
+            ))?;
+            checked(ghostty_terminal_set(
                 term,
                 GHOSTTY_TERMINAL_OPT_BELL,
                 bell_notice as *const () as *const c_void,
@@ -373,6 +413,7 @@ impl Backend {
                 ptr::null(),
             ))?;
         }
+        set(term,GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,&crate::CLIPBOARD_WRITE_LIMIT)?;
         set(term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &false)?;
         set(
             term,
@@ -1571,6 +1612,26 @@ mod tests {
         let size = Size::new(80, 25).unwrap();
         let shared = Arc::new(Shared::new(size).unwrap());
         Backend::new(size, 2000, shared).unwrap()
+    }
+    #[test]
+    fn osc52_clipboard_write_clear_invalid_and_read_privacy(){
+        let mut b=backend();
+        b.write(b"\x1b]52;c;w6");
+        assert!(mutex(&b.shared.clipboard)[0].is_none());
+        b.write(b"k=\x07");
+        assert_eq!(mutex(&b.shared.clipboard)[0].take().unwrap().bytes,"é".as_bytes());
+        // NUL is a valid text byte; payload and delimiters may split.
+        b.write(b"\x1b]52;c;YQBi\x1b");b.write(b"\\");
+        assert_eq!(mutex(&b.shared.clipboard)[0].take().unwrap().bytes,b"a\0b");
+        b.write(b"\x1b]52;p;cHJpbWFyeQ==\x07");
+        assert_eq!(mutex(&b.shared.clipboard)[1].take().unwrap().bytes,b"primary");
+        b.write(b"\x1b]52;c;a2VlcA==\x07");
+        b.write(b"\x1b]52;c;!!!!\x07");
+        assert_eq!(mutex(&b.shared.clipboard)[0].as_ref().unwrap().bytes,b"keep");
+        b.write(b"\x1b]52;c;?\x07");
+        assert_eq!(mutex(&b.shared.clipboard)[0].as_ref().unwrap().bytes,b"keep");
+        b.write(b"\x1b]52;c;\x07");
+        assert!(mutex(&b.shared.clipboard)[0].take().unwrap().bytes.is_empty());
     }
     #[test]
     fn unicode_width_default_and_application_mode_negotiation() {

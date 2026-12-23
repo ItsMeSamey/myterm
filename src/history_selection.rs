@@ -16,6 +16,9 @@ pub(super) struct Projection {
 pub(super) enum SelectOp {
     None,
     Start(u32, u32),
+    Arm(u32),
+    BeginDrag(u32),
+    CancelArm,
     Extend(u32, bool),
     Clear,
 }
@@ -151,6 +154,7 @@ struct Presented {
 #[derive(Default)]
 pub(super) struct HistorySelection {
     range: Option<Range>,
+    armed: Option<(Pin,GhosttyTerminalScreen)>,
     presented: Option<Presented>,
     expired: bool,
 }
@@ -192,11 +196,13 @@ unsafe extern "C" fn append_copy(user: *mut c_void, data: *const u8, len: usize)
 impl HistorySelection {
     pub fn clear(&mut self) {
         self.range = None;
+        self.armed = None;
         self.presented = None;
         self.expired = false;
     }
     fn expire(&mut self) {
         self.range = None;
+        self.armed = None;
         self.presented = None;
         self.expired = true;
     }
@@ -209,11 +215,11 @@ impl HistorySelection {
         }
         self.range.is_some()
     }
-    // Only a selection owns a presented-top pin. This follows the
+    // Only an active drag or selection owns a presented-top pin. This follows the
     // previously displayed rows through concurrent PTY scroll, without
     // allocating or tracking anything on ordinary unselected frames.
     pub fn note_presented(&mut self, t: GhosttyTerminal, cols: u32, rows: u32, generation: u64) {
-        if !self.exists(t) {
+        if !self.exists(t) && !self.armed.as_ref().is_some_and(|(pin,key)|pin.valid()&&screen(t)==Some(*key)) {
             return;
         }
         let Some(key) = screen(t) else {
@@ -253,7 +259,7 @@ impl HistorySelection {
         cols: u32,
         rows: u32,
     ) -> Option<Coord> {
-        if !self.exists(t) {
+        if !self.exists(t) && !self.armed.as_ref().is_some_and(|(pin,key)|pin.valid()&&screen(t)==Some(*key)) {
             return None;
         }
         let p = self.presented.as_ref()?;
@@ -337,6 +343,29 @@ impl HistorySelection {
                 self.clear();
                 return true;
             }
+            SelectOp::CancelArm=>{
+                self.armed=None;
+                if self.range.is_none(){self.presented=None;}
+                return true;
+            }
+            SelectOp::Arm(i)=>{
+                let Some((p,_))=Self::target(t,i,cols,rows,top) else{return false;};
+                let Some(key)=screen(t) else{return false;};
+                // Press clears any prior highlight, but tracks its original
+                // grid cell without publishing a selection or clipboard data.
+                self.clear();
+                let Some(pin)=Pin::new(t,p) else{return false;};
+                self.armed=Some((pin,key));
+            }
+            SelectOp::BeginDrag(i)=>{
+                let Some((anchor,key))=self.armed.take() else{self.presented=None;return false;};
+                let Some((p,_))=Self::target(t,i,cols,rows,top) else{self.presented=None;return false;};
+                if screen(t)!=Some(key)||!anchor.valid(){self.presented=None;return false;}
+                let Some(a)=anchor.get() else{self.presented=None;return false;};
+                let Some(end)=Pin::new(t,p) else{self.presented=None;return false;};
+                self.range=Some(Range{first:anchor,last:None,end,reverse:p<a,mode:0,screen:key});
+                self.expired=false;
+            }
             SelectOp::Start(i, mode) => {
                 let Some((p, r)) = Self::target(t, i, cols, rows, top) else {
                     return false;
@@ -359,6 +388,7 @@ impl HistorySelection {
                 let Some(end) = Pin::new(t, b) else {
                     return false;
                 };
+                self.armed=None;
                 self.range = Some(Range {
                     first,
                     last,
@@ -569,6 +599,21 @@ mod tests {
         fn drop(&mut self) {
             unsafe { ghostty_terminal_free(self.0) }
         }
+    }
+    #[test]
+    fn armed_click_hidden_then_drag_tracks_history(){
+        let t=Terminal::new(8,3);
+        for row in 0..12{if row!=0{t.write("\r\n");}t.write(&format!("row{row:02}"));}
+        let mut s=HistorySelection::default();
+        assert!(s.apply(t.0,SelectOp::Arm(4),8,3));
+        assert_eq!(s.projection(t.0,8,3),Projection::default());assert_eq!(s.copy(t.0),Err(0));
+        s.note_presented(t.0,8,3,1);
+        assert!(s.apply(t.0,SelectOp::CancelArm,8,3));
+        assert!(s.armed.is_none()&&s.presented.is_none());
+        assert!(s.apply(t.0,SelectOp::Arm(4),8,3));
+        t.scroll(5);
+        assert!(s.apply(t.0,SelectOp::BeginDrag(0),8,3));
+        assert_eq!(s.copy(t.0).unwrap(),b"row05\nrow06\nrow07\nrow08\nrow09");
     }
     #[test]
     fn cross_scroll_selection_survives_offscreen_and_copies() {

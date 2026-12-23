@@ -77,6 +77,13 @@ constexpr int maxPasteBytes = 64 * 1024;
 constexpr QRgb background = 0xff000000;
 
 
+std::array<uint64_t,2> clipboardSerial{};
+void setClipboardText(QClipboard::Mode mode,QString text,uint64_t serial){
+    const size_t slot=mode==QClipboard::Selection?1:0;
+    if(serial<=clipboardSerial[slot])return;
+    clipboardSerial[slot]=serial;
+    QApplication::clipboard()->setText(std::move(text),mode);
+}
 QColor rgb(uint32_t value) { return QColor::fromRgb(value & 0xffffffu); }
 struct SessionDeleter {
     void operator()(MytermSession *session) const { myterm_free(session); }
@@ -265,7 +272,7 @@ public:
                 // Drain the edge even for hidden panes. Hidden panes retain the
                 // terminal model/PTY, but allocate no UI grid.
                 myterm_drain(session_.get());
-                dispatchNotices();
+                dispatchNotices();dispatchClipboard();
                 snapshotDirty_=true;
                 if(visualSuspended_)return;
                 if(isVisible()){
@@ -322,6 +329,15 @@ public:
             QDBusMessage message=QDBusMessage::createMethodCall("org.freedesktop.Notifications","/org/freedesktop/Notifications","org.freedesktop.Notifications","Notify");
             message.setArguments({QString("MyTerm"),QVariant::fromValue(quint32(0)),QString("myterm"),title.toHtmlEscaped(),body.toHtmlEscaped(),QStringList{},QVariantMap{{"desktop-entry",QString("myterm")}},int(-1)});
             QDBusConnection::sessionBus().asyncCall(message);
+        }
+    }
+    void dispatchClipboard(){
+        if(retired_||!session_)return;
+        uint32_t location;uint64_t serial;MytermOwnedBytes bytes{};
+        for(int i=0;i<2&&myterm_pane_take_clipboard(session_.get(),&location,&serial,&bytes);++i){
+            const auto mode=location&&QApplication::clipboard()->supportsSelection()?QClipboard::Selection:QClipboard::Clipboard;
+            const QString text=bytes.len?QString::fromUtf8(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len)):QString();
+            myterm_ui_bytes_free(bytes);setClipboardText(mode,text,serial);
         }
     }
     void setDamageCallback(std::function<void(const QRegion &)> cb) {damageCallback_=std::move(cb);}
@@ -524,7 +540,9 @@ public:
         mouse(QEvent::MouseMove,5,1,Qt::NoButton,Qt::LeftButton);
         mouse(QEvent::MouseButtonRelease,5,1,Qt::LeftButton,Qt::NoButton);
         if(!selection_.active || selectionRange().second-selectionRange().first!=4){fprintf(stderr,"mouse local selection: active=%d span=%zu\n",int(selection_.active),selectionRange().second-selectionRange().first);return false;}
-        clearSelection();
+        mouse(QEvent::MouseButtonPress,2,2,Qt::LeftButton,Qt::LeftButton);seq(0,2,2);
+        if(selection_.active){fprintf(stderr,"app press did not clear local selection\n");return false;}
+        mouse(QEvent::MouseButtonRelease,2,2,Qt::LeftButton,Qt::NoButton);seq(0,2,2,true);
         // Ctrl scroll is application input, not an in-terminal font change;
         // horizontal scroll is also passed through the negotiated encoder.
         const auto at=point(4,4);int original=fontSize_;
@@ -551,6 +569,12 @@ public:
             const auto point=[this](size_t index){return QPointF((index%meta_.cols)*cellWidth_+cellWidth_/2,(index/meta_.cols)*cellHeight_+cellHeight_/2);};
             const auto a=point(start),b=point(start+n-1);
             QMouseEvent press(QEvent::MouseButtonPress,a,mapToGlobal(a.toPoint()),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&press);
+            if(selection_.active)return false;
+            QMouseEvent clickRelease(QEvent::MouseButtonRelease,a,mapToGlobal(a.toPoint()),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&clickRelease);
+            MytermOwnedBytes clickBytes{};const auto clickStatus=myterm_pane_copy(session_.get(),&clickBytes);myterm_ui_bytes_free(clickBytes);
+            if(selection_.active||clickStatus!=0)return false;
             QApplication::sendEvent(this,&press);
             QMouseEvent move(QEvent::MouseMove,b,mapToGlobal(b.toPoint()),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
             QApplication::sendEvent(this,&move);
@@ -1278,7 +1302,7 @@ public:
         syncPending();
         MytermOwnedBytes bytes{};
         const auto status=myterm_pane_copy(session_.get(),&bytes);
-        if(status==1&&bytes.len)QApplication::clipboard()->setText(QString::fromUtf8(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len)));
+        if(status==1&&bytes.len)setClipboardText(QClipboard::Clipboard,QString::fromUtf8(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len)),myterm_clipboard_serial());
         else if(status>=2){
             const QString error=status==2?QStringLiteral("Selected history is no longer retained"):status==3?QStringLiteral("Selection exceeds the 16 MiB clipboard limit"):QStringLiteral("Unable to copy selection");
             QApplication::beep();QToolTip::showText(mapToGlobal(QPoint(margin,margin)),error,this);
