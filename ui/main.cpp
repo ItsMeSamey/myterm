@@ -2,6 +2,7 @@
 #include "myterm_ui.h"
 #include "keys.hpp"
 #include "wayland_trim.hpp"
+#include "page_stack.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -282,7 +283,7 @@ public:
     }
 
     QSize sizeHint() const override { return {80 * cellWidth_ + 2 * margin, 24 * cellHeight_ + 2 * margin}; }
-    QSize minimumSizeHint() const override { return {2 * cellWidth_ + 2 * margin, cellHeight_ + 2 * margin}; }
+    QSize minimumSizeHint() const override { return terminalPaneMinimumHint(); }
 
     // Logical lifetime ends synchronously when the Rust model removes the
     // pane. QObject/session destruction is deferred until the current event
@@ -2116,15 +2117,15 @@ public:
         choose_=std::move(choose);close_=std::move(close);remove_=std::move(remove);add_=std::move(add);cycle_=std::move(cycle);damage_=std::move(paint);
     }
     void setEntries(QList<Entry> entries,int selected){
-        for(auto &v:liveVisible_)if(v)v->setLivePreview(false);
-        liveVisible_.clear();
         entries_=std::move(entries);selected_=selected;hovered_=-1;addHovered_=false;
         previewDirty_.assign(size_t(entries_.size()),false);
         index_.clear();for(int i=0;i<entries_.size();++i)if(entries_[i].view)index_.insert(entries_[i].view->paneId(),i);
         for(auto it=frozen_.begin();it!=frozen_.end();){
             const auto i=index_.value(it->first,-1);
-            if(i>=0&&!entries_[i].live)++it;else it=frozen_.erase(it);
+            if(i>=0&&!entries_[i].live)++it;else {if(it->second)frozenBytes_-=charge(*it->second);it=frozen_.erase(it);}
         }
+        if(frozen_.bucket_count()>256&&frozen_.size()<frozen_.bucket_count()/4)frozen_.rehash(frozen_.size());
+        if(index_.capacity()>256&&index_.size()<index_.capacity()/4)index_.squeeze();trimVector(previewDirty_);
         layoutCards();if(isVisible())ensureVisible(selected_);if(!visualSuspended_)update();
     }
     void projectSelection(int index){setSelected(index);}
@@ -2162,7 +2163,9 @@ public:
         const auto it=frozen_.find(e.view->paneId());return it!=frozen_.end()&&it->second&&it->second->meta.has_images;
     }
     size_t frozenCells()const{size_t n=0;for(const auto&item:frozen_)if(item.second)n+=item.second->cells.size();return n;}
-    size_t frozenBytes()const{size_t n=0;for(const auto&item:frozen_)if(item.second)n+=item.second->cells.size()*sizeof(MytermCell)+item.second->rowOffsets.size()*sizeof(uint32_t)+myterm_graphemes_bytes(item.second->graphemes.store);return n;}
+    static size_t charge(const FrozenPreview &f){return f.cells.size()*sizeof(MytermCell)+f.rowOffsets.size()*sizeof(uint32_t)+myterm_graphemes_bytes(f.graphemes.store);}
+    size_t frozenBytes()const{return frozenBytes_;}
+    bool releasedGeometry()const{return entries_.capacity()==0&&cards_.capacity()==0&&groupCards_.capacity()==0&&modelGeometry_.capacity()==0&&cardGeometry_.capacity()==0&&groupGeometry_.capacity()==0&&groupFirst_.capacity()==0&&previewDirty_.capacity()==0&&frozen_.empty()&&frozenBytes_==0;}
     bool snapshotText(int i,QStringView marker)const{
         const auto e=entries_.value(i);if(!e.view)return false;
         auto it=frozen_.find(e.view->paneId());if(it==frozen_.end()||!it->second)return false;
@@ -2180,7 +2183,7 @@ public:
         if(visualSuspended_||!isVisible())return;
         const int i=index_.value(view->paneId(),-1);
         if(i>=0&&entries_[i].live&&viewport().intersects(cardRect(i))&&!previewDirty_[size_t(i)]){
-            previewDirty_[size_t(i)]=true;damage(QRegion(previewRect(i)));
+            previewDirty_[size_t(i)]=true;damage(QRegion(previewRect(i)).intersected(viewport()));
         }
     }
     bool verifyPartialPaint() {
@@ -2196,7 +2199,8 @@ public:
     void cycle(int delta){if(cycle_)cycle_(delta);}
     void release() {
         for(const auto&e:entries_)if(e.view)e.view->setLivePreview(false);
-        entries_.clear();cards_.clear();groupCards_.clear();liveVisible_.clear();index_.clear();scroll_->setRange(0,0);scroll_->hide();std::fill(previewDirty_.begin(),previewDirty_.end(),false);fonts_.clear();frozen_.clear();
+        QList<Entry>().swap(entries_);QList<QRect>().swap(cards_);QList<QRect>().swap(groupCards_);QList<QPointer<TerminalView>>().swap(liveVisible_);QHash<uint32_t,int>().swap(index_);scroll_->setRange(0,0);scroll_->hide();std::fill(previewDirty_.begin(),previewDirty_.end(),false);fonts_.clear();std::unordered_map<uint32_t,std::unique_ptr<FrozenPreview>>().swap(frozen_);frozenBytes_=0;
+        std::vector<MytermUiEntry>().swap(modelGeometry_);std::vector<MytermUiRect>().swap(cardGeometry_);std::vector<MytermUiRect>().swap(groupGeometry_);std::vector<int>().swap(groupFirst_);std::vector<bool>().swap(previewDirty_);
         // No screenshot/texture cache; transient cells release on overview close.
         std::vector<MytermCell>().swap(scratch_);graphemes_.reset();QString().swap(text_);
     }
@@ -2224,28 +2228,29 @@ protected:
             painter.setPen(addHovered_?pal.highlightedText().color():pal.buttonText().color());
             painter.drawText(addRect(),Qt::AlignCenter,QStringLiteral("+  New tab"));
         }
-        painter.setClipRect(viewport(),Qt::IntersectClip);
+        const QRegion visibleDamage=event->region().intersected(viewport());if(visibleDamage.isEmpty())return;
+        painter.setClipRegion(visibleDamage,Qt::IntersectClip);
         const int offset=scroll_->value();
         const auto start=std::lower_bound(groupCards_.cbegin(),groupCards_.cend(),offset,[](const QRect&r,int y){return r.bottom()<y;});
         for(int g=int(start-groupCards_.cbegin());g<groupCards_.size()&&groupCards_[g].top()<offset+viewportHeight();++g){
             const auto group=groupCards_[g].translated(0,toolbar-offset);const QRect title(group.x(),group.y(),group.width(),std::min(header,group.height()));
-            if(!event->region().intersects(title))continue;
+            if(!visibleDamage.intersects(title))continue;
             const auto it=entries_.cbegin()+groupFirst_[size_t(g)];
             painter.setPen(pal.windowText().color());
             painter.drawText(title.adjusted(2,0,-2,0),Qt::AlignVCenter|Qt::AlignLeft,
                 painter.fontMetrics().elidedText(it->title,Qt::ElideRight,std::max(0,title.width()-4)));
         }
-        const auto [first,last]=visibleRange();
+        const auto [first,last]=visibleRange();size_t peakScratch=0;
         for(int i=first;i<last;++i){
             const QRect card=cardRect(i);
-            if(!event->region().intersects(card))continue;
+            if(!visibleDamage.intersects(card))continue;
             const bool selected=i==selected_,hovered=i==hovered_;
             const QRect preview=previewRect(i),close=closeRect(i);
             const auto border=selected?pal.highlight().color():hovered?pal.midlight().color():pal.mid().color();
             // Only paint the one-pixel border (no card padding).
             for(const QRect &r:QRegion(card).subtracted(preview))painter.fillRect(r,border);
             const QRegion content=QRegion(preview).subtracted(close);
-            if(entries_[i].view&&!preview.isEmpty()&&event->region().intersects(content)){
+            if(entries_[i].view&&!preview.isEmpty()&&visibleDamage.intersects(content)){
                 painter.fillRect(preview,Qt::black);
                 auto *view=entries_[i].view.data();const int size=view->previewFontSize();
                 auto &font=fonts_[size];if(!font)font=sharedFonts(size,this);
@@ -2255,19 +2260,24 @@ protected:
                 }else{
                     auto [found,inserted]=frozen_.try_emplace(view->paneId());auto &f=found->second;
                     if(inserted){
-                        auto fresh=std::make_unique<FrozenPreview>();const auto used=frozenBytes();
                         constexpr size_t budget=8*1024*1024;
-                        if(view->freezePreview(*fresh,scratch_,used<budget?budget-used:0))f=std::move(fresh);
+                        if(frozenBytes_<budget){
+                            auto fresh=std::make_unique<FrozenPreview>();
+                            if(view->freezePreview(*fresh,scratch_,budget-frozenBytes_)){frozenBytes_+=charge(*fresh);f=std::move(fresh);}
+                        }
                     }
                     if(f&&view->paintFrozenPreview(painter,preview,*f,scratch_,text_,font))++renderedTiles_;
+                    else if(!f){painter.setPen(Qt::white);painter.setFont(QApplication::font());painter.drawText(preview,Qt::AlignCenter,QStringLiteral("Preview paused"));++renderedTiles_;}
                 }
             }
-            if(event->region().intersects(close)){
+            if(visibleDamage.intersects(content))peakScratch=std::max(peakScratch,scratch_.size());
+            if(visibleDamage.intersects(close)){
                 painter.fillRect(close,hovered?pal.highlight():pal.button());
                 painter.setPen(hovered?pal.highlightedText().color():pal.buttonText().color());
                 painter.setFont(QApplication::font());painter.drawText(close,Qt::AlignCenter,QStringLiteral("×"));
             }
         }
+        if(visibleDamage.contains(viewport())&&peakScratch&&scratch_.capacity()>8192&&peakScratch<scratch_.capacity()/4){scratch_.resize(peakScratch);std::vector<MytermCell>(scratch_).swap(scratch_);}
     }
     void mouseMoveEvent(QMouseEvent *event)override {
         const QPoint point=event->position().toPoint();
@@ -2313,6 +2323,12 @@ protected:
         event->accept();
     }
 private:
+    template<class T>static void trimVector(std::vector<T>&v){
+        if(v.capacity()>256&&v.size()<v.capacity()/4)std::vector<T>(v).swap(v);
+    }
+    template<class T>static void trimList(QList<T>&v){
+        if(v.capacity()>256&&v.size()<v.capacity()/4)v.squeeze();
+    }
     void damage(const QRegion &r){if(!r.isEmpty()){if(damage_)damage_(r);else update(r);}}
     QRect previewRect(int i)const{return cardRect(i).adjusted(1,1,-1,-1);}
     QRegion borderRegion(int i)const{return QRegion(cardRect(i)).subtracted(previewRect(i))+closeRect(i);}
@@ -2344,14 +2360,16 @@ private:
     }
     void layoutCards(){
         cards_.clear();groupCards_.clear();const auto count=size_t(entries_.size());size_t groupCount=0;
-        modelGeometry_.resize(count);cardGeometry_.resize(count);groupGeometry_.resize(count);
+        modelGeometry_.resize(count);cardGeometry_.resize(count);
         groupFirst_.clear();
         for(size_t i=0;i<count;++i){const auto &e=entries_[qsizetype(i)];modelGeometry_[i]={e.view?e.view->paneId():0,uint32_t(e.group),uint32_t(e.pane),0};groupCount=std::max(groupCount,size_t(e.group+1));if(e.pane==0)groupFirst_.push_back(int(i));}
-        columns_=myterm_ui_group_cards(modelGeometry_.data(),count,viewport().width(),int(int64_t(height())*viewport().width()/std::max(1,width())),cardGeometry_.data(),groupGeometry_.data(),count);
+        groupGeometry_.resize(groupCount);
+        columns_=myterm_ui_group_cards(modelGeometry_.data(),count,viewport().width(),int(int64_t(height())*viewport().width()/std::max(1,width())),cardGeometry_.data(),groupGeometry_.data(),groupCount);
         cards_.reserve(qsizetype(count));groupCards_.reserve(qsizetype(groupCount));
         int bottom=0;
         for(size_t i=0;i<count;++i){const auto &r=cardGeometry_[i];cards_.append(QRect(r.x,r.y,r.w,r.h));bottom=std::max(bottom,r.y+r.h);}
         for(size_t i=0;i<groupCount;++i){const auto &r=groupGeometry_[i];groupCards_.append(QRect(r.x,r.y,r.w,r.h));}
+        trimVector(modelGeometry_);trimVector(cardGeometry_);trimVector(groupGeometry_);trimVector(groupFirst_);trimList(cards_);trimList(groupCards_);
         scroll_->setGeometry(width()-scrollWidth(),toolbar,scrollWidth(),viewportHeight());
         scroll_->setPageStep(viewportHeight());scroll_->setRange(0,std::max(0,bottom-viewportHeight()));scroll_->setVisible(scroll_->maximum()>0);
         updateLive();
@@ -2364,7 +2382,7 @@ private:
     QList<QPointer<TerminalView>> liveVisible_;
     QScrollBar *scroll_;
     QList<Entry> entries_;QList<QRect> cards_,groupCards_;std::vector<MytermCell> scratch_;GraphemeViewport graphemes_;QString text_;
-    std::unordered_map<uint32_t,std::unique_ptr<FrozenPreview>> frozen_;
+    std::unordered_map<uint32_t,std::unique_ptr<FrozenPreview>> frozen_;size_t frozenBytes_=0;
     static constexpr int toolbar=28,header=22,closeSize=19;
     int selected_=0,hovered_=-1,columns_=1,renderedTiles_=0;bool addHovered_=false,visualSuspended_=false;
     QHash<int,std::shared_ptr<const FontSet>> fonts_;
@@ -2406,9 +2424,9 @@ public:
             if(trimRetry_){trimRetry_=false;trimTimer_.start(400);}
         });
         setWindowFlag(Qt::FramelessWindowHint);
-        tabs_ = new QStackedWidget(this);
+        tabs_ = new CurrentPageStack(this);
         tabs_->setFrameShape(QFrame::NoFrame);
-        surface_=new QStackedWidget(this);
+        surface_=new CurrentPageStack(this);
         surface_->setFrameShape(QFrame::NoFrame);
         surface_->addWidget(tabs_);
         overview_=new Overview(surface_);
@@ -2638,7 +2656,7 @@ public:
         i=find(added);overview_->ensureVisible(i);click(overview_->closeRect(i).center(),Qt::LeftButton);
         if(surface_->currentWidget()!=overview_||tabs_->count()!=before||totalViews()!=total||find(added)>=0||!overview_->verifyZeroPadding())return false;
         hideOverview();
-        return surface_->currentWidget()==tabs_&&tabs_->currentIndex()==original&&activeView()==originalView;
+        return overview_->releasedGeometry()&&surface_->currentWidget()==tabs_&&tabs_->currentIndex()==original&&activeView()==originalView;
     }
 
     static bool finishTestShell(TerminalView *view) {
@@ -2909,11 +2927,11 @@ private:
         // Rust reducer. Any missing node here is an internal invariant failure.
         switch(a.kind){
         case MYTERM_UI_ADD_GROUP:{
-            auto *root=new QSplitter(orientation(a.d),tabs_);root->setChildrenCollapsible(false);
+            auto *root=createTerminalSplitter(orientation(a.d),tabs_);
             widgets_.insert(a.b,root);groupRoots_.insert(a.a,root);tabs_->insertWidget(int(a.c),root);break;}
         case MYTERM_UI_ADD_SPLIT:{
             auto *parent=splitWidget(a.b);Q_ASSERT(parent);
-            auto *split=new QSplitter(orientation(a.d));split->setChildrenCollapsible(false);split->setHandleWidth(1);
+            auto *split=createTerminalSplitter(orientation(a.d));
             widgets_.insert(a.a,split);parent->insertWidget(int(a.c),split);break;}
         case MYTERM_UI_ADD_PANE:{
             auto *parent=splitWidget(a.b);Q_ASSERT(parent);
@@ -2921,7 +2939,7 @@ private:
             widgets_.insert(a.a,view);parent->insertWidget(int(a.c),view);break;}
         case MYTERM_UI_WRAP_PANE:{
             auto *parent=splitWidget(a.b);auto *original=paneWidget(a.c);Q_ASSERT(parent&&original);
-            auto *nested=new QSplitter(orientation(a.d));nested->setChildrenCollapsible(false);nested->setHandleWidth(1);
+            auto *nested=createTerminalSplitter(orientation(a.d));
             const auto index=parent->indexOf(original);Q_ASSERT(index>=0);
             QWidget *old=parent->replaceWidget(index,nested);
             if(old!=original)qFatal("MyTerm UI projection failed to wrap pane");

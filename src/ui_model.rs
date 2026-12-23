@@ -824,8 +824,10 @@ fn grouped_cards(entries: &[MytermUiEntry], width:i32, height:i32,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_ui_group_cards(entries:*const MytermUiEntry,count:usize,
     width:i32,height:i32,panes:*mut MytermUiRect,groups:*mut MytermUiRect,capacity:usize)->i32{
-    if entries.is_null()||panes.is_null()||groups.is_null()||capacity<count{return 4;}
-    grouped_cards(unsafe{std::slice::from_raw_parts(entries,count)},width,height,
+    if entries.is_null()||panes.is_null()||groups.is_null(){return 4;}
+    let input=unsafe{std::slice::from_raw_parts(entries,count)};
+    if input.last().is_some_and(|e| e.group as usize>=capacity){return 4;}
+    grouped_cards(input,width,height,
         unsafe{std::slice::from_raw_parts_mut(panes,count)},
         unsafe{std::slice::from_raw_parts_mut(groups,capacity)})
 }
