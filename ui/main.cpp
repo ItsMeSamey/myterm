@@ -628,7 +628,23 @@ public:
         if(scrollDragging_||!scrollThumbTimer_.isActive())return false;
         if(size()!=geometry||QSize(int(meta_.cols),int(meta_.rows))!=grid)return false;
         QElapsedTimer wait;wait.start();while(scrollThumbVisible_&&wait.elapsed()<1100){QCoreApplication::processEvents();QThread::msleep(5);}
-        return !scrollThumbVisible_&&!scrollThumbTimer_.isActive();
+        if(scrollThumbVisible_||scrollThumbTimer_.isActive())return false;
+        for(int scenario=0;scenario<3;++scenario){
+            QApplication::sendEvent(this,&wheel);
+            if(!scrollThumbVisible_)return false;
+            QPointF at(scrollThumbRect().center());
+            QMouseEvent start(scenario==2?QEvent::MouseButtonDblClick:QEvent::MouseButtonPress,at,mapToGlobal(at.toPoint()),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&start);
+            if(!scrollDragging_)return false;
+            if(scenario==0){QEvent ungrab(QEvent::UngrabMouse);QApplication::sendEvent(this,&ungrab);}
+            if(scenario==1){QFocusEvent out(QEvent::FocusOut,Qt::OtherFocusReason);QApplication::sendEvent(this,&out);}
+            const auto offset=meta_.display_offset;const QPointF p(width()-2,-height());
+            QMouseEvent noButton(QEvent::MouseMove,p,mapToGlobal(p.toPoint()),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&noButton);
+            if(scrollDragging_||scrollThumbVisible_||scrollThumbTimer_.isActive()||meta_.display_offset!=offset)return false;
+            myterm_scroll_bottom(session_.get());refresh();
+        }
+        return true;
     }
 
     bool verifyCrossScrollSelection(){
@@ -1471,7 +1487,7 @@ protected:
             default:break;
             }
         }
-        if(event->type()==QEvent::UngrabMouse) finishMouseGesture();
+        if(event->type()==QEvent::UngrabMouse){if(scrollDragging_)hideScrollThumb();finishMouseGesture();}
         if(event->type()==QEvent::ContextMenu) {
             auto *menu=static_cast<QContextMenuEvent*>(event);
             syncPending();
@@ -1528,7 +1544,7 @@ protected:
     void focusOutEvent(QFocusEvent *event) override {
         if(retired_){QWidget::focusOutEvent(event);return;}
         syncPending();
-        finishMouseGesture();
+        if(scrollDragging_)hideScrollThumb();finishMouseGesture();
         myterm_pane_release_keys(paneUi_.get(),session_.get());
         if (meta_.mode & MYTERM_FOCUS_REPORT) sendInput("\x1b[O", false);
         QWidget::focusOutEvent(event);
@@ -1598,17 +1614,26 @@ protected:
         return QWidget::inputMethodQuery(query);
     }
 
-    void mousePressEvent(QMouseEvent *e) override {
+    bool beginThumbDrag(QMouseEvent *e){
         if(scrollThumbVisible_)syncPending();
-        if(scrollThumbVisible_&&e->button()==Qt::LeftButton&&e->position().x()>=width()-7&&meta_.history_size&&myterm_pane_scroll_thumb_allowed(paneUi_.get(),meta_.mode,meta_.exited,modBits(e->modifiers()))){
-            const auto thumb=scrollThumbRect();scrollDragging_=true;scrollThumbTimer_.stop();
-            dragOffset_=thumb.contains(e->position().toPoint())?e->position().toPoint().y()-thumb.top():thumb.height()/2;
-            dragScroll(e->position().toPoint().y());e->accept();return;
-        }
+        if(!scrollThumbVisible_||e->button()!=Qt::LeftButton||e->position().x()<width()-7||!meta_.history_size||
+           !myterm_pane_scroll_thumb_allowed(paneUi_.get(),meta_.mode,meta_.exited,modBits(e->modifiers())))return false;
+        const auto thumb=scrollThumbRect();scrollDragging_=true;scrollThumbTimer_.stop();
+        dragOffset_=thumb.contains(e->position().toPoint())?e->position().toPoint().y()-thumb.top():thumb.height()/2;
+        dragScroll(e->position().toPoint().y());e->accept();return true;
+    }
+    void mousePressEvent(QMouseEvent *e) override {
+        if(beginThumbDrag(e))return;
         if(mouseEventPlan(1,e))e->accept();else QWidget::mousePressEvent(e);
     }
-    void mouseDoubleClickEvent(QMouseEvent *e) override {if(mouseEventPlan(2,e))e->accept();else QWidget::mouseDoubleClickEvent(e);}
-    void mouseMoveEvent(QMouseEvent *e) override {if(scrollDragging_){dragScroll(e->position().toPoint().y());e->accept();return;}if(mouseEventPlan(3,e))e->accept();else QWidget::mouseMoveEvent(e);}
+    void mouseDoubleClickEvent(QMouseEvent *e) override {if(beginThumbDrag(e))return;if(mouseEventPlan(2,e))e->accept();else QWidget::mouseDoubleClickEvent(e);}
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if(scrollDragging_){
+            if(e->buttons().testFlag(Qt::LeftButton)){dragScroll(e->position().toPoint().y());e->accept();return;}
+            hideScrollThumb();
+        }
+        if(mouseEventPlan(3,e))e->accept();else QWidget::mouseMoveEvent(e);
+    }
     void mouseReleaseEvent(QMouseEvent *e) override {if(scrollDragging_&&e->button()==Qt::LeftButton){scrollDragging_=false;showScrollThumb();e->accept();return;}if(mouseEventPlan(4,e))e->accept();else QWidget::mouseReleaseEvent(e);}
     void timerEvent(QTimerEvent *e)override{
         if(e->timerId()==scrollThumbTimer_.timerId()){hideScrollThumb();return;}
