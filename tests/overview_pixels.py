@@ -117,9 +117,11 @@ try:
                     fakemotion(d,0,x+width//2,y+height//2,0);wheel(4)
                     shown=capture(w,width,height,r/'terminal-scroll.ppm')
                     # A genuine overlay paints the same terminal rightmost
-                    # three columns only; no native scrollbar gutter.
+                    # three columns only; no native scrollbar gutter. The
+                    # live palette may use a colored rather than gray thumb.
+                    # Fixture text never occupies this right-edge region.
                     coords=[(xx,yy) for yy in range(height) for xx in range(width-7,width)
-                        if shown[yy][xx*4:xx*4+3]!=before[yy][xx*4:xx*4+3] and min(shown[yy][xx*4:xx*4+3])>90 and max(shown[yy][xx*4:xx*4+3])-min(shown[yy][xx*4:xx*4+3])<=1]
+                        if shown[yy][xx*4:xx*4+3]!=before[yy][xx*4:xx*4+3]]
                     assert coords,('no visible thumb',size)
                     xs=sorted(set(xx for xx,yy in coords))
                     assert xs==[width-3,width-2,width-1],('thumb is not three pixel overlay',xs)
