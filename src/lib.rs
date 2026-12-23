@@ -70,6 +70,14 @@ pub struct MytermSnapshot {
     pub exit_code: u32,
     pub has_images: u32,
     pub mouse_shape: u32,
+    pub default_bg: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct MytermDamageSpan {
+    pub first: u16,
+    pub last: u16,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -831,6 +839,26 @@ pub unsafe extern "C" fn myterm_snapshot_update(
     let size = b.viewport_size();
     let force = previous_cols != size.cols || previous_rows != size.rows;
     unsafe { b.snapshot_rows(cells, capacity, meta, damage, force) }
+}
+/// Exact changed columns including old/new shaping runs. `spans` has 256 entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_snapshot_update_spans(
+    session: *mut MytermSession,
+    cells: *mut MytermCell,
+    capacity: usize,
+    meta: *mut MytermSnapshot,
+    previous_cols: u32,
+    previous_rows: u32,
+    damage: *mut u64,
+    spans: *mut MytermDamageSpan,
+) -> usize {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    let mut b = mutex(&s.terminal);
+    let size = b.viewport_size();
+    let force = previous_cols != size.cols || previous_rows != size.rows;
+    unsafe { b.snapshot_detail(cells, capacity, meta, damage, spans, force) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_set_cell_size(

@@ -42,7 +42,9 @@ typedef struct MytermSnapshot {
  uint32_t exit_code;     /* 0xffffffff if unavailable */
  uint32_t has_images;    /* avoid accessing graphics on ordinary text frames */
  uint32_t mouse_shape;    /* Ghostty OSC 22 shape, 0=default, 8=text */
+ uint32_t default_bg;     /* authoritative terminal palette, even with no default cells */
 } MytermSnapshot;
+typedef struct MytermDamageSpan { uint16_t first,last; } MytermDamageSpan;
 /* Null cwd/shell uses inherited cwd and user's shell. 2..512 cols, 1..256 rows;
    history is capped by core. Null on error; inspect myterm_last_error(). */
 MytermSession *myterm_new(uint32_t cols, uint32_t rows, uint32_t history,
@@ -268,6 +270,7 @@ int myterm_set_cell_size(MytermSession*,uint32_t,uint32_t);
 /* Persistent viewport; damage is four uint64_t row masks (up to 256 rows).
  * Pass previous dimensions=0 on first use or any invalidated buffer. */
 size_t myterm_snapshot_update(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t previous_cols,uint32_t previous_rows,uint64_t *damage);
+size_t myterm_snapshot_update_spans(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t previous_cols,uint32_t previous_rows,uint64_t *damage,MytermDamageSpan *spans);
 void myterm_release_render_cache(MytermSession*);
 size_t myterm_visit_images(MytermSession*,uint32_t,MytermImageFn,void*);
 int myterm_memory(MytermSession*,MytermMemory*);

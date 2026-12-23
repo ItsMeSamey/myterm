@@ -1190,10 +1190,10 @@ private:
         if (!ready() || !isVisible()) return;
         snapshotDirty_=false;
         MytermSnapshot current{};
-        std::array<uint64_t,4> rows{};
+        std::array<uint64_t,4> rows{};std::array<MytermDamageSpan,maxRows> spans{};
         const auto previous=meta_;
-        const auto snapshot=[&](bool force){return myterm_snapshot_update(session_.get(),cells_.data(),cells_.size(),&current,
-            force?0:previous.cols,force?0:previous.rows,rows.data());};
+        const auto snapshot=[&](bool force){return myterm_snapshot_update_spans(session_.get(),cells_.data(),cells_.size(),&current,
+            force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data());};
         size_t required=snapshot(cells_.empty());
         if(required>static_cast<size_t>(maxCols)*maxRows)return;
         if(required>cells_.size()){
@@ -1209,12 +1209,14 @@ private:
         meta_=current;updatePointer(QApplication::keyboardModifiers());
         QRegion damage;
         const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
-        const bool hasRows=std::any_of(rows.begin(),rows.end(),[](uint64_t v){return v!=0;});
-        const auto oldBg=defaultBg_;
-        if(hasRows)for(const auto&cell:cells_)if(cell.flags&MYTERM_DEFAULT_BG){defaultBg_=rgb(cell.bg);break;}
+        const auto oldBg=defaultBg_;defaultBg_=rgb(current.default_bg);
         if(oldBg!=defaultBg_||geometry||moved||current.exited!=previous.exited||current.exit_code!=previous.exit_code||current.has_images||previous.has_images)damage=rect();
         else {
-            for(uint32_t y=0;y<current.rows;++y)if(rows[y/64]&(1ull<<(y%64)))rowDamage(y);
+            const int halo=int(fontSet_->horizontalBleed)+1;
+            for(uint32_t y=0;y<current.rows;++y){const auto span=spans[y];if(span.first>=span.last)continue;
+                const int lo=std::max(0,int(span.first)-halo),hi=std::min(int(current.cols),int(span.last)+halo);
+                damage+=QRect(margin+lo*cellWidth_,margin+int(y)*cellHeight_,(hi-lo)*cellWidth_,cellHeight_);
+            }
             if(current.cursor_row!=previous.cursor_row||current.cursor_col!=previous.cursor_col||current.cursor_shape!=previous.cursor_shape){
                 const auto cursorDamage=[&](const MytermSnapshot &m) {
                     if(!m.cursor_shape||m.cursor_row>=current.rows||m.cursor_col>=current.cols)return;

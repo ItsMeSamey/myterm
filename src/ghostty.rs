@@ -1,6 +1,6 @@
 use super::{
-    MytermCell, MytermSnapshot, RESPONSE_LIMIT, Shared, Size, default_color, dim, history_cap,
-    mutex,
+    MytermCell, MytermDamageSpan, MytermSnapshot, RESPONSE_LIMIT, Shared, Size, default_color, dim,
+    history_cap, mutex,
 };
 use crate::ghostty_ffi::*;
 use std::{
@@ -18,6 +18,68 @@ const IMAGE_BUDGET: u64 = 8 * 1024 * 1024;
 const GLOBAL_IMAGE_BUDGET: u64 = 64 * 1024 * 1024;
 static IMAGE_TOTAL: AtomicU64 = AtomicU64::new(0);
 const HOLD_TIMEOUT: Duration = Duration::from_millis(150);
+// The paint engine shapes contiguous ASCII cells together. Damage includes
+// both the old and new run affected by a changed cell, not just its column.
+#[derive(Default)]
+struct Run {
+    start: Option<u16>,
+    touched: bool,
+}
+impl Run {
+    fn step(&mut self, x: u16, ascii: bool, changed: bool, span: &mut MytermDamageSpan) {
+        if !ascii {
+            self.start = None;
+            self.touched = false;
+            return;
+        }
+        let start = *self.start.get_or_insert(x);
+        if changed {
+            self.touched = true;
+            span.first = span.first.min(start);
+        }
+        if self.touched {
+            span.last = span.last.max(x + 1);
+        }
+    }
+}
+fn ascii_cell(c: MytermCell) -> bool {
+    (32..=126).contains(&c.ch) && c.combining[0] == 0 && c.flags & 48 == 0
+}
+struct RowDamage {
+    span: MytermDamageSpan,
+    old: Run,
+    new: Run,
+}
+impl RowDamage {
+    fn new(cols: u16) -> Self {
+        Self {
+            span: MytermDamageSpan {
+                first: cols,
+                last: 0,
+            },
+            old: Run::default(),
+            new: Run::default(),
+        }
+    }
+    fn cell(&mut self, x: u16, old: MytermCell, new: MytermCell) -> bool {
+        let changed = old != new;
+        if changed {
+            self.span.first = self.span.first.min(x);
+            self.span.last = self.span.last.max(x + 1);
+        }
+        self.old.step(x, ascii_cell(old), changed, &mut self.span);
+        self.new.step(x, ascii_cell(new), changed, &mut self.span);
+        changed
+    }
+    fn finish(self) -> MytermDamageSpan {
+        if self.span.first >= self.span.last {
+            MytermDamageSpan::default()
+        } else {
+            self.span
+        }
+    }
+}
+
 fn mode_new(value: u16, ansi: bool) -> GhosttyMode {
     (value & 0x7fff) | ((ansi as u16) << 15)
 }
@@ -314,7 +376,11 @@ impl Backend {
         set(term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &rgb(0x000000))?;
         // Default to a steady typing caret; applications retain full DECSCUSR
         // authority. CSI 0 q restores this configured default.
-        set(term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &GHOSTTY_CURSOR_STYLE_BAR)?;
+        set(
+            term,
+            GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+            &GHOSTTY_CURSOR_STYLE_BAR,
+        )?;
         set(term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &false)?;
         let cursor_default = b"\x1b[0 q";
         unsafe { ghostty_terminal_vt_write(term, cursor_default.as_ptr(), cursor_default.len()) };
@@ -557,7 +623,20 @@ impl Backend {
         damage: *mut u64,
         force: bool,
     ) -> usize {
+        unsafe { self.snapshot_detail(cells, capacity, meta, damage, ptr::null_mut(), force) }
+    }
+    pub unsafe fn snapshot_detail(
+        &mut self,
+        cells: *mut MytermCell,
+        capacity: usize,
+        meta: *mut MytermSnapshot,
+        damage: *mut u64,
+        spans: *mut MytermDamageSpan,
+        force: bool,
+    ) -> usize {
         let incremental = !damage.is_null();
+        let exact = !spans.is_null() && incremental;
+        let mut changed_spans = [MytermDamageSpan::default(); 256];
         let mut mask = [0u64; 4];
         let cols = self.size.cols;
         let rows = self.size.rows;
@@ -630,6 +709,7 @@ impl Backend {
                     colors.background = rgb(0x000000);
                     colors.palette = std::array::from_fn(|i| rgb(default_color(i)));
                 }
+                m.default_bg = rgb32(colors.background);
                 let blank = MytermCell {
                     fg: rgb32(colors.foreground),
                     bg: rgb32(colors.background),
@@ -689,77 +769,7 @@ impl Backend {
                             break;
                         }
                         mask[y / 64] |= 1u64 << (y % 64);
-                        for x in 0..cols as usize {
-                            unsafe { cells.add(y * cols as usize + x).write(blank) };
-                        }
-                        let raw = out::<GhosttyCellsView>(|p| unsafe {
-                            ghostty_render_state_row_get(
-                                r.rows,
-                                GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
-                                p,
-                            )
-                        });
-                        if let Some(raw) =
-                            raw.filter(|v| !v.ptr.is_null() && v.len == cols as usize)
-                        {
-                            // The render state owns the row view until the next
-                            // update; the Session mutex serializes all access.
-                            let row = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
-                            let mut selected = false;
-                            for (x, &cell) in row.iter().enumerate() {
-                                // The caller's buffer was initialized to default blanks.
-                                if cell == 0 {
-                                    continue;
-                                }
-                                if let Some(v) = simple_cell(cell, &colors) {
-                                    unsafe { cells.add(y * cols as usize + x).write(v) };
-                                    continue;
-                                }
-                                if !selected {
-                                    selected = unsafe {
-                                        ghostty_render_state_row_get(
-                                            r.rows,
-                                            GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
-                                            (&mut r.cells as *mut GhosttyRenderStateRowCells)
-                                                .cast(),
-                                        )
-                                    } == GHOSTTY_SUCCESS;
-                                    if !selected {
-                                        break;
-                                    }
-                                }
-                                if unsafe {
-                                    ghostty_render_state_row_cells_select(r.cells, x as u16)
-                                } == GHOSTTY_SUCCESS
-                                {
-                                    unsafe {
-                                        cells
-                                            .add(y * cols as usize + x)
-                                            .write(read_cell_full(r, &colors, cell))
-                                    }
-                                }
-                            }
-                        } else if unsafe {
-                            ghostty_render_state_row_get(
-                                r.rows,
-                                GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
-                                (&mut r.cells as *mut GhosttyRenderStateRowCells).cast(),
-                            )
-                        } == GHOSTTY_SUCCESS
-                        {
-                            let mut x = 0usize;
-                            while x < cols as usize
-                                && unsafe { ghostty_render_state_row_cells_next(r.cells) }
-                            {
-                                unsafe {
-                                    cells
-                                        .add(y * cols as usize + x)
-                                        .write(read_cell(r, &colors))
-                                }
-                                x += 1;
-                            }
-                        }
-                        if out::<GhosttyRow>(|p| unsafe {
+                        let wrap = out::<GhosttyRow>(|p| unsafe {
                             ghostty_render_state_row_get(
                                 r.rows,
                                 GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
@@ -771,11 +781,94 @@ impl Backend {
                                 ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, p)
                             })
                         })
-                        .unwrap_or(false)
-                        {
-                            unsafe {
-                                (*cells.add((y + 1) * cols as usize - 1)).flags |= 256;
+                        .unwrap_or(false);
+                        let compare = exact && !force && m.has_images == 0;
+                        let mut change = RowDamage::new(cols as u16);
+                        let mut emit = |x: usize, mut value: MytermCell| {
+                            if wrap && x + 1 == cols as usize {
+                                value.flags |= 256;
                             }
+                            let dst = unsafe { cells.add(y * cols as usize + x) };
+                            if !compare || change.cell(x as u16, unsafe { dst.read() }, value) {
+                                unsafe { dst.write(value) };
+                            }
+                        };
+                        let raw = out::<GhosttyCellsView>(|p| unsafe {
+                            ghostty_render_state_row_get(
+                                r.rows,
+                                GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
+                                p,
+                            )
+                        });
+                        if let Some(raw) =
+                            raw.filter(|v| !v.ptr.is_null() && v.len == cols as usize)
+                        {
+                            let row = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
+                            let mut selected = false;
+                            let mut blocked = false;
+                            for (x, &cell) in row.iter().enumerate() {
+                                let value = if blocked || cell == 0 {
+                                    blank
+                                } else if let Some(v) = simple_cell(cell, &colors) {
+                                    v
+                                } else {
+                                    if !selected {
+                                        selected = unsafe {
+                                            ghostty_render_state_row_get(
+                                                r.rows,
+                                                GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                                (&mut r.cells as *mut GhosttyRenderStateRowCells)
+                                                    .cast(),
+                                            )
+                                        } == GHOSTTY_SUCCESS;
+                                        if !selected {
+                                            blocked = true;
+                                        }
+                                    }
+                                    if selected
+                                        && unsafe {
+                                            ghostty_render_state_row_cells_select(r.cells, x as u16)
+                                        } == GHOSTTY_SUCCESS
+                                    {
+                                        read_cell_full(r, &colors, cell)
+                                    } else {
+                                        blank
+                                    }
+                                };
+                                emit(x, value);
+                            }
+                        } else {
+                            let mut available = unsafe {
+                                ghostty_render_state_row_get(
+                                    r.rows,
+                                    GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                    (&mut r.cells as *mut GhosttyRenderStateRowCells).cast(),
+                                )
+                            } == GHOSTTY_SUCCESS;
+                            for x in 0..cols as usize {
+                                if available {
+                                    available =
+                                        unsafe { ghostty_render_state_row_cells_next(r.cells) };
+                                }
+                                emit(
+                                    x,
+                                    if available {
+                                        read_cell(r, &colors)
+                                    } else {
+                                        blank
+                                    },
+                                );
+                            }
+                        }
+                        if exact {
+                            changed_spans[y] = if compare {
+                                change.finish()
+                            } else {
+                                MytermDamageSpan {
+                                    first: 0,
+                                    last: cols as u16,
+                                }
+                            };
                         }
                     }
                 }
@@ -796,6 +889,17 @@ impl Backend {
                     unsafe { cells.add(i).write(blank) }
                 }
                 mask = [u64::MAX; 4];
+                if exact {
+                    changed_spans[..rows as usize].fill(MytermDamageSpan {
+                        first: 0,
+                        last: cols as u16,
+                    });
+                }
+            }
+        }
+        if exact {
+            unsafe {
+                ptr::copy_nonoverlapping(changed_spans.as_ptr(), spans, 256);
             }
         }
         if incremental {
@@ -1874,7 +1978,11 @@ mod converter_bench {
         b.write(b"\x1b[?1049l\x1b[0 q");
         assert_eq!(shape(&mut b), 3, "application reset restores beam");
         b.write(b"\x1b[2 q\x1bc");
-        assert_eq!(shape(&mut b), 3, "full terminal reset restores configured beam");
+        assert_eq!(
+            shape(&mut b),
+            3,
+            "full terminal reset restores configured beam"
+        );
     }
     #[test]
     fn fast_converter_matches_reference() {
@@ -1965,6 +2073,23 @@ mod keyboard_tests {
         let size = Size::new(80, 25).unwrap();
         let shared = Arc::new(Shared::new(size).unwrap());
         Backend::new(size, 0, shared).unwrap()
+    }
+    #[test]
+    fn exact_spans_keep_old_and_new_ligature_runs(){
+        let cell=|ch|MytermCell{ch,fg:0xffffff,..Default::default()};
+        let old=[0,b'a' as u32,b'b' as u32,b'c' as u32,0,b'd' as u32,b'e' as u32,0,0];
+        let mut next=old;next[2]=0;next[4]=b'x' as u32;
+        let mut span=RowDamage::new(old.len() as u16);for i in 0..old.len(){span.cell(i as u16,cell(old[i]),cell(next[i]));}
+        assert_eq!(span.finish(),MytermDamageSpan{first:1,last:7});
+        let mut unchanged=RowDamage::new(9);for i in 0..old.len(){unchanged.cell(i as u16,cell(old[i]),cell(old[i]));}assert_eq!(unchanged.finish(),MytermDamageSpan::default());
+    }
+    #[test]
+    fn authoritative_background_and_sparse_snapshot_columns(){
+        let mut b=backend();let mut cells=vec![MytermCell::default();80*25];let mut m=MytermSnapshot::default();let mut damage=[0;4];let mut spans=[MytermDamageSpan::default();256];
+        let mut snap=|b:&mut Backend,force|{unsafe{b.snapshot_detail(cells.as_mut_ptr(),cells.len(),&mut m,damage.as_mut_ptr(),spans.as_mut_ptr(),force);}let mut full=vec![MytermCell::default();cells.len()];let mut check=MytermSnapshot::default();unsafe{b.snapshot(full.as_mut_ptr(),full.len(),&mut check);}assert_eq!(cells,full);assert_eq!(m.default_bg,check.default_bg);(m,spans)};
+        snap(&mut b,true);b.write(b"\x1b[4;10Hhello");let (_,r)=snap(&mut b,false);assert_eq!(r[3],MytermDamageSpan{first:9,last:14});
+        b.write(b"\x1b[4;10Hhello");let (_,same)=snap(&mut b,false);assert_eq!(same[3],MytermDamageSpan::default());
+        b.write(b"\x1b[48;2;9;8;7m\x1b[2J");snap(&mut b,false);b.write(b"\x1b]11;#112233\x07");let (changed,_)=snap(&mut b,false);assert_eq!(changed.default_bg,0x112233);
     }
     #[test]
     fn incremental_viewport_matches_full_snapshot_and_reports_sparse_damage() {
