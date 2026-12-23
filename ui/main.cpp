@@ -2752,11 +2752,11 @@ public:
             }
             return false;
         };
-        const auto sendAction=[](uint id){
+        const auto sendAction=[](uint id,const QDBusConnection &bus=QDBusConnection::sessionBus()){
             auto msg=QDBusMessage::createSignal("/org/freedesktop/Notifications",
                 "org.freedesktop.Notifications","ActionInvoked");
             msg.setArguments({QVariant::fromValue(id),QString("default")});
-            return QDBusConnection::sessionBus().send(msg);
+            return bus.send(msg);
         };
         const int before=sink.received;
         // Hidden origin must still deliver text and clicking while overview is
@@ -2766,6 +2766,14 @@ public:
         // The reply and its asynchronous watcher are delivered before click.
         QCoreApplication::processEvents();
         toggleOverview();
+        const QString spoofName="myterm-private-untrusted-sender";
+        auto spoof=QDBusConnection::connectToBus(QDBusConnection::SessionBus,spoofName);
+        const bool spoofSent=spoof.isConnected()&&sendAction(uint(before+1),spoof);
+        QElapsedTimer spoofWait;spoofWait.start();while(spoofWait.elapsed()<120){
+            QCoreApplication::processEvents();QThread::msleep(5);
+        }
+        QDBusConnection::disconnectFromBus(spoofName);
+        if(!spoofSent||activeView()!=other||!uiState().overview)return false;
         if(!sendAction(uint(before+1))||
            !wait([&]{return activeView()==origin&&!uiState().overview;}))return false;
         if(uiState().pane!=originId)return false;
