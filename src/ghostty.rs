@@ -2014,6 +2014,37 @@ mod tests {
     }
 
     #[test]
+    fn kitty_zlib_output_adheres_to_configured_storage_before_inflate() {
+        let mut b=backend();
+        set(b.term,GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,&128u64).unwrap();
+        // Near-cap exact valid 8x4 RGBA image, split into two real chunk packets.
+        b.write(b"\x1b_Ga=T,t=d,f=32,o=z,s=8,v=4,c=2,r=2,i=10,m=1,q=2;eJwTVDL+Lw==\x1b\\");
+        b.write(b"\x1b_Gm=0;OIAYABHFLKE=\x1b\\");
+        assert_eq!(b.memory().unwrap().image_bytes,128);
+        unsafe extern "C" fn exact(opaque:*mut c_void,img:*const MytermImage){
+            let Some(img)=(unsafe{img.as_ref()})else{return;};
+            if img.len==128&&!img.pixels.is_null(){
+                let pixels=unsafe{std::slice::from_raw_parts(img.pixels,img.len)};
+                *unsafe{&mut *opaque.cast::<bool>()}=pixels.chunks_exact(4).all(|p|p==[17,34,51,255]);
+            }
+        }
+        let mut valid=false;b.visit_images(2,exact,(&mut valid as *mut bool).cast());assert!(valid);
+        b.write(b"\x1b_Ga=d,d=I,i=10,q=2;\x1b\\");
+        assert_eq!(b.memory().unwrap().image_bytes,0);
+        // Declared 4096-byte image rejected against 128-byte storage cap.
+        b.write(b"\x1b_Ga=T,t=d,f=32,o=z,s=32,v=32,i=11,q=2;eJwTVDL+LziAGAARxSyh\x1b\\");
+        assert_eq!(b.memory().unwrap().image_bytes,0);
+        // 1x1 declared but actual inflate 64 bytes: exact normal-image
+        // output limit catches it before growing, even below storage cap.
+        b.write(b"\x1b_Ga=T,t=d,f=32,o=z,s=1,v=1,i=12,q=2;eJxjYKAMAAAAQAAB\x1b\\");
+        assert_eq!(b.memory().unwrap().image_bytes,0);
+        b.write(b"\x1b_Ga=T,t=d,f=32,o=z,s=8,v=4,i=13,q=2;eJwTVDL+LziAGAARxQ==\x1b\\");
+        assert_eq!(b.memory().unwrap().image_bytes,0);
+        // Subsequent ordinary valid transfer still succeeds.
+        b.write(b"\x1b_Ga=T,t=d,f=32,s=1,v=1,i=14,q=2;AAD//w==\x1b\\");
+        assert_eq!(b.memory().unwrap().image_bytes,4);
+    }
+    #[test]
     fn memory_and_hidden_render_cache() {
         let mut b = backend();
         let mut cells = vec![MytermCell::default(); 80 * 25];

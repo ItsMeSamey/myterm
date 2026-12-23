@@ -123,3 +123,16 @@ addition and no page traversal. Keep full diagnostics unchanged. A Rust
 fixture checks actual title/cwd/notification sequences against 10,000-line
 history without any general memory query, and matches the image charge
 against the full diagnostic through primary/alternate image add/delete.
+
+## 0007: bound Kitty zlib output by the image budget
+
+The upstream chunk loader bounds input and image storage, but its inflater
+previously admitted up to 400 MiB of output before the storage layer
+could reject an oversized image. Check raw dimensions and checked pixel
+multiplication against the configured storage limit before inflating;
+ordinary raw images have an exact declared output bound. Animation frames
+retain the existing within-budget surplus/truncation behavior. PNG keeps its
+existing decoder and MyTerm's separate bounded PNG validation. The small
+128-byte synthetic protocol regression exercises chunked exact-cap output,
+oversize dimensions, surplus compressed output, truncation and recovery
+without allocating large images.
