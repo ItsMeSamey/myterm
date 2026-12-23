@@ -1,5 +1,7 @@
 # Maintainer: ItsMeSamey
-pkgname=myterm
+pkgname=itsmesamey.myterm
+# The old unnamespaced package owns the same executable paths.
+conflicts=('myterm')
 pkgver=0.1.0
 pkgrel=12
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'

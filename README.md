@@ -1,5 +1,7 @@
 # MyTerm
 
+Arch/AUR package: `itsmesamey.myterm`. The executable remains `myterm`.
+
 A lean native terminal emulator for Linux. PTY ownership, bounded input,
 terminal integration and policy are written in Rust; the Qt 6 frontend is
 C++. The pinned standalone **libghostty-vt 1.1.0** is statically embedded
