@@ -1740,6 +1740,9 @@ public:
         setWindowTitle(QStringLiteral("MyTerm"));
         trimTimer_.setSingleShot(true);
         connect(&trimTimer_,&QTimer::timeout,this,[this] {
+            if(!pendingDamage_.isEmpty()&&windowHandle()&&windowHandle()->isExposed())return;
+            const auto left=lastFrameActivity_.isValid()?3000-lastFrameActivity_.elapsed():0;
+            if(left>0){trimTimer_.start(int(left));return;}
             myterm_shm::trim(this);
             if(trimRetry_){trimRetry_=false;trimTimer_.start(400);}
         });
@@ -1841,6 +1844,19 @@ public:
         return tabs_->count()==before && tabs_->currentIndex()==index;
     }
 
+    bool verifyDamageRequestCoalescing(){
+        if(!wayland_||!windowHandle()||!windowHandle()->isExposed())return true;
+        auto *view=activeView();if(!view)return false;
+        // Scope the existing gate to one frame and verify repeated damage
+        // keeps one merged entry and one outstanding native request.
+        QCoreApplication::processEvents();
+        if(!pendingDamage_.isEmpty()&&requestedHandle_!=windowHandle())return false;
+        for(int i=0;i<1000;++i)queueDamage(view,QRegion(QRect(0,0,8+i%4,8)));
+        const auto found=std::count_if(pendingDamage_.cbegin(),pendingDamage_.cend(),[view](const auto& e){return e.first==view;});
+        if(found!=1||requestedHandle_!=windowHandle())return false;
+        return true;
+    }
+
     bool verifyOverviewActions(){
         const int original=tabs_->currentIndex(),before=tabs_->count();
         auto *originalView=activeView(); const unsigned total=totalViews();
@@ -1856,7 +1872,10 @@ public:
         auto *added=activeView();
         split(Qt::Vertical);
         if(totalViews()!=total+2)return false;
-        auto *splitView=activeView();if(splitView==added)return false;
+        // A headless Wayland kiosk may have no keyboard seat, so
+        // QApplication::focusWidget() need not track the newly created pane.
+        auto views=currentViews();auto *splitView=views.value(0)==added?views.value(1):views.value(0);
+        if(!splitView||splitView==added)return false;
         tabs_->setCurrentIndex(original); originalView->setFocus();
         toggleOverview();
         int i=find(splitView);if(i<0)return false;
@@ -1967,9 +1986,14 @@ public:
 protected:
     void showEvent(QShowEvent *event) override {
         QMainWindow::showEvent(event);
-        if(windowHandle())windowHandle()->installEventFilter(this);
+        if(windowHandle()){windowHandle()->installEventFilter(this);requestDamageFrame(windowHandle());}
     }
     bool eventFilter(QObject *object,QEvent *event) override {
+        if(object==windowHandle()&&event->type()==QEvent::Expose){
+            if(!windowHandle()->isExposed())requestedHandle_.clear();
+            else requestDamageFrame(windowHandle());
+        }
+        if(object==windowHandle()&&event->type()==QEvent::UpdateRequest)requestedHandle_.clear();
         if(object==windowHandle() && event->type()==QEvent::UpdateRequest && !pendingDamage_.isEmpty()) {
             decltype(pendingDamage_) damage; damage.swap(pendingDamage_);
             for(auto &entry:damage) if(entry.first && entry.first->isVisible()) entry.first->update(entry.second);
@@ -1983,21 +2007,29 @@ protected:
         return QMainWindow::eventFilter(object,event);
     }
 private:
+    void requestDamageFrame(QWindow* handle){
+        if(!wayland_||!handle||!handle->isExposed()||pendingDamage_.isEmpty()||requestedHandle_==handle)return;
+        requestedHandle_=handle;handle->requestUpdate();
+    }
     void queueDamage(QWidget *view,const QRegion &r) {
-        if(!view->isVisible())return;
+        if(!view->isVisible()||r.isEmpty())return;
         auto *handle=windowHandle();
-        if(!handle || !handle->isExposed() || !QGuiApplication::platformName().startsWith("wayland")) {view->update(r);return;}
+        if(!handle || !handle->isExposed() || !wayland_) {view->update(r);return;}
         auto found=std::find_if(pendingDamage_.begin(),pendingDamage_.end(),[view](const auto &entry){return entry.first==view;});
         if(found==pendingDamage_.end())pendingDamage_.push_back({QPointer<QWidget>(view),r});
         else found->second+=r;
-        handle->requestUpdate();
-        armTrim();
+        requestDamageFrame(handle);
     }
     void armTrim() {
-        if(!QGuiApplication::platformName().startsWith("wayland"))return;
-        trimRetry_=true;
-        trimTimer_.start(3000);
+        if(!wayland_)return;
+        trimRetry_=true;lastFrameActivity_.start();
+        // Do not cancel/re-register a timer for every active frame. The
+        // timeout checks the monotonic quiet deadline before reclaiming.
+        if(!trimTimer_.isActive())trimTimer_.start(3000);
     }
+    const bool wayland_=QGuiApplication::platformName().startsWith("wayland");
+    QPointer<QWindow> requestedHandle_;
+    QElapsedTimer lastFrameActivity_;
     QTimer trimTimer_;
     bool trimRetry_=false;
     QList<std::pair<QPointer<QWidget>,QRegion>> pendingDamage_;
@@ -2409,6 +2441,7 @@ int main(int argc, char **argv) {
         while(!window.isActiveWindow() && activation.elapsed()<200) {app.processEvents(); QThread::msleep(5);}
         app.processEvents();
         if (!window.verifyKittyBindings(window.isActiveWindow())) { fprintf(stderr,"MyTerm Kitty tab bindings self-test failed\n"); return 1; }
+        if(!window.verifyDamageRequestCoalescing()){fprintf(stderr,"MyTerm damage request coalescing failed\n");return 1;}
         if(!window.verifyOverviewActions()){fprintf(stderr,"MyTerm overview close/new/zero-padding self-test failed\n");return 1;}
         if (!window.verifyAppMouse()) { fprintf(stderr,"MyTerm app mouse routing self-test failed\n"); return 1; }
         if (!window.verifyExitedSession()) { fprintf(stderr,"MyTerm exited session retention/Enter close self-test failed\n"); return 1; }
