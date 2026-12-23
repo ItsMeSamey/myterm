@@ -568,17 +568,25 @@ public:
     bool verifyGraphemeOverflow() {
         const auto full=QStringLiteral("a\u0301\u0327\u0308");
         const auto prefix=QStringLiteral("a\u0301\u0327");
+        const auto emoji=QStringLiteral("👩🏽‍💻");
+        const auto family=QStringLiteral("👨‍👩‍👧‍👦");
         // Real PTY/terminal/parser, not a synthetic cell. Clear command
         // echo before placing the two clusters at identical columns.
         const QByteArray cmd="printf '\\033[2J\\033[H\\033[?25l"+full.toUtf8()+"|LONG\\r\\n"
-            +prefix.toUtf8()+"|SHORT\\r\\n'\n";
+            +prefix.toUtf8()+"|SHORT\\r\\n"+emoji.toUtf8()+"|EMOJI\\r\\n"+family.toUtf8()+"|FAMILY\\r\\n'\n";
         if(!sendInput(cmd))return false;
         QElapsedTimer wait;wait.start();
-        while(wait.elapsed()<1800 && !visibleText().contains(prefix+"|SHORT")){
+        while(wait.elapsed()<1800 && !visibleText().contains(family+"|FAMILY")){
             QCoreApplication::processEvents();QThread::msleep(5);refresh(false);
         }
         if(!visibleText().contains(full+"|LONG") || !visibleText().contains(prefix+"|SHORT") ||
-            cells_.empty() || !(cells_[0].flags&MYTERM_GRAPHEME_OVERFLOW))return false;
+            !visibleText().contains(emoji+"|EMOJI")||!visibleText().contains(family+"|FAMILY")||
+            cells_.empty() || !(cells_[0].flags&MYTERM_GRAPHEME_OVERFLOW)||meta_.rows<4||meta_.cols<3)return false;
+        for(size_t row:{2u,3u}){
+            const size_t i=row*meta_.cols;
+            if(!(cells_[i].flags&MYTERM_GRAPHEME_OVERFLOW)||!(cells_[i].flags&MYTERM_WIDE)||
+                !(cells_[i+1].flags&MYTERM_SPACER)||cells_[i+2].ch!='|')return false;
+        }
         QString actual;appendCell(actual,cells_[0],graphemes_.store,0);
         if(actual!=full)return false;
         // A separate overview scratch has the same complete cluster and
@@ -591,6 +599,11 @@ public:
         {QPainter p(&preview);if(!paintPreview(p,QRect(QPoint(),rasterSize),previewCells,previewStore,previewText,fontSet_))return false;}
         actual.clear();appendCell(actual,previewCells[0],previewStore.store,0);
         if(actual!=full)return false;
+        for(size_t row:{2u,3u}){
+            const size_t i=row*meta_.cols;actual.clear();
+            appendCell(actual,previewCells[i],previewStore.store,i);
+            if(actual!=(row==2?emoji:family)||previewCells[i+2].ch!='|')return false;
+        }
         const QRect cellBox(margin,margin,cellWidth_,cellHeight_);
         QImage original(size(),QImage::Format_RGB32),truncated(size(),QImage::Format_RGB32);
         original.fill(Qt::black);truncated.fill(Qt::black);
@@ -603,7 +616,7 @@ public:
         // no supported glyph. Explicitly distinguish this from pixel proof.
         const bool distinct=fullInk!=prefixInk;
         if(distinct && preview.copy(QRect(0,0,cellWidth_,cellHeight_))==prefixInk)return false;
-        fprintf(stderr,"Full Grapheme visible/preview UTF-16 PASS; combining raster %s\n",
+        fprintf(stderr,"Full Grapheme visible/preview UTF-16 and two-cell emoji/family width PASS; combining raster %s\n",
                 distinct?"different from truncated prefix PASS":"indistinguishable with current font (text parity PASS)");
         return sendInput("printf '\\033[?25h'\n");
     }

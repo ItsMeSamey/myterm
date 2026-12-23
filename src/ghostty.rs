@@ -400,6 +400,14 @@ impl Backend {
             &GHOSTTY_CURSOR_STYLE_BAR,
         )?;
         set(term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &false)?;
+        // Match Ghostty's application default (grapheme-width-method=unicode).
+        // The embedding API otherwise starts in legacy codepoint-width mode.
+        // Set only at creation: DECRST/DECSET 2027 remain application-owned,
+        // and RIS restores this configured default rather than forcing it
+        // after every output/resize.
+        set(term,GHOSTTY_TERMINAL_OPT_MODE_DEFAULT,&GhosttyTerminalModeConfig{
+            mode:mode_new(2027,false),value:true,
+        })?;
         let cursor_default = b"\x1b[0 q";
         unsafe { ghostty_terminal_vt_write(term, cursor_default.as_ptr(), cursor_default.len()) };
         let palette: [GhosttyColorRgb; 256] = std::array::from_fn(|i| rgb(default_color(i)));
@@ -1554,6 +1562,67 @@ mod tests {
         Backend::new(size, 2000, shared).unwrap()
     }
     #[test]
+    fn unicode_width_default_and_application_mode_negotiation() {
+        let mut b=backend();
+        let mut cells=vec![MytermCell::default();80*25];
+        let mut store=None;
+        let mut m=MytermSnapshot::default();
+        let snap=|b:&mut Backend,cells:&mut Vec<MytermCell>,store:&mut Option<Box<MytermGraphemes>>,m:&mut MytermSnapshot|{
+            unsafe{b.snapshot_detail_graphemes(cells.as_mut_ptr(),cells.len(),m,
+                ptr::null_mut(),ptr::null_mut(),true,0,ptr::null_mut(),Some(store));}
+        };
+        let emoji="👩🏽‍💻";
+        let family="👨‍👩‍👧‍👦";
+        let assert_width=|b:&mut Backend,cells:&mut Vec<MytermCell>,store:&mut Option<Box<MytermGraphemes>>,
+                          m:&mut MytermSnapshot,unicode:bool|{
+            assert_eq!(b.mode(2027),unicode);
+            b.write(format!("\x1b[2J\x1b[H{emoji}|").as_bytes());
+            snap(b,cells,store,m);
+            let delimiter=if unicode {2}else{6};
+            assert_eq!(cells[delimiter].ch,b'|' as u32);
+            assert_eq!(m.cursor_col,delimiter as u32+1);
+            assert_ne!(cells[0].flags&16,0);assert_ne!(cells[1].flags&32,0);
+            if unicode {
+                assert_ne!(cells[0].flags&OVERFLOW,0);
+                let mut n=0;
+                let p=unsafe{crate::grapheme_view::myterm_graphemes_suffix(
+                    store.as_deref().map_or(ptr::null(),|s|s as *const _),0,&mut n)};
+                assert_eq!(n,1);assert_eq!(unsafe{*p},0x1f4bb);
+            }else{assert_eq!(cells[0].flags&OVERFLOW,0);}
+            // Select from wide tail through delimiter: the full negotiated
+            // cluster (or all legacy cells) is copied, not just inline prefix.
+            assert!(b.selection_apply(SelectOp::Start(1,0)));
+            assert!(b.selection_apply(SelectOp::Extend(delimiter as u32,false)));
+            assert_eq!(b.selection_copy().unwrap(),format!("{emoji}|").as_bytes());
+            assert!(b.selection_apply(SelectOp::Clear));
+            b.write(b"\x1b[2J\x1b[H");
+            b.write("A界|".as_bytes());snap(b,cells,store,m);
+            assert_eq!(cells[0].ch,b'A' as u32);
+            assert_eq!(cells[1].ch,'界' as u32);
+            assert_ne!(cells[1].flags&16,0);assert_ne!(cells[2].flags&32,0);
+            assert_eq!(cells[3].ch,b'|' as u32);
+            assert!(store.as_ref().is_none_or(|s|s.is_empty()));
+        };
+        // App default Unicode, explicit legacy override, re-enable, then
+        // RIS restores configured default even after a legacy-mode app.
+        assert_width(&mut b,&mut cells,&mut store,&mut m,true);
+        b.write(b"\x1b[?2027l");
+        assert_width(&mut b,&mut cells,&mut store,&mut m,false);
+        b.write(b"\x1b[?2027h");
+        assert_width(&mut b,&mut cells,&mut store,&mut m,true);
+        b.write(b"\x1b[?2027l\x1bc");
+        assert_width(&mut b,&mut cells,&mut store,&mut m,true);
+        b.write(format!("\x1b[2J\x1b[H{family}|🇦🇺|1️⃣|").as_bytes());
+        snap(&mut b,&mut cells,&mut store,&mut m);
+        for index in [0,3,6] {
+            assert_ne!(cells[index].flags&16,0);
+            assert_ne!(cells[index+1].flags&32,0);
+            assert_eq!(cells[index+2].ch,b'|' as u32);
+        }
+        assert_ne!(cells[0].flags&OVERFLOW,0);
+        assert_eq!(cells[6].combining,[0xfe0f,0x20e3]);
+    }
+    #[test]
     fn full_graphemes_sparse_damage_and_preview_lifetime() {
         use crate::grapheme_view::with_store;
         let mut b=backend();
@@ -1594,10 +1663,8 @@ mod tests {
         assert_eq!(cells[0].flags&OVERFLOW,OVERFLOW);
         assert_eq!(suffix(&store,0),vec![0x308]);
         let text=full_text(&cells,&store);
-        // Pinned Ghostty normalizes the keycap VS16 into width/style state;
-        // the render-state codepoint sequence for this input is 1 + U+20E3.
-        // ZWJ, skin tone and all stored suffix scalars remain exact.
-        for expected in [long,"|界|","👩🏽‍💻","👨‍👩‍👧‍👦","🇦🇺","1\u{20e3}"]{
+        // Unicode mode retains emoji presentation and grapheme suffixes.
+        for expected in [long,"|界|","👩🏽‍💻","👨‍👩‍👧‍👦","🇦🇺","1️⃣"]{
             assert!(text.contains(expected),"missing {expected:?} in {text:?}");
         }
         assert_eq!(cells[1].ch,b'|' as u32);

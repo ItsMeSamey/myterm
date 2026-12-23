@@ -97,6 +97,10 @@ Arch package recipe is in `PKGBUILD`.
   claiming `TERM=xterm-kitty`. `TERM=xterm-256color` remains the conservative
   terminfo profile. Qt application shortcuts are separate from Ghostty's
   negotiated keyboard encoder.
+- Unicode grapheme width defaults to Ghostty's Unicode mode (joined emoji
+  occupy one two-column cell, not several codepoint cells). Applications
+  retain DECSET/DECRST 2027 control for compatibility with legacy width
+  calculations; a full terminal reset restores the Unicode default.
 - OSC 9/777 notifications and complete standalone plain OSC 99 notifications
   are delivered over the standard desktop D-Bus interface asynchronously.
   A normal BEL stays silent; Codex foreground BEL falls back to a generic
