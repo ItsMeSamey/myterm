@@ -19,6 +19,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QtMath>
 #include <QPointer>
 #include <QFontMetricsF>
 #include <QHash>
@@ -75,6 +76,25 @@ struct SessionDeleter {
     void operator()(MytermSession *session) const { myterm_free(session); }
 };
 using Session = std::unique_ptr<MytermSession, SessionDeleter>;
+
+// Braille is often used as a 2x4 subcell graphics grid. Font glyph ink
+// occupies only its em box, leaving an extra seam at every cell boundary.
+// Place the dots on the periodic cell grid instead, independently of
+// baseline, font stretch, style, DPI or pane preview transform. No sprite,
+// texture, shaping run or per-cell allocation is needed.
+bool drawBrailleCell(QPainter &painter,const MytermCell &cell,int x,int y,int w,int h,QColor color) {
+    if(cell.ch<0x2800||cell.ch>0x28ff||cell.combining[0]||cell.combining[1])return false;
+    const unsigned mask=cell.ch-0x2800;
+    const qreal dx=w/2.,dy=h/4.,dot=std::min(dx,dy)*.6;
+    constexpr unsigned bits[4][2]={{0,3},{1,4},{2,5},{6,7}};
+    for(unsigned row=0;row<4;++row) {
+        const qreal top=y+(row+.5)*dy-dot/2;
+        for(unsigned col=0;col<2;++col)if(mask&(1u<<bits[row][col]))
+            painter.fillRect(QRectF(x+(col+.5)*dx-dot/2,top,dot,dot),color);
+    }
+    return true;
+}
+
 
 // Shared weak cache of font style configurations, no pane-owned atlas.
 struct FontSet {
@@ -278,6 +298,8 @@ public:
                 if(!cell.ch || cell.ch==' ' || (cell.flags&MYTERM_SPACER)){++col;continue;}
                 const uint32_t fg=cell.fg, style=cell.flags&(MYTERM_BOLD|MYTERM_ITALIC);
                 const int x=int(col)*cw;
+                const int span=(cell.flags&MYTERM_WIDE)&&col+1<meta.cols?2:1;
+                if(drawBrailleCell(painter,cell,x,int(row)*ch,span*cw,ch,rgb(fg))){++col;continue;}
                 painter.setPen(rgb(fg));
                 painter.setFont(font->styles[(style&MYTERM_BOLD?1:0)|(style&MYTERM_ITALIC?2:0)]);
                 text.clear();
@@ -483,6 +505,143 @@ public:
     }
     // A deterministic raster oracle uses the same paintContents/visitImage
     // entry points as the widget, with no readback or counters in normal use.
+    bool verifyBrailleGrid() {
+        const auto savedMeta=meta_;auto savedCells=std::move(cells_);
+        const auto savedSelection=selection_;const auto savedBg=defaultBg_;
+        const bool pass=[&]() {
+            constexpr int cols=16,rows=20;
+            meta_={};meta_.cols=cols;meta_.rows=rows;meta_.cursor_shape=MYTERM_CURSOR_HIDDEN;
+            defaultBg_=Qt::black;
+            cells_.assign(cols*rows,MytermCell{0,0xffffff,0,MYTERM_DEFAULT_BG,{}});
+            for(unsigned i=0;i<256;++i) {
+                // Different colors, explicit background and font styles
+                // prove that the geometry is independent of styling.
+                cells_[i]={0x2800+i,0x30c080+(i%3)*0x100a03,0x142030,
+                           uint32_t((i%4)|((i%2)?MYTERM_DEFAULT_BG:0)),{}};
+            }
+            MytermSelection sel{};sel.active=1;sel.anchor=0;sel.end=127;setSelectionFixture(sel);
+            for(int r=16;r<18;++r)for(int c=0;c<2;++c)cells_[r*cols+c]={0x28ff,0xffffff,0,MYTERM_DEFAULT_BG,{}};
+            // Non-braille symbols and braille+combining marks stay on the
+            // previous text path. Include genuinely wide fallback cells.
+            const uint32_t mixed[]={0x2500,0x2502,0x253c,0x2588,0x2592,0xe0b0,0xe0b2,0x754c,0,0x1f642,0,0x28ff,0x03bb};
+            for(unsigned c=0;c<std::size(mixed);++c) {
+                auto &cell=cells_[18*cols+c];cell.ch=mixed[c];cell.fg=0xffb376;
+                if(c==7||c==9)cell.flags|=MYTERM_WIDE;
+                if(c==8||c==10)cell.flags|=MYTERM_SPACER;
+                if(c==11)cell.combining[0]=0x301;
+            }
+            cells_[19*cols]={0x28ff,0x88eeff,0,MYTERM_DEFAULT_BG|MYTERM_WIDE,{}};
+            cells_[19*cols+1].flags|=MYTERM_SPACER;
+            const QRect grid(0,0,cols*cellWidth_,rows*cellHeight_);
+            const unsigned bits[4][2]={{0,3},{1,4},{2,5},{6,7}};
+            for(qreal dpr:{1.,1.25,2.})for(qreal scale:{1.,.72}) {
+                const qreal factor=dpr*scale;
+                if(std::min(cellWidth_/2.,cellHeight_/4.)*factor<2.)continue;
+                QImage rendered(QSize(qCeil(grid.width()*factor),qCeil(grid.height()*factor)),QImage::Format_ARGB32_Premultiplied);
+                rendered.setDevicePixelRatio(dpr);rendered.fill(Qt::black);
+                {QPainter p(&rendered);p.scale(scale,scale);paintContents(p,QRegion(grid));}
+                auto bin=[&](qreal l,qreal r){return std::pair<int,int>{qCeil(l*factor-.5),qCeil(r*factor-.5)};};
+                auto pattern=[&](int x,int y,int w,int h,unsigned mask,QColor fg,QColor bg) {
+                    for(unsigned r=0;r<4;++r)for(unsigned c=0;c<2;++c) {
+                        const auto [l,rr]=bin(x+c*w/2.,x+(c+1)*w/2.);
+                        const auto [t,b]=bin(y+r*h/4.,y+(r+1)*h/4.);
+                        int ink=0; qreal sumX=0,sumY=0;
+                        for(int yy=t;yy<b;++yy)for(int xx=l;xx<rr;++xx) {
+                            const auto color=rendered.pixelColor(xx,yy);
+                            if(color==fg){++ink;sumX+=xx+.5;sumY+=yy+.5;}
+                            else if(color!=bg) {
+                                const qreal lx=(xx+.5)/factor-x,ly=(yy+.5)/factor-y;
+                                // Qt's non-antialiased fractional rectangle fill
+                                // can assign a boundary pixel to the neighboring
+                                // cell's differently colored background.
+                                if(lx>1./factor&&lx<w-1./factor&&ly>1./factor&&ly<h-1./factor){
+                                    fprintf(stderr,"Braille unexpected interior color %d,%d actual=%08x expected=%08x\n",xx,yy,color.rgba(),bg.rgba());return false;
+                                }
+                            }
+                        }
+                        const bool set=mask&(1u<<bits[r][c]);
+                        if(set!=bool(ink))return false;
+                        if(ink&&(std::abs(sumX/ink-(x+(c+.5)*w/2.)*factor)>1.01||
+                                 std::abs(sumY/ink-(y+(r+.5)*h/4.)*factor)>1.01))return false;
+                    }return true;
+                };
+                for(unsigned i=0;i<256;++i) {
+                    const auto &cell=cells_[i];
+                    const QColor bg=selected(i)?effectiveBg(i):(cell.flags&MYTERM_DEFAULT_BG?defaultBg_:rgb(cell.bg));
+                    if(!pattern(int(i%cols)*cellWidth_,int(i/cols)*cellHeight_,cellWidth_,cellHeight_,i,effectiveFg(i),bg)) {
+                        fprintf(stderr,"Braille pattern %02x failed dpr=%.2f scale=%.2f\n",i,double(dpr),double(scale));return false;
+                    }
+                }
+                if(!pattern(0,19*cellHeight_,2*cellWidth_,cellHeight_,255,rgb(cells_[19*cols].fg),defaultBg_))return false;
+                // Adjacent fully populated cells have the same pitch across
+                // boundaries as within a cell. Raster quantization can vary
+                // neighboring center distances by at most one pixel.
+                auto gaps=[&](bool vertical) {
+                    const int fixed=qFloor((vertical?cellWidth_/4.:(16+1./8)*cellHeight_)*factor);
+                    const auto [lo,hi]=vertical?bin(16*cellHeight_,18*cellHeight_):bin(0,2*cellWidth_);
+                    std::vector<double> centers;
+                    for(int i=lo;i<hi;) {
+                        auto ink=[&](int at){return rendered.pixelColor(vertical?fixed:at,vertical?at:fixed)==Qt::white;};
+                        if(!ink(i)){++i;continue;}const int from=i;
+                        while(i<hi&&ink(i))++i;
+                        centers.push_back((from+i)/2.);
+                    }
+                    if(centers.size()!=(vertical?8u:4u))return false;
+                    const double pitch=(vertical?cellHeight_/4.:cellWidth_/2.)*factor;
+                    for(size_t i=1;i<centers.size();++i)if(std::abs(centers[i]-centers[i-1]-pitch)>1.01)return false;
+                    return true;
+                };
+                if(!gaps(true)||!gaps(false)){fprintf(stderr,"Braille seam failed dpr=%.2f scale=%.2f\n",double(dpr),double(scale));return false;}
+                // Compare all mixed non-braille pixels with the exact former
+                // Qt drawText/clip path, with the same fractional transform.
+                QImage reference(rendered.size(),rendered.format());reference.setDevicePixelRatio(dpr);reference.fill(Qt::black);
+                {
+                    QPainter p(&reference);p.scale(scale,scale);QString text;
+                    for(unsigned c=0;c<std::size(mixed);++c) {
+                        const auto &cell=cells_[18*cols+c];if(!cell.ch)continue;
+                        const int x=int(c)*cellWidth_,y=18*cellHeight_,span=(cell.flags&MYTERM_WIDE)?2:1;
+                        p.setPen(rgb(cell.fg));p.setFont(fontSet_->styles[0]);text.clear();appendCell(text,cell);
+                        p.save();p.setClipRect(QRect(x,y,span*cellWidth_,cellHeight_),Qt::IntersectClip);
+                        p.drawText(QPointF(x,y+baseline_),text);p.restore();
+                    }
+                }
+                const auto [top,bottom]=bin(18*cellHeight_,19*cellHeight_);
+                for(int y=top;y<bottom;++y)for(int x=0;x<rendered.width();++x)
+                    if(rendered.pixel(x,y)!=reference.pixel(x,y)){fprintf(stderr,"Braille regression mixed x=%d y=%d\n",x,y);return false;}
+                // Dirty cell repaint, including a selected dot cell and a
+                // wide trailing spacer, must exactly match complete paint.
+                if(scale==1.) {
+                    QRegion dirty(QRect(3*cellWidth_,2*cellHeight_,cellWidth_,cellHeight_));
+                    dirty+=QRect(cellWidth_,19*cellHeight_,cellWidth_,cellHeight_);
+                    QImage partial=rendered.copy();partial.setDevicePixelRatio(dpr);
+                    {QPainter p(&partial);p.setClipRegion(dirty);p.fillRect(grid,Qt::magenta);paintContents(p,dirty);}
+                    if(partial!=rendered){fprintf(stderr,"Braille damage mismatch DPR %.2f\n",double(dpr));return false;}
+                }
+            }
+            // Actual paint loop, repeated full cells, vs the old clipped
+            // font shaping path. Same target and warm caches.
+            QImage bench(QSize(80*cellWidth_,24*cellHeight_),QImage::Format_ARGB32_Premultiplied);
+            MytermCell full{0x28ff,0xffffff,0,MYTERM_DEFAULT_BG,{}};
+            auto raster=[&](bool procedural){
+                QElapsedTimer timer;timer.start();
+                for(int repeat=0;repeat<12;++repeat){
+                    QPainter p(&bench);p.fillRect(bench.rect(),Qt::black);p.setPen(Qt::white);p.setFont(fontSet_->styles[0]);
+                    const QString text(QChar(0x28ff));
+                    for(int r=0;r<24;++r)for(int c=0;c<80;++c) {
+                        const int x=c*cellWidth_,y=r*cellHeight_;
+                        if(procedural)drawBrailleCell(p,full,x,y,cellWidth_,cellHeight_,Qt::white);
+                        else {p.save();p.setClipRect(QRect(x,y,cellWidth_,cellHeight_),Qt::IntersectClip);p.drawText(QPointF(x,y+baseline_),text);p.restore();}
+                    }
+                }return timer.nsecsElapsed()/1000;
+            };
+            const auto old=raster(false),now=raster(true);
+            fprintf(stderr,"Braille grid all 256 patterns, seams, mixed glyphs, wide, selection, fractional DPR/scale, damage PASS; %dx%d legacy=%lldus procedural=%lldus\n",
+                    cellWidth_,cellHeight_,(long long)old,(long long)now);
+            return true;
+        }();
+        meta_=savedMeta;cells_=std::move(savedCells);setSelectionFixture(savedSelection);defaultBg_=savedBg;
+        return pass;
+    }
     bool verifyDamagePainting() {
         const auto savedMeta=meta_;
         auto savedCells=std::move(cells_);
@@ -855,6 +1014,13 @@ protected:
                 const QColor color = effectiveFg(index);
                 const uint32_t style = cell.flags & (MYTERM_BOLD | MYTERM_ITALIC | MYTERM_UNDERLINE | MYTERM_STRIKE);
                 const int x = margin + static_cast<int>(col) * cellWidth_;
+                const int span=(cell.flags&MYTERM_WIDE)&&col+1<meta_.cols?2:1;
+                if(drawBrailleCell(painter,cell,x,y,span*cellWidth_,cellHeight_,color)) {
+                    drawDecorations(painter,style,color,x,y,span*cellWidth_);
+                    if(work)++work->fgCells;
+                    ++col;
+                    continue;
+                }
                 painter.setPen(color);
                 painter.setFont(fontSet_->styles[(style & MYTERM_BOLD ? 1 : 0) | (style & MYTERM_ITALIC ? 2 : 0)]);
                 if (asciiCell(cell)) {
@@ -871,7 +1037,6 @@ protected:
                     drawDecorations(painter, style, color, x, y,
                                     static_cast<int>(col - start) * cellWidth_);
                 } else {
-                    const int span = (cell.flags & MYTERM_WIDE) && col + 1 < meta_.cols ? 2 : 1;
                     glyph_.clear();
                     appendCell(glyph_, cell);
                     painter.save();
@@ -1356,6 +1521,7 @@ private:
         } else {
             painter.fillRect(box, cursor);
             if (!(cell.flags & MYTERM_SPACER) && cell.ch) {
+                if(drawBrailleCell(painter,cell,box.x(),box.y(),box.width(),box.height(),rgb(cell.bg)))return;
                 painter.setPen(rgb(cell.bg));
                 painter.setFont(fontSet_->styles[(cell.flags & MYTERM_BOLD ? 1 : 0) | (cell.flags & MYTERM_ITALIC ? 2 : 0)]);
                 QString glyph;
@@ -2190,7 +2356,7 @@ int main(int argc, char **argv) {
     TestNotificationSink sink;
     if(damageTesting) {
         auto *view=window.activeView();if(!view||!view->ready())return 1;
-        return view->verifyDamagePainting()&&view->verifyStaticImageDamage()?0:1;
+        return view->verifyBrailleGrid()&&view->verifyDamagePainting()&&view->verifyStaticImageDamage()?0:1;
     }
     if(notificationTesting) {
         auto bus=QDBusConnection::sessionBus();
