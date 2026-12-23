@@ -2100,7 +2100,7 @@ public:
             const auto i=index_.value(it->first,-1);
             if(i>=0&&!entries_[i].live)++it;else it=frozen_.erase(it);
         }
-        layoutCards();ensureVisible(selected_);if(!visualSuspended_)update();
+        layoutCards();if(isVisible())ensureVisible(selected_);if(!visualSuspended_)update();
     }
     void projectSelection(int index){setSelected(index);}
     const QList<Entry> &entries()const{return entries_;}
@@ -2176,7 +2176,7 @@ public:
         std::vector<MytermCell>().swap(scratch_);graphemes_.reset();QString().swap(text_);
     }
 protected:
-    void showEvent(QShowEvent *event)override{QWidget::showEvent(event);updateLive();}
+    void showEvent(QShowEvent *event)override{QWidget::showEvent(event);layoutCards();ensureVisible(selected_);updateLive();}
     void hideEvent(QHideEvent *event)override{for(auto &v:liveVisible_)if(v)v->setLivePreview(false);liveVisible_.clear();QWidget::hideEvent(event);}
     void wheelEvent(QWheelEvent *event)override{
         const int delta=event->pixelDelta().y()?event->pixelDelta().y():event->angleDelta().y()/2;
