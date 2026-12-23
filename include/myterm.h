@@ -45,6 +45,12 @@ typedef struct MytermSnapshot {
  uint32_t default_bg;     /* authoritative terminal palette, even with no default cells */
 } MytermSnapshot;
 typedef struct MytermDamageSpan { uint16_t first,last; } MytermDamageSpan;
+typedef struct MytermImageDamage {
+ uint64_t revision, previous;
+ int64_t x0,y0,x1,y1;
+ uint32_t kind;
+} MytermImageDamage;
+
 /* Null cwd/shell uses inherited cwd and user's shell. 2..512 cols, 1..256 rows;
    history is capped by core. Null on error; inspect myterm_last_error(). */
 MytermSession *myterm_new(uint32_t cols, uint32_t rows, uint32_t history,
@@ -272,6 +278,7 @@ int myterm_set_cell_size(MytermSession*,uint32_t,uint32_t);
 size_t myterm_snapshot_update(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t previous_cols,uint32_t previous_rows,uint64_t *damage);
 size_t myterm_snapshot_update_spans(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t previous_cols,uint32_t previous_rows,uint64_t *damage,MytermDamageSpan *spans);
 size_t myterm_snapshot_update_spans_images(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t,uint32_t,uint64_t*,MytermDamageSpan*,uint64_t,uint64_t*);
+size_t myterm_snapshot_update_image_damage(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t,uint32_t,uint64_t*,MytermDamageSpan*,uint64_t,MytermImageDamage*);
 void myterm_release_render_cache(MytermSession*);
 size_t myterm_visit_images(MytermSession*,uint32_t,MytermImageFn,void*);
 int myterm_visit_images_at(MytermSession*, uint32_t, uint64_t, void (*)(void*,const MytermImage*), void*);

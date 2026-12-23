@@ -286,6 +286,7 @@ pub(super) struct Backend {
     compression_due: Option<Instant>,
     last_image_generation: u64,
     image_revision: u64,
+    last_graphics_damage: crate::MytermImageDamage,
     last_image_screen: Option<GhosttyTerminalScreen>,
     trailing_escape: bool,
     image_bytes: u64,
@@ -319,6 +320,7 @@ impl Backend {
             compression_due: None,
             last_image_generation: 0,
             image_revision: 0,
+            last_graphics_damage: Default::default(),
             last_image_screen: None,
             trailing_escape: false,
             image_bytes: 0,
@@ -812,7 +814,7 @@ impl Backend {
                             })
                         })
                         .unwrap_or(false);
-                        let compare = exact && !force && (m.has_images == 0 || stable_images);
+                        let compare = exact && !force && (m.has_images == 0 || revision!=0);
                         let mut change = RowDamage::new(cols as u16);
                         let mut emit = |x: usize, mut value: MytermCell| {
                             if wrap && x + 1 == cols as usize {
@@ -963,7 +965,26 @@ impl Backend {
             }
             r.placements_next.sort_unstable_by_key(|p|(p.layer,p.z,p.id));
             if r.image_key!=Some(key)||r.placements_next!=r.placements||complete!=r.image_complete{
+                let previous=self.image_revision;
                 self.image_revision=self.image_revision.wrapping_add(1).max(1);
+                let mut damage=crate::MytermImageDamage{revision:self.image_revision,previous,kind:2,..Default::default()};
+                // The old and new complete ordered vectors cover all
+                // possible changed image pixels, including overlapping or
+                // removed placements. Different screen/scale is full fallback.
+                if complete&&r.image_complete&&r.image_key.is_some_and(|old|old.1==key.1&&old.2==key.2){
+                    damage.kind=0;
+                    let (cw,ch)=(i64::from(key.2.0),i64::from(key.2.1));
+                    let (gw,gh)=(cw*i64::from(self.size.cols),ch*i64::from(self.size.rows));
+                    for p in r.placements.iter().chain(&r.placements_next){
+                        let x=i64::from(p.col)*cw+i64::from(p.offset_x);
+                        let y=i64::from(p.row)*ch+i64::from(p.offset_y);
+                        let (x0,y0,x1,y1)=(x.clamp(0,gw),y.clamp(0,gh),(x+i64::from(p.dest_w)).clamp(0,gw),(y+i64::from(p.dest_h)).clamp(0,gh));
+                        if x0>=x1||y0>=y1{continue;}
+                        if damage.kind==0{damage.kind=1;damage.x0=x0;damage.y0=y0;damage.x1=x1;damage.y1=y1;}
+                        else{damage.x0=damage.x0.min(x0);damage.y0=damage.y0.min(y0);damage.x1=damage.x1.max(x1);damage.y1=damage.y1.max(y1);}
+                    }
+                }
+                self.last_graphics_damage=damage;
             }
             std::mem::swap(&mut r.placements,&mut r.placements_next);
             r.image_key=Some(key);
@@ -973,6 +994,11 @@ impl Backend {
         // Never certify a synchronized-output render that hasn't consumed the
         // current graphics storage state, nor an incomplete iterator.
         Some(if r.image_complete&&r.generation==self.generation&&key.1.is_some(){self.image_revision}else{0})
+    }
+    pub(super) fn image_damage(&self,previous:u64,revision:u64)->crate::MytermImageDamage{
+        if revision!=0&&previous==revision{return crate::MytermImageDamage{revision,previous,..Default::default()};}
+        if revision!=0&&previous!=0&&self.last_graphics_damage.previous==previous&&self.last_graphics_damage.revision==revision{return self.last_graphics_damage;}
+        crate::MytermImageDamage{revision,previous,kind:2,..Default::default()}
     }
     pub fn visit_images(
         &mut self,layer:u32,callback:unsafe extern "C" fn(*mut c_void,*const MytermImage),userdata:*mut c_void,
@@ -1516,6 +1542,10 @@ mod tests {
         assert_eq!(stale.count,0);
         let changed=snap(&mut b,&mut cells,&mut meta,&mut damage,&mut spans,a,false);
         assert_ne!(changed,0);assert_ne!(changed,a);
+        let d=b.image_damage(a,changed);assert_eq!(d.kind,1);
+        assert!(d.x0<d.x1&&d.y0<d.y1);
+        assert_eq!(b.image_damage(0,changed).kind,2);
+
         let mut current=Observed::default();
         assert!(b.visit_images_at(2,changed,capture,(&mut current as *mut Observed).cast()));
         assert_eq!(current.pixels,[0,255,0,255]);
@@ -1523,6 +1553,10 @@ mod tests {
         assert!(!b.visit_images_at(2,changed,capture,(&mut stale as *mut Observed).cast()));
         let moved=snap(&mut b,&mut cells,&mut meta,&mut damage,&mut spans,changed,false);
         assert_ne!(moved,0);assert_ne!(moved,changed);
+        let moved_damage=b.image_damage(changed,moved);assert_eq!(moved_damage.kind,1);
+        assert!(moved_damage.y0<=d.y0&&moved_damage.y1>=d.y1);
+        assert_eq!(b.image_damage(a,moved).kind,2,"skipped snapshot must repaint full");
+
         b.release_render();
         let reopened=snap(&mut b,&mut cells,&mut meta,&mut damage,&mut spans,moved,false);
         assert_ne!(reopened,0);assert_ne!(reopened,moved);

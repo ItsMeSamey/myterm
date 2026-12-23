@@ -80,6 +80,16 @@ pub struct MytermDamageSpan {
     pub last: u16,
 }
 
+// Bounds are sent physical cell pixels; kind 0=unchanged, 1=bounds, 2=full.
+#[repr(C)]
+#[derive(Copy,Clone,Debug,Default,PartialEq,Eq)]
+pub struct MytermImageDamage {
+    pub revision:u64,
+    pub previous:u64,
+    pub x0:i64,pub y0:i64,pub x1:i64,pub y1:i64,
+    pub kind:u32,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 struct Size {
     cols: u32,
@@ -873,6 +883,27 @@ pub unsafe extern "C" fn myterm_snapshot_update_spans_images(
     let size=b.viewport_size();
     let force=previous_cols!=size.cols||previous_rows!=size.rows;
     unsafe{b.snapshot_detail_images(cells,capacity,meta,damage,spans,force,previous_image,image)}
+}
+/// Exact image extent on consecutive complete snapshots; otherwise a full
+/// graphics repaint is required. Older versioned and legacy APIs are kept.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_snapshot_update_image_damage(
+    session:*mut MytermSession,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
+    previous_cols:u32,previous_rows:u32,damage:*mut u64,spans:*mut MytermDamageSpan,
+    previous_image:u64,image:*mut MytermImageDamage
+)->usize{
+    let Some(s)=(unsafe{session.as_ref()})else{return 0;};
+    let mut b=mutex(&s.terminal);
+    let size=b.viewport_size();
+    let force=previous_cols!=size.cols||previous_rows!=size.rows;
+    let mut revision=0u64;
+    let needed=unsafe{b.snapshot_detail_images(cells,capacity,meta,damage,spans,force,previous_image,&mut revision)};
+    if !image.is_null(){
+        let d=if capacity<needed||cells.is_null()||force{MytermImageDamage{revision,previous:previous_image,kind:2,..Default::default()}}
+            else{b.image_damage(previous_image,revision)};
+        unsafe{image.write(d);}
+    }
+    needed
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_set_cell_size(

@@ -480,7 +480,7 @@ public:
     bool verifyStaticImageDamage(){
         // A real PTY renders a Kitty placement, then waits for an input
         // line before changing unrelated terminal cells.
-        if(!sendInput(QByteArray(R"(stty -echo; printf '\033[2J\033[3;2H\033_Ga=T,t=d,f=32,s=1,v=1,i=42,c=2,r=2,C=1,q=2;/wAA/w==\033\\\033[10;10H%s%s' IMG_ READY; read -r x; printf '\033[12;20H%s%s' IMG_ CHANGE; read -r x; stty echo)")+"\n"))return false;
+        if(!sendInput(QByteArray(R"(stty -echo; printf '\033[2J\033[3;2H\033_Ga=T,t=d,f=32,s=1,v=1,i=42,c=2,r=2,C=1,q=2;/wAA/w==\033\\\033[10;10H%s%s' IMG_ READY; read -r x; printf '\033[12;20H%s%s' IMG_ CHANGE; read -r x; printf '\033[3;2H\033_Ga=T,t=d,f=32,s=1,v=1,i=42,c=2,r=2,C=1,q=2;AP8A/w==\033\\\033[12;20H%s%s' IMG_ REPLACE; read -r x; stty echo)")+"\n"))return false;
         auto wait=[&](QStringView marker){QElapsedTimer t;t.start();while(t.elapsed()<2000){QApplication::processEvents();refresh();if(meta_.has_images&&imageRevision_&&visibleText().contains(marker))return true;QThread::msleep(5);}return false;};
         if(!wait(u"IMG_READY")){fprintf(stderr,"static image fixture not ready: image=%u revision=%llu text=%s\n",meta_.has_images,(unsigned long long)imageRevision_,visibleText().toUtf8().constData());return false;}
         const auto revision=imageRevision_;
@@ -502,8 +502,20 @@ public:
         {QPainter p(&old);p.setClipRegion(dirty);paintContents(p,dirty,&dirtyWork);}
         const bool same=old==full;
         fprintf(stderr,"Static image damage parity=%d dirty=%dx%d / %dx%d, bg=%zu/%zu fg=%zu/%zu\n",int(same),dirty.boundingRect().width(),dirty.boundingRect().height(),width(),height(),dirtyWork.bgCells,allWork.bgCells,dirtyWork.fgCells,allWork.fgCells);
+        if(!same||dirtyWork.bgCells>=allWork.bgCells||dirtyWork.fgCells>=allWork.fgCells)return false;
+        saved=std::move(damageCallback_);dirty=QRegion{};damageCallback_=[&](const QRegion &r){dirty+=r;};
+        if(!sendInput("\n",false)||!wait(u"IMG_REPLACE")){damageCallback_=std::move(saved);return false;}
+        damageCallback_=std::move(saved);
+        if(imageRevision_==revision||dirty.isEmpty()||dirty.boundingRect()==rect())return false;
+        QImage replaced(size(),QImage::Format_ARGB32_Premultiplied);replaced.fill(Qt::black);
+        PaintWork replacedFull{},replacedPartial{};
+        {QPainter p(&replaced);paintContents(p,QRegion(rect()),&replacedFull);}
+        {QPainter p(&full);p.setClipRegion(dirty);paintContents(p,dirty,&replacedPartial);}
+        const auto green=replaced.pixelColor(pixel);
+        const bool exact=full==replaced&&green.green()>200&&green.red()<30;
+        fprintf(stderr,"Changed image bounds parity=%d dirty=%dx%d / %dx%d, bg=%zu/%zu fg=%zu/%zu\n",int(exact),dirty.boundingRect().width(),dirty.boundingRect().height(),width(),height(),replacedPartial.bgCells,replacedFull.bgCells,replacedPartial.fgCells,replacedFull.fgCells);
         sendInput("\n",false);
-        return same&&dirtyWork.bgCells<allWork.bgCells&&dirtyWork.fgCells<allWork.fgCells;
+        return exact&&replacedPartial.bgCells<replacedFull.bgCells&&replacedPartial.fgCells<replacedFull.fgCells;
     }
     bool verifySelectionPerformance() {
         if(!meta_.rows || !meta_.cols || cells_.empty())return false;
@@ -1234,10 +1246,10 @@ private:
         MytermSnapshot current{};
         std::array<uint64_t,4> rows{};std::array<MytermDamageSpan,maxRows> spans{};
         const auto previous=meta_;
-        uint64_t imageRevision=0;
+        MytermImageDamage graphics{};
         const auto previousImage=imageRevision_;
-        const auto snapshot=[&](bool force){return myterm_snapshot_update_spans_images(session_.get(),cells_.data(),cells_.size(),&current,
-            force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&imageRevision);};
+        const auto snapshot=[&](bool force){return myterm_snapshot_update_image_damage(session_.get(),cells_.data(),cells_.size(),&current,
+            force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&graphics);};
         size_t required=snapshot(cells_.empty());
         if(required>static_cast<size_t>(maxCols)*maxRows)return;
         if(required>cells_.size()){
@@ -1250,14 +1262,21 @@ private:
         if(selectionActive_&&(moved||geometry))clearSelection();
         cells_.resize(required);
         if(cells_.capacity()>8192 && cells_.capacity()>required*3)std::vector<MytermCell>(cells_).swap(cells_);
+        const auto imageRevision=graphics.revision;
         meta_=current;imageRevision_=imageRevision;updatePointer(QApplication::keyboardModifiers());
         QRegion damage;
         const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
         const auto oldBg=defaultBg_;defaultBg_=rgb(current.default_bg);
         const bool imagesChanged=(current.has_images||previous.has_images)&&
             (current.has_images!=previous.has_images||!imageRevision||imageRevision!=previousImage);
-        if(oldBg!=defaultBg_||geometry||moved||current.exited!=previous.exited||current.exit_code!=previous.exit_code||imagesChanged)damage=rect();
+        const bool graphicsFull=imagesChanged&&(current.has_images!=previous.has_images||!imageRevision||graphics.kind==2);
+        if(oldBg!=defaultBg_||geometry||moved||current.exited!=previous.exited||current.exit_code!=previous.exit_code||graphicsFull)damage=rect();
         else {
+            if(imagesChanged&&graphics.kind==1){
+                const qreal sx=qreal(cellWidth_)/std::max(1,sentCellWidth_),sy=qreal(cellHeight_)/std::max(1,sentCellHeight_);
+                QRectF box(margin+graphics.x0*sx,margin+graphics.y0*sy,(graphics.x1-graphics.x0)*sx,(graphics.y1-graphics.y0)*sy);
+                damage+=box.toAlignedRect().adjusted(-1,-1,1,1).intersected(rect());
+            }
             const int halo=int(fontSet_->horizontalBleed)+1;
             for(uint32_t y=0;y<current.rows;++y){const auto span=spans[y];if(span.first>=span.last)continue;
                 const int lo=std::max(0,int(span.first)-halo),hi=std::min(int(current.cols),int(span.last)+halo);
