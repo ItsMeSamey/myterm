@@ -35,6 +35,9 @@ width, and no external Python kitten.
   pane closes, and are individually limited to 32 MiB.
 - Ctrl+Shift+mouse overrides application capture for local selection; otherwise
   the active VT application receives negotiated mouse reports and pointer shapes.
+- Continuous/high-resolution local scrolling accumulates logical pixels (one
+  terminal row per cell height); physical wheel detents retain their existing
+  line notch multiplier, including compositor-scaled wheel events.
 - Exited shells retain their final output and status; press Enter to close
   just the exited pane or tab (or the window if it was the last one).
 - Shift+PageUp/PageDown or Ctrl+Shift+PageUp/PageDown: scroll history.

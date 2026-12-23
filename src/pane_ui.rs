@@ -24,6 +24,8 @@ const MOUSE_RELEASE: u32 = 4;
 const MOUSE_WHEEL: u32 = 5;
 const MOUSE_FINISH: u32 = 6;
 const MOUSE_AUTOSCROLL: u32 = 7;
+const WHEEL_PIXEL_SOURCE: u32 = 1;
+const WHEEL_GESTURE_RESET: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub struct MytermPaneMouseEvent {
     pub display_offset: u32,
     pub cols: u32,
     pub rows: u32,
+    pub wheel_flags: u32,
     pub x: f64,
     pub y: f64,
     pub cell_w: u32,
@@ -112,6 +115,7 @@ pub struct MytermPaneUi {
     last_mouse: (f64, f64),
     last_double: Option<(Instant, f64, f64)>,
     wheel_app: bool,
+    wheel_precise: bool,
     wheel_angle: (i32, i32),
     wheel_pixel: (i32, i32),
     keys_down: KeyBits,
@@ -130,6 +134,7 @@ impl Default for MytermPaneUi {
             last_mouse: (0., 0.),
             last_double: None,
             wheel_app: false,
+            wheel_precise: false,
             wheel_angle: (0, 0),
             wheel_pixel: (0, 0),
             keys_down: KeyBits::default(),
@@ -316,21 +321,37 @@ impl MytermPaneUi {
                     plan.zoom = e.angle_y.signum();
                     plan.handled = 1;
                 } else {
-                    if app != self.wheel_app {
+                    // Qt Wayland supplies both angle and pixel deltas for
+                    // continuous axes *and physical wheels*. The source flag
+                    // distinguishes them; application mouse reporting keeps
+                    // the existing discrete protocol conversion.
+                    let has_pixels = e.pixel_x != 0 || e.pixel_y != 0;
+                    let has_angles = e.angle_x != 0 || e.angle_y != 0;
+                    let precise = !app && (
+                        (e.wheel_flags & WHEEL_PIXEL_SOURCE != 0 && (has_pixels || self.wheel_precise))
+                            || (!has_angles && has_pixels)
+                    );
+                    if app != self.wheel_app || precise != self.wheel_precise
+                        || (!app && e.wheel_flags & WHEEL_GESTURE_RESET != 0)
+                    {
                         self.wheel_angle = (0, 0);
                         self.wheel_pixel = (0, 0);
                         self.wheel_app = app;
+                        self.wheel_precise = precise;
                     }
-                    self.wheel_angle.0 = self.wheel_angle.0.saturating_add(e.angle_x);
-                    self.wheel_angle.1 = self.wheel_angle.1.saturating_add(e.angle_y);
-                    let mut steps = (self.wheel_angle.0 / 120, self.wheel_angle.1 / 120);
-                    self.wheel_angle = (self.wheel_angle.0 % 120, self.wheel_angle.1 % 120);
-                    if e.angle_x == 0 && e.angle_y == 0 && (e.pixel_x != 0 || e.pixel_y != 0) {
-                        let (w, h) = (e.cell_w.max(1) as i32, e.cell_h.max(1) as i32);
+                    let steps;
+                    if precise || (!has_angles && has_pixels) {
+                        let (w, h) = (e.cell_w.clamp(1, i32::MAX as u32) as i32,
+                                      e.cell_h.clamp(1, i32::MAX as u32) as i32);
                         self.wheel_pixel.0 = self.wheel_pixel.0.saturating_add(e.pixel_x);
                         self.wheel_pixel.1 = self.wheel_pixel.1.saturating_add(e.pixel_y);
                         steps = (self.wheel_pixel.0 / w, self.wheel_pixel.1 / h);
                         self.wheel_pixel = (self.wheel_pixel.0 % w, self.wheel_pixel.1 % h);
+                    } else {
+                        self.wheel_angle.0 = self.wheel_angle.0.saturating_add(e.angle_x);
+                        self.wheel_angle.1 = self.wheel_angle.1.saturating_add(e.angle_y);
+                        steps = (self.wheel_angle.0 / 120, self.wheel_angle.1 / 120);
+                        self.wheel_angle = (self.wheel_angle.0 % 120, self.wheel_angle.1 % 120);
                     }
                     if app {
                         for (n, pos, neg) in [(steps.1, 4, 5), (steps.0, 6, 7)] {
@@ -345,7 +366,7 @@ impl MytermPaneUi {
                             }
                         }
                     } else if steps.1 != 0 {
-                        plan.scroll = steps.1.saturating_mul(3).clamp(-96, 96);
+                        plan.scroll = (if precise { steps.1 } else { steps.1.saturating_mul(3) }).clamp(-96, 96);
                         if self.pending_select.is_some()&&self.local_buttons&LEFT!=0 {
                             self.pending_select=None;self.dragging=true;op=SelectOp::BeginDrag(index_at(e));
                         }else if self.dragging && self.local_buttons & LEFT != 0 {
@@ -1273,6 +1294,47 @@ mod tests {
             (0, 0, 1)
         );
     }
+    #[test]
+    fn continuous_pixels_and_physical_detents_keep_separate_accumulators() {
+        // The flags occupy the existing C ABI alignment padding.
+        assert_eq!(std::mem::offset_of!(MytermPaneMouseEvent, x),40);
+        assert_eq!(std::mem::size_of::<MytermPaneMouseEvent>(),96);
+        let mut p=MytermPaneUi::default();
+        let mut reports=[MaybeUninit::<MytermPaneMouseReport>::uninit();64];
+        let mut e=MytermPaneMouseEvent{kind:MOUSE_WHEEL,cols:80,rows:24,cell_w:9,cell_h:21,
+            wheel_flags:WHEEL_PIXEL_SOURCE,angle_y:144,pixel_y:12,..Default::default()};
+        // Actual Qt Wayland continuous event: both fields populated.
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,1); // 24 pixels -> one row, remainder 3
+        e.pixel_y=0;e.angle_y=3; // fractional pixels rounded out by Qt, keep remainder
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
+        e.pixel_y=18;e.angle_y=216;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,1);
+        e.pixel_y=-21;e.angle_y=-252;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,-1);
+        e.pixel_y=20;e.angle_y=240;assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
+        // Actual physical wheel v120=300 and nonzero pixel fields must
+        // continue honoring the compositor's configured 2.5 multiplier.
+        e.wheel_flags=0;e.pixel_y=38;e.angle_y=300;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,6);
+        e.pixel_y=37;assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,9);
+        e.wheel_flags=WHEEL_PIXEL_SOURCE;e.pixel_y=1;e.angle_y=12;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0); // no stale 20px remainder
+        e.pixel_y=19;e.angle_y=228;assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
+        e.wheel_flags=WHEEL_PIXEL_SOURCE|WHEEL_GESTURE_RESET;e.pixel_y=0;e.angle_y=0;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
+        e.wheel_flags=WHEEL_PIXEL_SOURCE;e.pixel_y=1;e.angle_y=12;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
+        // Local pixel-only devices also move one row per cell, not three.
+        e.wheel_flags=0;e.angle_y=0;e.pixel_y=21;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,1);
+        // App-owned wheel events still use the negotiated discrete protocol,
+        // not local row accumulation, even for actual mixed continuous input.
+        e.mode=TRACKING;e.wheel_flags=WHEEL_PIXEL_SOURCE;e.angle_y=252;e.pixel_y=21;
+        let plan=p.mouse(&e,false,&mut reports).0;
+        assert_eq!((plan.reports,plan.scroll),(2,0));
+    }
+
     #[test]
     fn wheel_preserves_selection_and_extends_only_on_active_local_drag() {
         let mut p = MytermPaneUi::default();

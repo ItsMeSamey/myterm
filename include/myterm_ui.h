@@ -46,7 +46,8 @@ int32_t myterm_ui_card_neighbor(const MytermUiRect*,size_t count,size_t selected
 int32_t myterm_ui_hit_card(const MytermUiRect *,size_t count,int32_t x,int32_t y);
 typedef struct MytermPaneUi MytermPaneUi;
 typedef struct {uint32_t active,anchor,end;} MytermSelection;
-typedef struct {uint32_t kind,button,buttons,mods,mode,exited,display_offset,cols,rows;double x,y;uint32_t cell_w,cell_h;int32_t angle_x,angle_y,pixel_x,pixel_y;uint32_t double_click_ms,drag_distance;uint64_t generation;} MytermPaneMouseEvent;
+enum { MYTERM_WHEEL_PIXEL_SOURCE=1,MYTERM_WHEEL_GESTURE_RESET=2 };
+typedef struct {uint32_t kind,button,buttons,mods,mode,exited,display_offset,cols,rows,wheel_flags;double x,y;uint32_t cell_w,cell_h;int32_t angle_x,angle_y,pixel_x,pixel_y;uint32_t double_click_ms,drag_distance;uint64_t generation;} MytermPaneMouseEvent;
 typedef struct {uint32_t action,button,pressed,mods;double x,y;} MytermPaneMouseReport;
 typedef struct {uint32_t handled,focus,paste,return_bottom;int32_t scroll,zoom;uint32_t reports,projection_valid;MytermSelection selection;int32_t autoscroll;uint32_t refresh_required;} MytermPaneMousePlan;
 typedef struct {uint8_t *ptr;size_t len,cap;} MytermOwnedBytes;

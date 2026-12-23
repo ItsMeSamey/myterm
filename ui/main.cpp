@@ -67,6 +67,7 @@
 #include <optional>
 #include <functional>
 #include <limits>
+#include <cstddef>
 #include <cmath>
 #include <vector>
 #include <utility>
@@ -649,6 +650,28 @@ public:
     bool verifyScrollThumb(){
         if(!ready()||!meta_.history_size)return false;
         myterm_scroll_bottom(session_.get());refresh();hideScrollThumb();const auto geometry=size();const auto grid=QSize(int(meta_.cols),int(meta_.rows));
+        // Actual native probe delivered angle=12*pixel for continuous
+        // Wayland axes, and angle300/pixel38 for accelerated physical wheel.
+        // Exercise those same QWheelEvent fields through the real pane.
+        const QPoint center(width()/2,height()/2);
+        const auto continuous=[&](int pixels,Qt::ScrollPhase phase=Qt::NoScrollPhase){
+            QWheelEvent e(QPointF(center),mapToGlobal(center),QPoint(0,pixels),QPoint(0,12*pixels),Qt::NoButton,Qt::NoModifier,phase,false,Qt::MouseEventSynthesizedBySystem);
+            QApplication::sendEvent(this,&e);
+        };
+        continuous(cellHeight_/2,Qt::ScrollBegin);if(meta_.display_offset!=0)return false;
+        continuous(cellHeight_-cellHeight_/2);if(meta_.display_offset!=1)return false;
+        continuous(0,Qt::ScrollEnd);
+        myterm_scroll_bottom(session_.get());refresh();hideScrollThumb();
+        auto detent=[&](int px){
+            QWheelEvent e(QPointF(center),mapToGlobal(center),QPoint(0,px),QPoint(0,300),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false,Qt::MouseEventNotSynthesized);
+            QApplication::sendEvent(this,&e);
+        };
+        if(meta_.history_size>=15){
+            detent(38);if(meta_.display_offset!=6)return false;
+            detent(37);if(meta_.display_offset!=15)return false;
+            myterm_scroll_bottom(session_.get());refresh();hideScrollThumb();
+        }
+        fprintf(stderr,"MyTerm native continuous pixel scroll and physical wheel sensitivity PASS\n");
         QWheelEvent wheel(QPointF(width()/2,height()/2),mapToGlobal(QPoint(width()/2,height()/2)),QPoint(),QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
         QApplication::sendEvent(this,&wheel);
         if(!scrollThumbVisible_||!meta_.display_offset||scrollThumbRect().width()!=3)return false;
@@ -1706,8 +1729,15 @@ protected:
     }
     void wheelEvent(QWheelEvent *e) override {
         syncPending();if(!ready())return;
+        static_assert(sizeof(MytermPaneMouseEvent)==96&&offsetof(MytermPaneMouseEvent,x)==40,"mouse event ABI");
         auto m=mouseEventBase(5,e->position(),e->modifiers());
         m.angle_x=e->angleDelta().x();m.angle_y=e->angleDelta().y();m.pixel_x=e->pixelDelta().x();m.pixel_y=e->pixelDelta().y();
+        // Native continuous Wayland axes carry SynthesizedBySystem;
+        // physical detents carry NotSynthesized even with pixel deltas.
+        if(e->source()==Qt::MouseEventSynthesizedBySystem||e->phase()!=Qt::NoScrollPhase)
+            m.wheel_flags|=MYTERM_WHEEL_PIXEL_SOURCE;
+        if(e->phase()==Qt::ScrollBegin||e->phase()==Qt::ScrollEnd)
+            m.wheel_flags|=MYTERM_WHEEL_GESTURE_RESET;
         runMousePlan(m);e->accept();
     }
 
