@@ -3,6 +3,7 @@
 #include "keys.hpp"
 #include "wayland_trim.hpp"
 #include "page_stack.hpp"
+#include "notification_router.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -328,15 +329,14 @@ public:
     void setFontCallback(std::function<void(int)> cb){fontCallback_=std::move(cb);}
     void setZoomCallback(std::function<void()> cb) {zoomCallback_=std::move(cb);}
     void setGroupCallback(std::function<void(int)> cb){groupCallback_=std::move(cb);}
+    void setNoticeCallback(std::function<void(const QString&,const QString&)> cb){noticeCallback_=std::move(cb);}
     void dispatchNotices() {
         if(retired_)return;
         MytermNotice notice{};
         while(session_ && myterm_pane_take_notice(session_.get(), &notice)) {
             QString title=QString::fromUtf8(reinterpret_cast<const char*>(notice.title),notice.title_len);
             QString body=QString::fromUtf8(reinterpret_cast<const char*>(notice.body),notice.body_len);
-            QDBusMessage message=QDBusMessage::createMethodCall("org.freedesktop.Notifications","/org/freedesktop/Notifications","org.freedesktop.Notifications","Notify");
-            message.setArguments({QString("MyTerm"),QVariant::fromValue(quint32(0)),QString("myterm"),title.toHtmlEscaped(),body.toHtmlEscaped(),QStringList{},QVariantMap{{"desktop-entry",QString("myterm")}},int(-1)});
-            QDBusConnection::sessionBus().asyncCall(message);
+            if(noticeCallback_)noticeCallback_(title,body);
         }
     }
     void dispatchClipboard(){
@@ -2117,6 +2117,7 @@ private:
     std::shared_ptr<const FontSet> fontSet_;
     uint32_t paneId_=0;
     std::function<void()> zoomCallback_,exitCallback_,focusCallback_,titleCallback_;
+    std::function<void(const QString&,const QString&)> noticeCallback_;
     QString terminalTitle_;
     std::function<void(int)> fontCallback_;
     std::function<void(int)> groupCallback_;
@@ -2432,10 +2433,13 @@ public:
     bool handleMessage(const QDBusMessage &message,const QDBusConnection &connection) override {
         if(message.member()!="Notify")return false;
         const auto args=message.arguments();
-        if(args.size()!=8 || args[0].toString()!="MyTerm")correct=false;
+        if(args.size()!=8 || args[0].toString()!="MyTerm" ||
+           args[5].toStringList()!=QStringList{"default","Open terminal"})correct=false;
         else if(received==0 && (args[3].toString()!="MyTerm" || args[4].toString()!="fixture-one"))correct=false;
         else if(received==1 && (args[3].toString()!="Codex" || args[4].toString()!="fixture-two"))correct=false;
         else if(received==2 && args[3].toString()!="fixture-three")correct=false;
+        else if(received==3 && (args[3].toString()!="hidden origin" || args[4].toString()!="task done"))correct=false;
+        else if(received==4 && (args[3].toString()!="old origin" || args[4].toString()!="close me"))correct=false;
         ++received;
         connection.send(message.createReply(QVariant::fromValue(quint32(received))));
         return true;
@@ -2449,6 +2453,17 @@ public:
            bool focused, QSize initialSize, unsigned fontSize)
         : model_(myterm_ui_new(fontSize)),cwd_(std::move(cwd)), shell_(std::move(shell)), history_(history) {
         setWindowTitle(QStringLiteral("MyTerm"));
+        notices_.live=[this](uint32_t pane){return livePane(pane)!=nullptr;};
+        notices_.activate=[this](uint32_t pane,const QString &token){
+            if(!livePane(pane))return;
+            dispatchUi(MYTERM_UI_ACTIVATE_NOTICE_PANE,pane);
+            if(!livePane(pane)||activeView()!=livePane(pane))return;
+            if(isMinimized())setWindowState(windowState()&~Qt::WindowMinimized);
+            show();
+            if(!QGuiApplication::platformName().startsWith("wayland"))raise();
+            myterm_shm::activationToken(this,token);
+            activateWindow();
+        };
         trimTimer_.setSingleShot(true);
         connect(&trimTimer_,&QTimer::timeout,this,[this] {
             if(!pendingDamage_.isEmpty()&&windowHandle()&&windowHandle()->isExposed())return;
@@ -2712,6 +2727,51 @@ public:
         return !isVisible() && tabs_->count()==0;
     }
 
+    bool verifyNotificationActions(TestNotificationSink &sink){
+        newTab(1,true);auto *origin=activeView();if(!origin)return false;
+        const auto originId=origin->paneId();
+        newTab(1,true);auto *other=activeView();if(!other||other==origin)return false;
+        const auto wait=[&](auto condition){
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<1800){
+                QCoreApplication::processEvents();
+                if(condition())return true;
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        const auto sendAction=[](uint id){
+            auto msg=QDBusMessage::createSignal("/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications","ActionInvoked");
+            msg.setArguments({QVariant::fromValue(id),QString("default")});
+            return QDBusConnection::sessionBus().send(msg);
+        };
+        const int before=sink.received;
+        // Hidden origin must still deliver text and clicking while overview is
+        // visible must select precisely the same pane, not a newly launched tab.
+        if(!origin->sendInput("printf '\\033]777;notify;hidden origin;task done\\007'\n")
+           ||!wait([&]{return sink.received==before+1;}))return false;
+        // The reply and its asynchronous watcher are delivered before click.
+        QCoreApplication::processEvents();
+        toggleOverview();
+        if(!sendAction(uint(before+1))||
+           !wait([&]{return activeView()==origin&&!uiState().overview;}))return false;
+        if(uiState().pane!=originId)return false;
+        // A still-visible notification from a closed pane cannot select a
+        // replacement, even if the widget has not processed DeferredDelete.
+        if(!origin->sendInput("printf '\\033]777;notify;old origin;close me\\007'\n")
+           ||!wait([&]{return sink.received==before+2;}))return false;
+        QCoreApplication::processEvents();
+        closePane(origin);
+        if(activeView()!=other)return false;
+        newTab(1,true);auto *replacement=activeView();
+        if(!replacement||replacement==other||replacement->paneId()==originId)return false;
+        if(!sendAction(uint(before+2)))return false;
+        QElapsedTimer settle;settle.start();while(settle.elapsed()<120){
+            QCoreApplication::processEvents();QThread::msleep(5);
+        }
+        return activeView()==replacement&&sink.correct;
+    }
     bool verifyActiveTitle(){
         const auto before=tabs_->count();newTab(1,true);auto *first=activeView();if(!first)return false;
         const auto wait=[&](auto condition){QElapsedTimer t;t.start();while(t.elapsed()<1500){QCoreApplication::processEvents();if(condition())return true;QThread::msleep(5);}return false;};
@@ -2934,6 +2994,9 @@ private:
     TerminalView *makeView(QWidget *parent,uint32_t id,const QByteArray &dir = {}) {
         auto *view=new TerminalView(dir.isEmpty()?cwd_:dir,shell_,history_,myterm_ui_pane_font(model_.get(),id),parent);
         view->setPaneId(id);
+        view->setNoticeCallback([this,id](const QString &title,const QString &body){
+            if(livePane(id))notices_.send(id,title,body);
+        });
         view->setFocusCallback([this,id]{if(livePane(id)){dispatchUi(MYTERM_UI_FOCUS_CHANGED,id,0);updateActiveTitle();}});
         view->setTitleCallback([this,id]{if(livePane(id)==activeView())updateActiveTitle();});
         view->setFontCallback([this,id](int delta){if(livePane(id))dispatchUi(MYTERM_UI_FONT_PANE,id,delta);});
@@ -2993,7 +3056,7 @@ private:
             nested->addWidget(original);widgets_.insert(a.a,nested);break;}
         case MYTERM_UI_ORIENT:{auto *split=splitWidget(a.a);Q_ASSERT(split);split->setOrientation(orientation(a.b));break;}
         case MYTERM_UI_EQUALIZE:{auto *split=splitWidget(a.a);Q_ASSERT(split);split->setSizes(QList<int>(split->count(),1));break;}
-        case MYTERM_UI_REMOVE_PANE:{auto *view=paneWidget(a.a);Q_ASSERT(view);view->retire();widgets_.remove(a.a);view->hide();view->setParent(this);view->deleteLater();break;}
+        case MYTERM_UI_REMOVE_PANE:{auto *view=paneWidget(a.a);Q_ASSERT(view);view->retire();notices_.forget(a.a);widgets_.remove(a.a);view->hide();view->setParent(this);view->deleteLater();break;}
         case MYTERM_UI_COLLAPSE:{
             auto *split=splitWidget(a.a);auto *grand=splitWidget(a.b);auto *child=nodeWidget(a.c);Q_ASSERT(split&&grand&&child);
             const int index=grand->indexOf(split);Q_ASSERT(index>=0);
@@ -3001,7 +3064,7 @@ private:
             if(old!=split)qFatal("MyTerm UI projection failed to collapse splitter");
             widgets_.remove(a.a);delete old;child->show();break;}
         case MYTERM_UI_REMOVE_SPLIT:{auto *split=splitWidget(a.a);Q_ASSERT(split);widgets_.remove(a.a);delete split;break;}
-        case MYTERM_UI_FORGET_NODE:if(auto *view=paneWidget(a.a))view->retire();widgets_.remove(a.a);break;
+        case MYTERM_UI_FORGET_NODE:if(auto *view=paneWidget(a.a)){view->retire();notices_.forget(a.a);}widgets_.remove(a.a);break;
         case MYTERM_UI_REMOVE_GROUP:{
             auto *page=groupRoots_.value(a.a).data();Q_ASSERT(page);groupRoots_.remove(a.a);
             tabs_->removeWidget(page);page->deleteLater();break;}
@@ -3079,6 +3142,7 @@ private:
         }
     }
 
+    NotificationRouter notices_{this};
     QPointer<QWidget> zoomRoot_;
     QPointer<TerminalView> zoomPane_;
     QList<std::pair<QPointer<QSplitter>, QByteArray>> zoomStates_;
@@ -3195,8 +3259,10 @@ int main(int argc, char **argv) {
         QTimer::singleShot(80,view,[view] {
             view->sendInput("printf '\\033]9;fixture-one\\007\\033]777;notify;Codex;fixture-two\\007\\033]99;;fixture-three\\007\\033]9;4;1;50\\007\\007'\n");
         });
-        QTimer::singleShot(700,&window,[&sink] {
-            if(sink.correct && sink.received==3){fprintf(stderr,"MyTerm real D-Bus notification delivery PASS\n");QCoreApplication::exit(0);}
+        QTimer::singleShot(700,&window,[&sink,&window] {
+            if(sink.correct && sink.received==3 && window.verifyNotificationActions(sink)){
+                fprintf(stderr,"MyTerm real D-Bus notification text and stable hidden pane action PASS\n");QCoreApplication::exit(0);
+            }
             else{fprintf(stderr,"MyTerm notification failure count=%d correct=%d\n",sink.received,int(sink.correct));QCoreApplication::exit(1);}
         });
         return app.exec();

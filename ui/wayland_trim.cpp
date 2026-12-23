@@ -45,3 +45,15 @@ int trim(QWidget *widget) {
 }
 
 extern "C" Q_DECL_EXPORT int myterm_trim_wayland_buffers(QWidget *widget){return trim(widget);}
+
+// Standard xdg-activation token conveyed by the notification daemon. It is
+// supplied to this exact QWindow, never put in the process/global environment.
+#include <QtWaylandClient/private/qwaylandwindow_p.h>
+#include <QWindow>
+extern "C" Q_DECL_EXPORT void myterm_set_activation_token(QWidget *widget,const QString &token){
+    if(std::strcmp(qVersion(),"6.12.1")||!widget||token.isEmpty()||
+       !QGuiApplication::platformName().startsWith("wayland"))return;
+    auto *window=widget->windowHandle();
+    auto *wayland=window?dynamic_cast<QtWaylandClient::QWaylandWindow*>(window->handle()):nullptr;
+    if(wayland)wayland->setXdgActivationToken(token);
+}

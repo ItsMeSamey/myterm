@@ -1059,7 +1059,7 @@ fn prepare_notice(n: &mut MytermNotice, foreground_codex: bool) -> bool {
         }
         n.title[..5].copy_from_slice(b"Codex");
         n.title_len = 5;
-        let body = b"Codex needs attention.";
+        let body = b"Terminal bell (no message supplied).";
         n.body[..body.len()].copy_from_slice(body);
         n.body_len = body.len() as u32;
     }
@@ -1080,6 +1080,16 @@ pub unsafe extern "C" fn myterm_pane_take_notice(
     while unsafe { myterm_take_notification(session, n) } != 0 {
         let codex = n.kind == 2 && unsafe { myterm_foreground_codex(session) } != 0;
         if prepare_notice(n, codex) {
+            if n.kind==2 {
+                if let Some(s)=unsafe{session.as_ref()} {
+                    let title=mutex(&s.shared.title);
+                    if !title.value.is_empty() {
+                        let bytes=title.value.as_bytes();
+                        n.title[..bytes.len()].copy_from_slice(bytes);
+                        n.title_len=bytes.len() as u32;
+                    }
+                }
+            }
             return 1;
         }
     }
@@ -1315,7 +1325,7 @@ mod tests {
         assert_eq!(&notice.title[..notice.title_len as usize], b"Codex");
         assert_eq!(
             &notice.body[..notice.body_len as usize],
-            b"Codex needs attention."
+            b"Terminal bell (no message supplied)."
         );
         notice.kind = 1;
         notice.title_len = 0;

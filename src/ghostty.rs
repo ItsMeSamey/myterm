@@ -173,7 +173,7 @@ unsafe fn notification_text(v: GhosttyString, max: usize) -> String {
     let bytes = unsafe { std::slice::from_raw_parts(v.ptr, v.len.min(max)) };
     let mut result = String::new();
     for ch in String::from_utf8_lossy(bytes).chars() {
-        if ch.is_control() && ch != '\n' && ch != '\t' {
+        if (ch.is_control() && ch != '\n' && ch != '\t') || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
             continue;
         }
         if result.len() + ch.len_utf8() > max {

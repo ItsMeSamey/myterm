@@ -47,6 +47,7 @@ pub const FONT_PANE: u32 = 15;
 pub const FOCUS_CHANGED: u32 = 16;
 pub const SELECT_GROUP: u32 = 17;
 pub const UNZOOM: u32 = 18;
+pub const ACTIVATE_NOTICE_PANE: u32 = 19;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -676,6 +677,15 @@ impl MytermUiModel {
                     self.set_group(self.groups[next].id);
                 }
             }
+            ACTIVATE_NOTICE_PANE => {
+                let group=self.group_of(id);
+                if group!=0 {
+                    self.hide_overview();
+                    if self.zoom!=id { self.restore_zoom(); }
+                    self.set_group(group);
+                    self.set_focus(id);
+                }
+            }
             SELECT_GROUP => self.set_group(id),
             UNZOOM => self.restore_zoom(),
             CYCLE_PANE => {
@@ -901,6 +911,32 @@ pub unsafe extern "C" fn myterm_ui_hit_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notice_targets_stable_live_panes_only() {
+        let mut m=MytermUiModel::new(12);
+        m.event(NEW_GROUP,0,2);
+        let first=m.active();
+        m.event(NEW_GROUP,0,2);
+        let second=m.active();
+        m.event(TOGGLE_OVERVIEW,0,0);
+        m.event(ACTIVATE_NOTICE_PANE,first,0);
+        assert_eq!(m.active(),first);
+        assert!(m.overview.is_none());
+        m.event(ACTIVATE_NOTICE_PANE,second,0);
+        assert_eq!(m.active(),second);
+        m.event(TOGGLE_ZOOM,0,0);
+        assert_eq!(m.zoom,second);
+        m.event(ACTIVATE_NOTICE_PANE,second,0);
+        assert_eq!(m.zoom,second);
+        m.event(ACTIVATE_NOTICE_PANE,first,0);
+        assert_eq!(m.zoom,0);
+        m.event(CLOSE_PANE,first,0);
+        let replacement=m.active();
+        m.event(ACTIVATE_NOTICE_PANE,first,0);
+        assert_eq!(m.active(),replacement);
+        assert!(m.actions.is_empty());
+        assert_invariants(&m);
+    }
     fn assert_invariants(m: &MytermUiModel) {
         let mut seen = std::collections::HashSet::new();
         fn walk(
