@@ -28,6 +28,7 @@ check() {
     cd "$startdir"
     GHOSTTY_VT_PREFIX="$(cat .tmp/ghostty-prefix-path)" CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen -- --test-threads=1
     tests/run_pane_lifetime.sh "$srcdir/target/release/libmyterm_core.a"
+    tests/run_native_key.sh "$srcdir/target/release/libmyterm_core.a"
     "$srcdir/build/myterm" --protocol-test
     local run
     run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")

@@ -1090,3 +1090,4 @@ pub unsafe extern "C" fn myterm_kitty_keyboard_flags(session: *mut MytermSession
 mod ui_model;
 mod history_selection;
 mod pane_ui;
+mod native_key;

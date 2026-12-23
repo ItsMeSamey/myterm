@@ -54,6 +54,24 @@ void myterm_pane_reset_click(MytermPaneUi *);
 int myterm_pane_mouse(MytermPaneUi *,MytermSession *,const MytermPaneMouseEvent *,MytermPaneMousePlan *,MytermPaneMouseReport *,size_t);
 int myterm_pane_context_owned(MytermPaneUi *,uint32_t,uint32_t,uint32_t);
 int myterm_pane_pointer_local(const MytermPaneUi *,uint32_t,uint32_t);
+/* Native key boundary: Qt supplies key/scancode, normalized modifier bits,
+   lowercased Unicode scalar for non-ASCII key names and borrowed UTF-16 text.
+   Rust returns the logical/physical key, policy and protocol text disposition
+   in one bounded plan; no foreign pointers survive the call. */
+enum { MYTERM_NATIVE_KEYPAD=1,MYTERM_NATIVE_GROUP_SWITCH=2,MYTERM_NATIVE_EVDEV_SCAN=4,MYTERM_NATIVE_RELEASE=8 };
+enum { MYTERM_NATIVE_TEXT_NONE,MYTERM_NATIVE_TEXT_ORIGINAL,MYTERM_NATIVE_TEXT_SYNTHESIZED };
+typedef struct {
+ uint32_t qt_key,native_scan,unicode_lower;
+ uint16_t modifiers,right_mods;
+ uint32_t flags,exited;
+} MytermNativeKeyInput;
+typedef struct {
+ uint32_t logical,key,base,policy;
+ uint16_t mods,consumed;
+ uint8_t text_kind,text_len,text_bytes[4],reserved[2];
+} MytermNativeKeyPlan;
+uint32_t myterm_native_logical_key(uint32_t qt_key,uint8_t keypad);
+int myterm_native_key_plan(const MytermNativeKeyInput *,const uint16_t *text,size_t len,MytermNativeKeyPlan *);
 uint16_t myterm_pane_right_mods(const MytermPaneUi *);
 int myterm_pane_key_send(MytermPaneUi *,MytermSession *,uint32_t,uint32_t,uint16_t,uint16_t,uint32_t,const uint8_t *,size_t);
 int myterm_pane_key_release(MytermPaneUi *,MytermSession *,uint32_t,uint16_t);

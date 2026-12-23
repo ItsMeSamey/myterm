@@ -52,6 +52,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -1398,8 +1399,10 @@ protected:
         syncPending();const auto mods=event->modifiers();updatePointer(mods);
         const auto bits=modBits(mods);
         const bool keypad=mods.testFlag(Qt::KeypadModifier), backtab=event->key()==Qt::Key_Backtab;
-        const uint32_t key=logicalKey(event->key(),keypad),scalar=event->key()>=0&&event->key()<=0x10ffff?uint32_t(event->key()):0;
-        const auto policy=myterm_pane_key_policy(key,bits,scalar,backtab,meta_.exited);
+        const auto text=event->text();
+        const auto k=termKey(*event,text,myterm_pane_right_mods(paneUi_.get()),false,meta_.exited);
+        const uint32_t key=k.logical,scalar=event->key()>=0&&event->key()<=0x10ffff?uint32_t(event->key()):0;
+        const auto policy=k.policy;
         switch(policy){
         case MYTERM_PANE_CLOSE_EXIT: if(!event->isAutoRepeat()&&!(mods&~Qt::KeypadModifier)&&exitCallback_)exitCallback_();event->accept();return;
         case MYTERM_PANE_GROUP_NEXT:case MYTERM_PANE_GROUP_PREV:if(groupCallback_){if(!event->isAutoRepeat())groupCallback_(policy==MYTERM_PANE_GROUP_PREV?-1:1);event->accept();return;}break;
@@ -1414,14 +1417,17 @@ protected:
         default:break;
         }
         if(exited()){event->accept();return;}
-        if(!event->key()&&event->text().size()>1){if(sendInput(event->text().toUtf8()))clearSelectionDamage();event->accept();return;}
-        const auto k=termKey(event,myterm_pane_right_mods(paneUi_.get()),false);
-        if(session_&&(k.key||!k.text.isEmpty())){
-            int rc=myterm_pane_key_send(paneUi_.get(),session_.get(),event->isAutoRepeat()?2:1,k.key,k.mods,k.consumed,k.base,reinterpret_cast<const uint8_t*>(k.text.constData()),size_t(k.text.size()));
+        if(!event->key()&&text.size()>1){if(sendInput(text.toUtf8()))clearSelectionDamage();event->accept();return;}
+        const QByteArray original=k.text_kind==MYTERM_NATIVE_TEXT_ORIGINAL?text.toUtf8():QByteArray{};
+        const auto *protocolText=k.text_kind==MYTERM_NATIVE_TEXT_SYNTHESIZED
+            ?k.text_bytes:reinterpret_cast<const uint8_t*>(original.constData());
+        const size_t protocolLen=k.text_kind==MYTERM_NATIVE_TEXT_SYNTHESIZED?k.text_len:size_t(original.size());
+        if(session_&&(k.key||protocolLen)){
+            int rc=myterm_pane_key_send(paneUi_.get(),session_.get(),event->isAutoRepeat()?2:1,k.key,k.mods,k.consumed,k.base,protocolText,protocolLen);
             if(rc>=0){if(rc>0){if(!myterm_pane_modifier_only(key))clearSelectionDamage();}else QApplication::beep();event->accept();return;}
             if(myterm_kitty_keyboard_flags(session_.get())){event->accept();return;}
         }
-        const auto utf8=event->text().toUtf8();
+        const auto utf8=k.text_kind==MYTERM_NATIVE_TEXT_ORIGINAL?original:text.toUtf8();
         auto bytes=myterm_pane_legacy_key(key,scalar,bits,meta_.mode,backtab,keypad,reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()));
         if(bytes.len){if(sendInput(QByteArray::fromRawData(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len))))clearSelectionDamage();event->accept();}
         else QWidget::keyPressEvent(event);
@@ -1433,7 +1439,7 @@ protected:
         if(event->key()==Qt::Key_Shift)mods.setFlag(Qt::ShiftModifier,false);
         updatePointer(mods);
         if(event->isAutoRepeat()){event->accept();return;}
-        const auto k=termKey(event,myterm_pane_right_mods(paneUi_.get()),true);
+        const auto k=termKey(*event,{},myterm_pane_right_mods(paneUi_.get()),true);
         if(myterm_pane_key_release(paneUi_.get(),session_.get(),k.key,k.mods)){event->accept();return;}
         QWidget::keyReleaseEvent(event);
     }
