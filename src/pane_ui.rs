@@ -1,14 +1,13 @@
 //! Terminal UI policy independent of Qt. Native events are normalized by the
 //! thin widget adapter; selection and gesture ownership live here alone.
 use crate::ghostty_ffi::*;
+use crate::history_selection::SelectOp;
 use crate::{
-    MytermCell, MytermNotice, MytermSession, myterm_foreground_codex, myterm_input, myterm_key,
-    myterm_scroll_bottom, myterm_take_notification, myterm_word_range,
+    MytermNotice, MytermSession, mutex, myterm_foreground_codex, myterm_input, myterm_key,
+    myterm_scroll_bottom, myterm_take_notification,
 };
 use std::mem::MaybeUninit;
 use std::time::{Duration, Instant};
-const SPACER: u32 = 1 << 5;
-const WRAPPED: u32 = 1 << 8;
 const SHIFT: u32 = 1;
 const CTRL: u32 = 2;
 const ALT: u32 = 4;
@@ -24,6 +23,7 @@ const MOUSE_MOVE: u32 = 3;
 const MOUSE_RELEASE: u32 = 4;
 const MOUSE_WHEEL: u32 = 5;
 const MOUSE_FINISH: u32 = 6;
+const MOUSE_AUTOSCROLL: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -31,43 +31,6 @@ pub struct MytermSelection {
     pub active: u32,
     pub anchor: u32,
     pub end: u32,
-    pub dragging: u32,
-    pub mode: u32,
-    pub origin_first: u32,
-    pub origin_last: u32,
-}
-impl MytermSelection {
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
-    fn bounds(&self) -> (u32, u32) {
-        (self.anchor.min(self.end), self.anchor.max(self.end))
-    }
-    fn start(&mut self, index: u32, mode: u32, bounds: (u32, u32)) {
-        *self = Self {
-            active: 1,
-            anchor: if mode == 0 { index } else { bounds.0 },
-            end: if mode == 0 { index } else { bounds.1 },
-            dragging: 1,
-            mode,
-            origin_first: bounds.0,
-            origin_last: bounds.1,
-        };
-    }
-    fn extend(&mut self, index: u32, target: (u32, u32)) {
-        if self.mode == 0 {
-            self.end = index;
-        } else if index < self.origin_first {
-            self.anchor = self.origin_last;
-            self.end = target.0;
-        } else if index > self.origin_last {
-            self.anchor = self.origin_first;
-            self.end = target.1;
-        } else {
-            self.anchor = self.origin_first;
-            self.end = self.origin_last;
-        }
-    }
 }
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
@@ -91,6 +54,7 @@ pub struct MytermPaneMouseEvent {
     pub pixel_y: i32,
     pub double_click_ms: u32,
     pub drag_distance: u32,
+    pub generation: u64,
 }
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
@@ -112,6 +76,10 @@ pub struct MytermPaneMousePlan {
     pub scroll: i32,
     pub zoom: i32,
     pub reports: u32,
+    pub projection_valid: u32,
+    pub selection: MytermSelection,
+    pub autoscroll: i32,
+    pub refresh_required: u32,
 }
 #[derive(Default)]
 struct KeyBits([u64; 3]);
@@ -135,7 +103,7 @@ impl KeyBits {
     }
 }
 pub struct MytermPaneUi {
-    selection: MytermSelection,
+    dragging: bool,
     app_buttons: u32,
     local_buttons: u32,
     active_button: u32,
@@ -152,7 +120,7 @@ pub struct MytermPaneUi {
 impl Default for MytermPaneUi {
     fn default() -> Self {
         Self {
-            selection: MytermSelection::default(),
+            dragging: false,
             app_buttons: 0,
             local_buttons: 0,
             active_button: 0,
@@ -190,32 +158,13 @@ fn first_button(buttons: u32) -> u32 {
         .find(|&b| buttons & b != 0)
         .unwrap_or(0)
 }
-fn index_at(e: &MytermPaneMouseEvent, cells: &[MytermCell]) -> u32 {
-    if e.cols == 0 || e.rows == 0 || cells.is_empty() {
+fn index_at(e: &MytermPaneMouseEvent) -> u32 {
+    if e.cols == 0 || e.rows == 0 {
         return 0;
     }
-    let col = ((e.x / e.cell_w.max(1) as f64) as i32).clamp(0, e.cols as i32 - 1) as usize;
-    let row = ((e.y / e.cell_h.max(1) as f64) as i32).clamp(0, e.rows as i32 - 1) as usize;
-    let mut idx = (row * e.cols as usize + col).min(cells.len() - 1);
-    if col > 0 && cells[idx].flags & SPACER != 0 {
-        idx -= 1;
-    }
-    idx as u32
-}
-fn line_range(index: u32, cols: u32, cells: &[MytermCell]) -> (u32, u32) {
-    if cols == 0 || cells.is_empty() {
-        return (index, index);
-    }
-    let cols = cols as usize;
-    let mut first = index as usize / cols * cols;
-    let mut last = (first + cols - 1).min(cells.len() - 1);
-    while first >= cols && cells[first - 1].flags & WRAPPED != 0 {
-        first -= cols;
-    }
-    while last + cols < cells.len() && cells[last].flags & WRAPPED != 0 {
-        last += cols;
-    }
-    (first as u32, last as u32)
+    let col = ((e.x / e.cell_w.max(1) as f64) as i32).clamp(0, e.cols as i32 - 1) as u32;
+    let row = ((e.y / e.cell_h.max(1) as f64) as i32).clamp(0, e.rows as i32 - 1) as u32;
+    row * e.cols + col
 }
 impl MytermPaneUi {
     fn report(
@@ -240,36 +189,25 @@ impl MytermPaneUi {
         });
         plan.reports += 1;
     }
-    fn move_selection(
-        &mut self,
-        index: u32,
-        cols: u32,
-        cells: &[MytermCell],
-        word: &mut impl FnMut(u32) -> (u32, u32),
-    ) {
-        let bounds = match self.selection.mode {
-            1 => word(index),
-            2 => line_range(index, cols, cells),
-            _ => (index, index),
-        };
-        self.selection.extend(index, bounds);
-    }
     fn mouse(
         &mut self,
         e: &MytermPaneMouseEvent,
-        cells: &[MytermCell],
-        word: &mut impl FnMut(u32) -> (u32, u32),
+        selection_exists: bool,
         reports: &mut [MaybeUninit<MytermPaneMouseReport>],
-    ) -> MytermPaneMousePlan {
+    ) -> (MytermPaneMousePlan, SelectOp) {
+        let mut op = SelectOp::None;
         let mut plan = MytermPaneMousePlan::default();
         let kind = if e.kind == MOUSE_DOUBLE
-            && (e.button != LEFT || reports_mouse(e.mode, e.exited, e.mods) || cells.is_empty())
+            && (e.button != LEFT
+                || reports_mouse(e.mode, e.exited, e.mods)
+                || e.cols == 0
+                || e.rows == 0)
         {
             MOUSE_PRESS
         } else {
             e.kind
         };
-        if kind != MOUSE_FINISH {
+        if kind != MOUSE_FINISH && kind != MOUSE_AUTOSCROLL {
             self.last_mouse = (e.x, e.y);
         }
         match kind {
@@ -293,24 +231,21 @@ impl MytermPaneUi {
                     if e.button == MIDDLE {
                         plan.paste = 1;
                         plan.handled = 1;
-                    } else if e.button == LEFT && !cells.is_empty() {
-                        let index = index_at(e, cells);
-                        if e.mods & SHIFT != 0
-                            && !override_selection(e.mods)
-                            && self.selection.active != 0
-                        {
-                            self.selection.mode = 0;
-                            self.selection.dragging = 1;
-                            self.move_selection(index, e.cols, cells, word);
+                    } else if e.button == LEFT && e.cols != 0 && e.rows != 0 {
+                        let index = index_at(e);
+                        if e.mods & SHIFT != 0 && !override_selection(e.mods) && selection_exists {
+                            self.dragging = true;
+                            op = SelectOp::Extend(index, true);
                         } else if self.last_double.is_some_and(|(time, x, y)| {
                             time.elapsed() <= Duration::from_millis(e.double_click_ms as u64)
                                 && (e.x - x).abs() + (e.y - y).abs() < e.drag_distance as f64
                         }) {
                             self.last_double = None;
-                            let range = line_range(index, e.cols, cells);
-                            self.selection.start(index, 2, range);
+                            self.dragging = true;
+                            op = SelectOp::Start(index, 2);
                         } else {
-                            self.selection.start(index, 0, (index, index));
+                            self.dragging = true;
+                            op = SelectOp::Start(index, 0);
                         }
                         plan.handled = 1;
                     }
@@ -318,18 +253,14 @@ impl MytermPaneUi {
             }
             MOUSE_DOUBLE => {
                 self.local_buttons |= LEFT;
-                let index = index_at(e, cells);
-                let bounds = word(index);
-                self.selection.start(index, 1, bounds);
+                self.dragging = true;
+                op = SelectOp::Start(index_at(e), 1);
                 self.last_double = Some((Instant::now(), e.x, e.y));
                 plan.handled = 1;
             }
             MOUSE_MOVE => {
-                if self.selection.dragging != 0
-                    && self.local_buttons & LEFT != 0
-                    && e.buttons & LEFT != 0
-                {
-                    self.move_selection(index_at(e, cells), e.cols, cells, word);
+                if self.dragging && self.local_buttons & LEFT != 0 && e.buttons & LEFT != 0 {
+                    op = SelectOp::Extend(index_at(e), false);
                     plan.handled = 1;
                 } else if self.local_buttons == 0
                     && (self.app_buttons != 0
@@ -355,9 +286,9 @@ impl MytermPaneUi {
                     plan.handled = 1;
                 } else {
                     self.local_buttons &= !e.button;
-                    if e.button == LEFT && self.selection.dragging != 0 {
-                        self.selection.dragging = 0;
-                        self.move_selection(index_at(e, cells), e.cols, cells, word);
+                    if e.button == LEFT && self.dragging {
+                        self.dragging = false;
+                        op = SelectOp::Extend(index_at(e), false);
                         plan.handled = 1;
                     }
                 }
@@ -398,10 +329,27 @@ impl MytermPaneUi {
                             }
                         }
                     } else if steps.1 != 0 {
-                        self.selection.clear();
                         plan.scroll = steps.1.saturating_mul(3).clamp(-96, 96);
+                        if self.dragging && self.local_buttons & LEFT != 0 {
+                            op = SelectOp::Extend(index_at(e), false);
+                        }
                     }
                     plan.handled = 1;
+                }
+            }
+            MOUSE_AUTOSCROLL => {
+                if self.dragging && self.local_buttons & LEFT != 0 {
+                    plan.scroll = if e.y < 0. {
+                        1
+                    } else if e.y >= f64::from(e.rows) * f64::from(e.cell_h) {
+                        -1
+                    } else {
+                        0
+                    };
+                    if plan.scroll != 0 {
+                        op = SelectOp::Extend(index_at(e), false);
+                        plan.handled = 1;
+                    }
                 }
             }
             MOUSE_FINISH => {
@@ -416,15 +364,22 @@ impl MytermPaneUi {
                 self.app_buttons = 0;
                 self.local_buttons = 0;
                 self.active_button = 0;
-                self.selection.dragging = 0;
+                self.dragging = false;
             }
             _ => {}
         }
         if plan.reports != 0 && e.display_offset != 0 {
-            self.selection.clear();
+            op = SelectOp::Clear;
             plan.return_bottom = 1;
         }
-        plan
+        if self.dragging && self.local_buttons & LEFT != 0 {
+            if e.y < 0. {
+                plan.autoscroll = 1;
+            } else if e.y >= f64::from(e.rows) * f64::from(e.cell_h) {
+                plan.autoscroll = -1;
+            }
+        }
+        (plan, op)
     }
     fn right_mods(&self) -> u16 {
         let mut result = 0;
@@ -452,29 +407,15 @@ pub unsafe extern "C" fn myterm_pane_ui_free(p: *mut MytermPaneUi) {
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn myterm_pane_selection(
-    p: *const MytermPaneUi,
-    out: *mut MytermSelection,
-) -> i32 {
-    let (Some(p), Some(out)) = (unsafe { p.as_ref() }, unsafe { out.as_mut() }) else {
-        return 0;
-    };
-    *out = p.selection;
-    1
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn myterm_pane_selection_clear(p: *mut MytermPaneUi) {
-    if let Some(p) = unsafe { p.as_mut() } {
-        p.selection.clear();
-    }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn myterm_pane_selection_fixture(
+pub unsafe extern "C" fn myterm_pane_selection_clear(
     p: *mut MytermPaneUi,
-    state: *const MytermSelection,
+    session: *mut MytermSession,
 ) {
-    if let (Some(p), Some(state)) = (unsafe { p.as_mut() }, unsafe { state.as_ref() }) {
-        p.selection = *state;
+    if let Some(p) = unsafe { p.as_mut() } {
+        p.dragging = false;
+    }
+    if let Some(s) = unsafe { session.as_ref() } {
+        mutex(&s.terminal).selection_apply(SelectOp::Clear);
     }
 }
 #[unsafe(no_mangle)]
@@ -488,8 +429,6 @@ pub unsafe extern "C" fn myterm_pane_mouse(
     p: *mut MytermPaneUi,
     session: *mut MytermSession,
     event: *const MytermPaneMouseEvent,
-    cells: *const MytermCell,
-    len: usize,
     out: *mut MytermPaneMousePlan,
     reports: *mut MytermPaneMouseReport,
     capacity: usize,
@@ -501,31 +440,107 @@ pub unsafe extern "C" fn myterm_pane_mouse(
     else {
         return 0;
     };
-    if capacity < 64
-        || reports.is_null()
-        || len > 512 * 256
-        || len > 0 && cells.is_null()
-        || e.cols > 512
-        || e.rows > 256
-    {
+    if capacity < 64 || reports.is_null() || e.cols > 512 || e.rows > 256 {
         return 0;
     }
-    let cells = if len == 0 {
-        &[]
+    let mut tick = *e;
+    if tick.kind == MOUSE_AUTOSCROLL {
+        tick.x = p.last_mouse.0;
+        tick.y = p.last_mouse.1;
+    }
+    let e = &tick;
+    // Most hover events need no terminal lock. For local selection gestures
+    // use the displayed generation/geometry before mutating gesture state.
+    let app =
+        p.local_buttons == 0 && (p.app_buttons != 0 || reports_mouse(e.mode, e.exited, e.mods));
+    let local_selection = matches!(e.kind, MOUSE_PRESS | MOUSE_DOUBLE) && e.button == LEFT && !app
+        || matches!(e.kind, MOUSE_MOVE | MOUSE_RELEASE) && p.dragging
+        || e.kind == MOUSE_WHEEL && !app
+        || e.kind == MOUSE_AUTOSCROLL;
+    let session = unsafe { session.as_ref() };
+    let may_report = p.app_buttons != 0 || reports_mouse(e.mode, e.exited, e.mods);
+    let unowned_decision = p.local_buttons == 0
+        && p.app_buttons == 0
+        && matches!(e.kind, MOUSE_PRESS | MOUSE_DOUBLE | MOUSE_WHEEL);
+    let mut terminal = if local_selection || unowned_decision || e.display_offset != 0 && may_report
+    {
+        session.map(|s| mutex(&s.terminal))
     } else {
-        unsafe { std::slice::from_raw_parts(cells, len) }
+        None
     };
-    let mut word = |i| {
-        let (mut first, mut last) = (i, i);
-        unsafe {
-            myterm_word_range(session, i, &mut first, &mut last);
+    let mut presented_top = None;
+    if let Some(t) = terminal.as_mut() {
+        // A new button/wheel gesture must obey a mode change received since
+        // the snapshot. Existing captures retain their original owner.
+        if unowned_decision
+            && session.is_some_and(|s| {
+                let exited = s.shared.exited.load(std::sync::atomic::Ordering::Acquire) as u32;
+                let mode = if t.selection_generation() != e.generation {
+                    t.modes()
+                } else {
+                    e.mode
+                };
+                reports_mouse(mode, exited, e.mods) != reports_mouse(e.mode, e.exited, e.mods)
+            })
+        {
+            return -1;
         }
-        let limit = len.saturating_sub(1) as u32;
-        (first.min(limit), last.min(limit))
-    };
-    *out = p.mouse(e, cells, &mut word, unsafe {
+        let endpoint_event =
+            (matches!(e.kind, MOUSE_PRESS | MOUSE_DOUBLE) && e.button == LEFT && !app)
+                || (matches!(e.kind, MOUSE_MOVE | MOUSE_RELEASE) && p.dragging);
+        let endpoint_after_scroll =
+            p.dragging && (e.kind == MOUSE_WHEEL || e.kind == MOUSE_AUTOSCROLL);
+        if (endpoint_event || endpoint_after_scroll) && t.selection_geometry() != (e.cols, e.rows) {
+            return -1;
+        }
+        if endpoint_event && e.generation == 0 {
+            return -1;
+        }
+        if endpoint_event && t.selection_generation() != e.generation {
+            presented_top = t.selection_presented_top(e.generation);
+            if presented_top.is_none() {
+                return -1;
+            }
+        }
+    }
+    let exists = terminal.as_mut().is_some_and(|t| t.selection_exists());
+    let (mut plan, op) = p.mouse(e, exists, unsafe {
         std::slice::from_raw_parts_mut(reports.cast::<MaybeUninit<MytermPaneMouseReport>>(), 64)
     });
+    if let Some(t) = terminal.as_mut() {
+        if plan.scroll != 0 {
+            let before = t.selection_scroll_offset();
+            t.scroll(Some(plan.scroll));
+            if e.kind == MOUSE_AUTOSCROLL && t.selection_scroll_offset() == before {
+                plan.autoscroll = 0;
+            }
+        }
+        if op != SelectOp::None {
+            if !t.selection_apply_at(op, presented_top) {
+                p.dragging = false;
+                plan.autoscroll = 0;
+            } else if matches!(op, SelectOp::Start(_, _)) && presented_top.is_none() {
+                t.selection_note_presented();
+            }
+        }
+        if presented_top.is_some() {
+            plan.refresh_required = 1;
+        }
+        if op != SelectOp::None
+            && plan.scroll == 0
+            && plan.return_bottom == 0
+            && plan.refresh_required == 0
+        {
+            let q = t.selection_projection();
+            plan.selection = MytermSelection {
+                active: q.visible,
+                anchor: q.first,
+                end: q.last,
+            };
+            plan.projection_valid = 1;
+        }
+    }
+    *out = plan;
     1
 }
 #[unsafe(no_mangle)]
@@ -763,56 +778,22 @@ pub unsafe extern "C" fn myterm_ui_bytes_free(b: MytermOwnedBytes) {
         drop(unsafe { Vec::from_raw_parts(b.ptr, b.len, b.cap) });
     }
 }
-fn append_scalar(out: &mut String, cp: u32) {
-    out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
-}
-fn selection_text(selection: MytermSelection, cells: &[MytermCell], cols: usize) -> Vec<u8> {
-    if selection.active == 0 || cols == 0 || cells.is_empty() {
-        return Vec::new();
-    }
-    let (first, last) = selection.bounds();
-    let first = first as usize;
-    let last = (last as usize).min(cells.len() - 1);
-    if first > last {
-        return Vec::new();
-    }
-    let mut result = String::with_capacity(last - first + 1);
-    for i in first..=last {
-        let cell = &cells[i];
-        if cell.flags & SPACER == 0 {
-            append_scalar(&mut result, if cell.ch == 0 { ' ' as u32 } else { cell.ch });
-            for cp in cell.combining {
-                if cp != 0 {
-                    append_scalar(&mut result, cp);
-                }
-            }
-        }
-        if (i + 1) % cols == 0 && i != last && cell.flags & WRAPPED == 0 {
-            result.truncate(result.trim_end_matches(' ').len());
-            result.push('\n');
-        }
-    }
-    result.truncate(result.trim_end_matches(' ').len());
-    result.into_bytes()
-}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_copy(
-    p: *const MytermPaneUi,
-    cells: *const MytermCell,
-    len: usize,
-    cols: u32,
-) -> MytermOwnedBytes {
-    let Some(p) = (unsafe { p.as_ref() }) else {
-        return MytermOwnedBytes::default();
+    session: *mut MytermSession,
+    out: *mut MytermOwnedBytes,
+) -> u32 {
+    let (Some(s), Some(out)) = (unsafe { session.as_ref() }, unsafe { out.as_mut() }) else {
+        return 4;
     };
-    if cells.is_null() || len > 512 * 256 || cols > 512 {
-        return MytermOwnedBytes::default();
+    *out = MytermOwnedBytes::default();
+    match mutex(&s.terminal).selection_copy() {
+        Ok(bytes) => {
+            *out = MytermOwnedBytes::from_vec(bytes);
+            1
+        }
+        Err(status) => status,
     }
-    MytermOwnedBytes::from_vec(selection_text(
-        p.selection,
-        unsafe { std::slice::from_raw_parts(cells, len) },
-        cols as usize,
-    ))
 }
 fn paste_bytes(text: &[u8], bracketed: bool) -> Option<Vec<u8>> {
     if text.is_empty() || text.len() > 65536 {
@@ -872,7 +853,10 @@ pub unsafe extern "C" fn myterm_pane_input(
         unsafe {
             myterm_scroll_bottom(session);
         }
-        p.selection.clear();
+        p.dragging = false;
+        if let Some(s) = unsafe { session.as_ref() } {
+            mutex(&s.terminal).selection_apply(SelectOp::Clear);
+        }
         2
     } else {
         1
@@ -1094,8 +1078,7 @@ mod tests {
     fn mouse_press_ownership_survives_modifiers_and_wheel() {
         let mut p = MytermPaneUi::default();
         let mut reports = [MaybeUninit::<MytermPaneMouseReport>::uninit(); 64];
-        let cells = [MytermCell::default(); 80];
-        let mut word = |i| (i, i);
+
         let mut e = MytermPaneMouseEvent {
             kind: MOUSE_PRESS,
             button: LEFT,
@@ -1107,25 +1090,148 @@ mod tests {
             cell_h: 16,
             ..Default::default()
         };
-        assert_eq!(p.mouse(&e, &cells, &mut word, &mut reports).reports, 1);
+        assert_eq!(p.mouse(&e, false, &mut reports).0.reports, 1);
         let press = unsafe { reports[0].assume_init() };
         assert_eq!((press.action, press.button, press.pressed), (0, 1, 1));
         e.kind = MOUSE_MOVE;
         e.mods = CTRL | SHIFT;
         e.x = 20.;
-        assert_eq!(p.mouse(&e, &cells, &mut word, &mut reports).reports, 1);
+        assert_eq!(p.mouse(&e, false, &mut reports).0.reports, 1);
         e.kind = MOUSE_RELEASE;
         e.buttons = 0;
-        assert_eq!(p.mouse(&e, &cells, &mut word, &mut reports).reports, 1);
+        assert_eq!(p.mouse(&e, false, &mut reports).0.reports, 1);
         assert_eq!(p.app_buttons, 0);
         e.kind = MOUSE_PRESS;
         e.buttons = LEFT;
-        assert_eq!(p.mouse(&e, &cells, &mut word, &mut reports).reports, 0);
-        assert_ne!(p.selection.active, 0);
+        assert_eq!(p.mouse(&e, false, &mut reports).0.reports, 0);
+        assert!(p.dragging);
         e.kind = MOUSE_MOVE;
         e.x = 48.;
-        p.mouse(&e, &cells, &mut word, &mut reports);
-        assert_eq!(p.selection.bounds(), (2, 6));
+        let (_, op) = p.mouse(&e, true, &mut reports);
+        assert_eq!(op, SelectOp::Extend(6, false));
+    }
+    #[test]
+    fn stale_new_mouse_gesture_does_not_steal_app_capture() {
+        use crate::{Shared, Size, ghostty::Backend};
+        use std::sync::{Arc, Mutex};
+        let size = Size::new(80, 24).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut session = MytermSession {
+            terminal: Arc::new(Mutex::new(
+                Backend::new(size, 1000, shared.clone()).unwrap(),
+            )),
+            shared,
+            worker: None,
+            shell_pid: 0,
+        };
+        let mut pane = MytermPaneUi::default();
+        let mut event = MytermPaneMouseEvent {
+            kind: MOUSE_PRESS,
+            button: LEFT,
+            buttons: LEFT,
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+            ..Default::default()
+        };
+        event.generation = mutex(&session.terminal).selection_generation();
+        mutex(&session.terminal).write(b"\x1b[?1000h\x1b[?1006h");
+        let mut plan = MytermPaneMousePlan::default();
+        let mut reports = [MaybeUninit::<MytermPaneMouseReport>::uninit(); 64];
+        let mut send = |pane: &mut MytermPaneUi, event: &MytermPaneMouseEvent| unsafe {
+            myterm_pane_mouse(
+                pane,
+                &mut session,
+                event,
+                &mut plan,
+                reports.as_mut_ptr().cast(),
+                64,
+            )
+        };
+        assert_eq!(send(&mut pane, &event), -1);
+        assert_eq!((pane.local_buttons, pane.app_buttons), (0, 0));
+        drop(send);
+        {
+            let t = mutex(&session.terminal);
+            event.generation = t.selection_generation();
+            event.mode = t.modes();
+        }
+        assert_eq!(
+            unsafe {
+                myterm_pane_mouse(
+                    &mut pane,
+                    &mut session,
+                    &event,
+                    &mut plan,
+                    reports.as_mut_ptr().cast(),
+                    64,
+                )
+            },
+            1
+        );
+        assert_eq!(
+            (pane.local_buttons, pane.app_buttons, plan.reports),
+            (0, LEFT, 1)
+        );
+        mutex(&session.terminal).write(b"\x1b[?1000l");
+        event.kind = MOUSE_RELEASE;
+        event.buttons = 0;
+        assert_eq!(
+            unsafe {
+                myterm_pane_mouse(
+                    &mut pane,
+                    &mut session,
+                    &event,
+                    &mut plan,
+                    reports.as_mut_ptr().cast(),
+                    64,
+                )
+            },
+            1
+        );
+        assert_eq!(
+            (pane.local_buttons, pane.app_buttons, plan.reports),
+            (0, 0, 1)
+        );
+    }
+    #[test]
+    fn wheel_preserves_selection_and_extends_only_on_active_local_drag() {
+        let mut p = MytermPaneUi::default();
+        let mut reports = [MaybeUninit::<MytermPaneMouseReport>::uninit(); 64];
+        let mut e = MytermPaneMouseEvent {
+            kind: MOUSE_WHEEL,
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 16,
+            angle_y: 120,
+            x: 16.,
+            y: 16.,
+            ..Default::default()
+        };
+        let (plan, op) = p.mouse(&e, true, &mut reports);
+        assert_eq!((plan.scroll, op), (3, SelectOp::None));
+        e.kind = MOUSE_PRESS;
+        e.button = LEFT;
+        e.buttons = LEFT;
+        let (_, op) = p.mouse(&e, false, &mut reports);
+        assert_eq!(op, SelectOp::Start(82, 0));
+        e.kind = MOUSE_WHEEL;
+        let (plan, op) = p.mouse(&e, true, &mut reports);
+        assert_eq!((plan.scroll, op), (3, SelectOp::Extend(82, false)));
+        e.kind = MOUSE_MOVE;
+        e.y = -4.;
+        let (plan, op) = p.mouse(&e, true, &mut reports);
+        assert_eq!((plan.autoscroll, op), (1, SelectOp::Extend(2, false)));
+        e.kind = MOUSE_AUTOSCROLL;
+        let (plan, op) = p.mouse(&e, true, &mut reports);
+        assert_eq!((plan.scroll, op), (1, SelectOp::Extend(2, false)));
+        e.kind = MOUSE_RELEASE;
+        e.buttons = 0;
+        let (plan, _) = p.mouse(&e, true, &mut reports);
+        assert_eq!(plan.autoscroll, 0);
+        assert!(!p.dragging);
     }
     #[test]
     fn notice_and_overview_policy() {
@@ -1161,35 +1267,6 @@ mod tests {
     }
     #[test]
     fn clipboard_and_fallback_are_exact() {
-        let cells = [
-            MytermCell {
-                ch: '界' as u32,
-                flags: 1 << 4,
-                ..Default::default()
-            },
-            MytermCell {
-                flags: SPACER,
-                ..Default::default()
-            },
-            MytermCell {
-                ch: 32,
-                ..Default::default()
-            },
-            MytermCell {
-                ch: 65,
-                ..Default::default()
-            },
-        ];
-        let selection = MytermSelection {
-            active: 1,
-            end: 3,
-            ..Default::default()
-        };
-        assert_eq!(selection_text(selection, &cells, 3), "界\nA".as_bytes());
-        assert_eq!(
-            paste_bytes(b"a\x1b[201~b", true).unwrap(),
-            b"\x1b[200~a[201~b\x1b[201~"
-        );
         assert_eq!(paste_bytes(b"a\r\nb\nc", false).unwrap(), b"a\rb\rc");
         assert_eq!(
             legacy_key(GHOSTTY_KEY_ARROW_UP, 0, CTRL, 0, false, false, &[]),

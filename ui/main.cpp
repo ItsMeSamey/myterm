@@ -43,6 +43,9 @@
 #include <QProcess>
 
 #include <QTimer>
+#include <QBasicTimer>
+#include <QTimerEvent>
+#include <QToolTip>
 #include <QElapsedTimer>
 #include <QThread>
 #include <QWheelEvent>
@@ -198,6 +201,7 @@ public:
     void retire() {
         if(retired_)return;
         retired_=true;
+        selectionScrollTimer_.stop();
         if(notifier_)notifier_->setEnabled(false);
         snapshotDirty_=false;
         if(contextMenu_)contextMenu_->close();
@@ -417,6 +421,66 @@ public:
         }
         return false;
     }
+    bool verifyCrossScrollSelection(){
+        if(!meta_.cols||meta_.cols<12||meta_.rows<2)return false;
+        clearSelection();
+        if(!sendInput(R"(i=0; while [ $i -lt 80 ]; do printf 'SELROW%03d\n' "$i"; i=$((i+1)); done; printf '%s%s\n' SELECTION_ READY)" "\n"))return false;
+        const auto marker=[this](int number)->std::optional<size_t>{
+            const QString label=QStringLiteral("SELROW%1").arg(number,3,10,QLatin1Char('0'));
+            for(size_t i=0;i+size_t(label.size())<=cells_.size();++i){
+                if(i/meta_.cols!=(i+size_t(label.size())-1)/meta_.cols)continue;
+                bool same=true;for(qsizetype j=0;j<label.size();++j)if(cells_[i+size_t(j)].ch!=label[j].unicode()){same=false;break;}
+                if(same)return i;
+            }return {};
+        };
+        QElapsedTimer wait;wait.start();
+        while((!marker(79)||!visibleText().contains(QStringLiteral("SELECTION_READY")))&&wait.elapsed()<1500){QCoreApplication::processEvents();QThread::msleep(5);refresh();}
+        auto start=marker(79);if(!start)return false;
+        const auto point=[this](size_t i){return QPointF(margin+(i%meta_.cols)*cellWidth_+cellWidth_/2,margin+(i/meta_.cols)*cellHeight_+cellHeight_/2);};
+        const auto a=point(*start+8);
+        QMouseEvent press(QEvent::MouseButtonPress,a,mapToGlobal(a.toPoint()),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(this,&press);
+        const int steps=(int(meta_.rows)+8)/3;
+        const auto wheel=[this](QPointF at,int amount,Qt::MouseButtons buttons){
+            QWheelEvent e(at,mapToGlobal(at.toPoint()),QPoint(),QPoint(0,amount),buttons,Qt::NoModifier,Qt::NoScrollPhase,false);
+            QApplication::sendEvent(this,&e);
+        };
+        wheel(a,120*steps,Qt::LeftButton);
+        if(!meta_.display_offset)return false;
+        const QPointF above(margin+cellWidth_/2,margin-5);
+        QMouseEvent outside(QEvent::MouseMove,above,mapToGlobal(above.toPoint()),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(this,&outside);
+        const auto before=meta_.display_offset;QElapsedTimer dwell;dwell.start();
+        while(meta_.display_offset==before&&dwell.elapsed()<500){QCoreApplication::processEvents();QThread::msleep(5);}
+        if(meta_.display_offset<=before)return false;
+        int first=-1;std::optional<size_t> target;
+        for(int n=0;n<79;++n)if(auto i=marker(n)){first=n;target=i;break;}
+        if(!target)return false;
+        const auto b=point(*target);
+        QMouseEvent move(QEvent::MouseMove,b,mapToGlobal(b.toPoint()),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(this,&move);
+        QMouseEvent release(QEvent::MouseButtonRelease,b,mapToGlobal(b.toPoint()),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(this,&release);
+        if(selectionScrollTimer_.isActive()||first<0||!selection_.active)return false;
+        QByteArray expected;
+        for(int n=first;n<=79;++n){if(n!=first)expected+='\n';expected+=QStringLiteral("SELROW%1").arg(n,3,10,QLatin1Char('0')).toUtf8();}
+        const auto exactCopy=[&]{MytermOwnedBytes bytes{};const auto rc=myterm_pane_copy(session_.get(),&bytes);
+            const auto match=rc==1&&QByteArray::fromRawData(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len))==expected;
+            myterm_ui_bytes_free(bytes);return match;};
+        if(!exactCopy())return false;
+        // Scrolling after release must preserve the full selection and copy.
+        wheel(b,-120*steps,Qt::NoButton);
+        QKeyEvent page(QEvent::KeyPress,Qt::Key_PageUp,Qt::ShiftModifier);
+        QApplication::sendEvent(this,&page);
+        if(!exactCopy())return false;
+        if(QGuiApplication::platformName()=="offscreen"){
+            QKeyEvent copyKey(QEvent::KeyPress,Qt::Key_C,Qt::ControlModifier|Qt::ShiftModifier);
+            QApplication::sendEvent(this,&copyKey);
+            if(QApplication::clipboard()->text().toUtf8()!=expected)return false;
+        }
+        fprintf(stderr,"MyTerm cross-scroll selection rows=%d clipboard=%lld bytes autoscroll=PASS\n",80-first,static_cast<long long>(expected.size()));
+        clearSelectionDamage();myterm_scroll_bottom(session_.get());refresh();return true;
+    }
     // A deterministic raster oracle uses the same paintContents/visitImage
     // entry points as the widget, with no readback or counters in normal use.
     bool verifyDamagePainting() {
@@ -540,7 +604,7 @@ public:
         if(steps<4)return false;
         std::vector<qint64> full,partial;
         auto run=[&](bool fullPaint,std::vector<qint64> &times) {
-            MytermSelection st{};st.active=1;st.dragging=1;setSelectionFixture(st);
+            MytermSelection st{};st.active=1;setSelectionFixture(st);
             repaint();
             for(int row=1;row<=steps;++row) {
                 QElapsedTimer timer;timer.start();
@@ -583,7 +647,7 @@ public:
         if (!ready() || exited() || bytes.isEmpty()) return false;
         int rc=myterm_pane_input(paneUi_.get(),session_.get(),reinterpret_cast<const uint8_t*>(bytes.constData()),size_t(bytes.size()),returnToBottom,meta_.display_offset);
         if(!rc){QApplication::beep();return false;}
-        if(rc==2){myterm_pane_selection(paneUi_.get(),&selection_);refresh();}
+        if(rc==2)refresh();
         return true;
     }
 
@@ -647,8 +711,13 @@ public:
     void copy() {
         if(retired_)return;
         syncPending();
-        auto bytes=myterm_pane_copy(paneUi_.get(),cells_.data(),cells_.size(),meta_.cols);
-        if(bytes.len) QApplication::clipboard()->setText(QString::fromUtf8(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len)));
+        MytermOwnedBytes bytes{};
+        const auto status=myterm_pane_copy(session_.get(),&bytes);
+        if(status==1&&bytes.len)QApplication::clipboard()->setText(QString::fromUtf8(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len)));
+        else if(status>=2){
+            const QString error=status==2?QStringLiteral("Selected history is no longer retained"):status==3?QStringLiteral("Selection exceeds the 16 MiB clipboard limit"):QStringLiteral("Unable to copy selection");
+            QApplication::beep();QToolTip::showText(mapToGlobal(QPoint(margin,margin)),error,this);
+        }
         myterm_ui_bytes_free(bytes);
     }
     void paste(QClipboard::Mode source = QClipboard::Clipboard) {
@@ -925,7 +994,7 @@ protected:
         case MYTERM_PANE_COPY:copy();event->accept();return;
         case MYTERM_PANE_PASTE:paste();event->accept();return;
         case MYTERM_PANE_PRIMARY:paste(QApplication::clipboard()->supportsSelection()?QClipboard::Selection:QClipboard::Clipboard);event->accept();return;
-        case MYTERM_PANE_PAGE_UP:case MYTERM_PANE_PAGE_DOWN:if(session_){const int delta=std::max(1,int(meta_.rows)-1);myterm_scroll(session_.get(),policy==MYTERM_PANE_PAGE_UP?delta:-delta);clearSelection();refresh();}event->accept();return;
+        case MYTERM_PANE_PAGE_UP:case MYTERM_PANE_PAGE_DOWN:if(session_){const int delta=std::max(1,int(meta_.rows)-1);myterm_scroll(session_.get(),policy==MYTERM_PANE_PAGE_UP?delta:-delta);refresh();}event->accept();return;
         case MYTERM_PANE_FONT_UP:case MYTERM_PANE_FONT_DOWN:changeFont(policy==MYTERM_PANE_FONT_DOWN?-1:1);event->accept();return;
         case MYTERM_PANE_IGNORE_EXIT:event->accept();return;
         default:break;
@@ -971,6 +1040,14 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent *e) override {if(mouseEventPlan(2,e))e->accept();else QWidget::mousePressEvent(e);}
     void mouseMoveEvent(QMouseEvent *e) override {if(mouseEventPlan(3,e))e->accept();else QWidget::mouseMoveEvent(e);}
     void mouseReleaseEvent(QMouseEvent *e) override {if(mouseEventPlan(4,e))e->accept();else QWidget::mouseReleaseEvent(e);}
+    void timerEvent(QTimerEvent *e)override{
+        if(e->timerId()==selectionScrollTimer_.timerId()){
+            if(!retired_&&isVisible())runMousePlan(mouseEventBase(7,{},QApplication::keyboardModifiers()));
+            else selectionScrollTimer_.stop();
+            return;
+        }
+        QWidget::timerEvent(e);
+    }
     void wheelEvent(QWheelEvent *e) override {
         syncPending();if(!ready())return;
         auto m=mouseEventBase(5,e->position(),e->modifiers());
@@ -1108,7 +1185,7 @@ private:
         if (cols != requestedCols_ || rows != requestedRows_) {
             if (myterm_resize(session_.get(), cols, rows)) {
                 requestedCols_ = cols; requestedRows_ = rows;
-                clearSelection();
+                selection_={};selectionScrollTimer_.stop();
             }
         }
     }
@@ -1133,12 +1210,14 @@ private:
         if(!required || required!=size_t(current.cols)*current.rows)return;
         const bool geometry=current.cols!=previous.cols||current.rows!=previous.rows;
         const bool moved=current.display_offset!=previous.display_offset;
-        if(selection_.active&&(moved||geometry))clearSelection();
+        const MytermSelection nextSelection{current.selection_visible,current.selection_first,current.selection_last};
+        const QRegion selectionDamage=(geometry||moved)?QRegion{}:selectionChange(nextSelection);
+        selection_=nextSelection;
         cells_.resize(required);
         if(cells_.capacity()>8192 && cells_.capacity()>required*3)std::vector<MytermCell>(cells_).swap(cells_);
         const auto imageRevision=graphics.revision;
         meta_=current;imageRevision_=imageRevision;updatePointer(QApplication::keyboardModifiers());
-        QRegion damage;
+        QRegion damage=selectionDamage;
         const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
         const auto oldBg=defaultBg_;defaultBg_=rgb(current.default_bg);
         const bool imagesChanged=(current.has_images||previous.has_images)&&
@@ -1232,18 +1311,23 @@ private:
         const int first=int(range.first/meta_.cols),last=int(range.second/meta_.cols);
         return QRegion(QRect(0,margin+first*cellHeight_,width(),(last-first+1)*cellHeight_));
     }
-    void setSelectionFixture(MytermSelection st){myterm_pane_selection_fixture(paneUi_.get(),&st);selection_=st;}
-    void clearSelection(){myterm_pane_selection_clear(paneUi_.get());myterm_pane_selection(paneUi_.get(),&selection_);}
-    void clearSelectionDamage(){const QRegion old=selection_.active?rangeRows(selectionRange()):QRegion{};clearSelection();schedulePaint(old);}
-    void syncSelectionDamage(){
+    void setSelectionFixture(MytermSelection st){selection_=st;}
+    void clearSelection(){myterm_pane_selection_clear(paneUi_.get(),session_.get());selection_={};meta_.selection_state=0;selectionScrollTimer_.stop();}
+    void clearSelectionDamage(){
+        // No selection is the normal typing path: avoid another terminal
+        // mutex acquisition just to clear an already empty model.
+        if(!selection_.active&&!meta_.selection_state&&!selectionScrollTimer_.isActive())return;
+        const QRegion old=selection_.active?rangeRows(selectionRange()):QRegion{};
+        clearSelection();schedulePaint(old);
+    }
+    QRegion selectionChange(const MytermSelection &next)const{
         const bool active=selection_.active;const auto before=selectionRange();
-        myterm_pane_selection(paneUi_.get(),&selection_);
-        QRegion changed;const auto after=selectionRange();
-        if(active&&selection_.active){
+        QRegion changed;const std::pair<size_t,size_t> after=std::minmax(size_t(next.anchor),size_t(next.end));
+        if(active&&next.active){
             if(before.first!=after.first)changed+=rangeRows(std::minmax(before.first,after.first));
             if(before.second!=after.second)changed+=rangeRows(std::minmax(before.second,after.second));
-        }else if(active)changed=rangeRows(before);else if(selection_.active)changed=rangeRows(after);
-        schedulePaint(changed);
+        }else if(active)changed=rangeRows(before);else if(next.active)changed=rangeRows(after);
+        return changed;
     }
     void drawDecorations(QPainter &painter, uint32_t style, QColor color, int x, int y, int width) const {
         if (!(style & (MYTERM_UNDERLINE | MYTERM_STRIKE))) return;
@@ -1309,21 +1393,32 @@ private:
     MytermPaneMouseEvent mouseEventBase(uint32_t kind,QPointF pos,Qt::KeyboardModifiers mods)const{
         MytermPaneMouseEvent m{};m.kind=kind;m.mods=modBits(mods);m.mode=meta_.mode;m.exited=meta_.exited;m.display_offset=meta_.display_offset;
         m.cols=meta_.cols;m.rows=meta_.rows;m.x=pos.x()-margin;m.y=pos.y()-margin;m.cell_w=std::max(1,cellWidth_);m.cell_h=std::max(1,cellHeight_);
-        m.double_click_ms=QApplication::doubleClickInterval();m.drag_distance=QApplication::startDragDistance();return m;
+        m.double_click_ms=QApplication::doubleClickInterval();m.drag_distance=QApplication::startDragDistance();m.generation=meta_.generation;return m;
     }
     bool mouseEventPlan(uint32_t kind,QMouseEvent *e){
         syncPending();auto m=mouseEventBase(kind,e->position(),e->modifiers());m.button=uint32_t(e->button());m.buttons=uint32_t(e->buttons().toInt());
         const bool handled=runMousePlan(m);updatePointer(e->modifiers());return handled;
     }
     void finishMouseGesture(){if(!retired_)runMousePlan(mouseEventBase(6,{},QApplication::keyboardModifiers()));}
-    bool runMousePlan(const MytermPaneMouseEvent &m){
+    bool runMousePlan(MytermPaneMouseEvent m){
         MytermPaneMousePlan plan{};std::array<MytermPaneMouseReport,64> reports;
-        if(!myterm_pane_mouse(paneUi_.get(),session_.get(),&m,cells_.data(),cells_.size(),&plan,reports.data(),reports.size()))return false;
-        syncSelectionDamage();
+        int rc=0;
+        for(int attempt=0;attempt<3;++attempt){
+            rc=myterm_pane_mouse(paneUi_.get(),session_.get(),&m,&plan,reports.data(),reports.size());
+            if(rc>=0)break;
+            refresh();
+            m.generation=meta_.generation;m.cols=meta_.cols;m.rows=meta_.rows;m.mode=meta_.mode;m.exited=meta_.exited;m.display_offset=meta_.display_offset;
+            m.cell_w=std::max(1,cellWidth_);m.cell_h=std::max(1,cellHeight_);
+        }
+        if(rc<0){if(m.kind==4||m.kind==7)finishMouseGesture();return true;}
+        if(!rc)return false;
+        if(plan.projection_valid){const auto damage=selectionChange(plan.selection);selection_=plan.selection;schedulePaint(damage);}
+        if(plan.autoscroll){if(!selectionScrollTimer_.isActive())selectionScrollTimer_.start(30,this);}
+        else selectionScrollTimer_.stop();
         if(plan.focus)setFocus(Qt::MouseFocusReason);
         if(plan.paste)paste(QApplication::clipboard()->supportsSelection()?QClipboard::Selection:QClipboard::Clipboard);
         if(plan.zoom)changeFont(plan.zoom);
-        if(plan.scroll&&session_){myterm_scroll(session_.get(),plan.scroll);refresh();}
+        if((plan.scroll||plan.refresh_required)&&session_)refresh();
         if(plan.return_bottom&&ready()&&!exited()){myterm_scroll_bottom(session_.get());refresh();}
         if(ready()&&!exited()&&meta_.cols&&meta_.rows){
             const unsigned w=std::max(1,sentCellWidth_),h=std::max(1,sentCellHeight_);
@@ -1355,6 +1450,7 @@ private:
     std::vector<MytermCell> cells_;
     std::unique_ptr<MytermPaneUi,decltype(&myterm_pane_ui_free)> paneUi_{myterm_pane_ui_new(),myterm_pane_ui_free};
     MytermSelection selection_{};
+    QBasicTimer selectionScrollTimer_;
     int cellWidth_ = 8, cellHeight_ = 16, baseline_ = 12;
     int requestedCols_ = 80, requestedRows_ = 24;
     int sentCellWidth_ = 0, sentCellHeight_ = 0;
@@ -2159,6 +2255,7 @@ int main(int argc, char **argv) {
                 timer->stop();
                 if(!view->verifySelectionMarker(QStringView(u"MYTERM_UI_PASS"))){fprintf(stderr,"MyTerm selection marker test failed\n");QCoreApplication::exit(1);return;}
                 if(!window.verifyPreviewContent()){fprintf(stderr,"MyTerm overview image pixel test failed\n");QCoreApplication::exit(1);return;}
+                if(!view->verifyCrossScrollSelection()){fprintf(stderr,"MyTerm cross-scroll selection test failed\n");QCoreApplication::exit(1);return;}
                 view->repaint();
                 if(!window.verifyLastExitedSession()){fprintf(stderr,"MyTerm closing final exited session failed\n");QCoreApplication::exit(1);return;}
                 qInfo("MyTerm graphical/PTY smoke test PASS (colored cells, pure black and rendered Kitty RGBA/PNG pixels)");

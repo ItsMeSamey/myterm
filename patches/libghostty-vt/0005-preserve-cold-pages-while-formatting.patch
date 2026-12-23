@@ -1,0 +1,16 @@
+--- a/src/terminal/formatter.zig
++++ b/src/terminal/formatter.zig
+@@ -964,7 +964,12 @@
+             assert(chunk.start < chunk.end);
+             assert(chunk.end > 0);
+ 
+-            var formatter: PageFormatter = .init(chunk.node.page(), self.opts);
++            // Clipboard/export is read-only. Borrow a resident page or
++            // decode only this cold page without restoring its backing map.
++            var preserved = chunk.node.pagePreservingState(std.heap.page_allocator) catch
++                return error.WriteFailed;
++            defer preserved.deinit();
++            var formatter: PageFormatter = .init(preserved.page(), self.opts);
+             formatter.start_y = chunk.start;
+             formatter.end_y = chunk.end - 1;
+             formatter.trailing_state = page_state;

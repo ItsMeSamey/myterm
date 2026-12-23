@@ -43,6 +43,8 @@ typedef struct MytermSnapshot {
  uint32_t has_images;    /* avoid accessing graphics on ordinary text frames */
  uint32_t mouse_shape;    /* Ghostty OSC 22 shape, 0=default, 8=text */
  uint32_t default_bg;     /* authoritative terminal palette, even with no default cells */
+ uint32_t selection_state,selection_visible,selection_first,selection_last;
+ uint64_t generation; /* displayed terminal generation for mouse selection */
 } MytermSnapshot;
 typedef struct MytermDamageSpan { uint16_t first,last; } MytermDamageSpan;
 typedef struct MytermImageDamage {

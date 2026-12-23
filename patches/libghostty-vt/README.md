@@ -97,3 +97,17 @@ total PSS 33,506 → 27,054 KiB (−19.3%). Both sampled 0% CPU and zero volunta
 switches after a six-second settle. Real Qt selection raster, protocol,
 Unicode, image, resize/reflow, notification and 1/4/16-pane graphical tests
 passed. This is process RAM, not VRAM.
+
+## 0005: preserve cold pages during text formatting
+
+The upstream page-list formatter calls `node.page()` on every selected page,
+which permanently restores compressed scrollback. For read-only clipboard
+formatting, borrow resident pages and use the existing
+`pagePreservingState` decoder for compressed pages. The transient page lives
+through its whole formatter call and is freed at the end of that iteration;
+only plain trailing whitespace counters carry to the next page. A failed
+allocation returns an ordinary writer error. This prevents a full-history
+copy from retaining a second raw scrollback; at most a single decoded page
+plus the requested bounded clipboard output is needed. Endpoint checks may
+restore a page, so the Rust backend also observes compression activity after
+copy and lets the existing idle compression schedule reclaim it.

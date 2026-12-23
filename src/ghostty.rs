@@ -3,6 +3,7 @@ use super::{
     history_cap, mutex,
 };
 use crate::ghostty_ffi::*;
+use crate::history_selection::{HistorySelection,Projection,SelectOp};
 use std::{
     ffi::c_void,
     io,
@@ -280,6 +281,7 @@ pub(super) struct Backend {
     keyboard: Option<Keyboard>,
     mouse: Option<MouseEncoder>,
     generation: u64,
+    selection:HistorySelection,
     history: u32,
     size: Size,
     activity: u64,
@@ -314,6 +316,7 @@ impl Backend {
             keyboard: None,
             mouse: None,
             generation: 1,
+            selection:HistorySelection::default(),
             history,
             size,
             activity: 0,
@@ -452,6 +455,7 @@ impl Backend {
             ))?;
         };
         self.size = size;
+        self.selection.invalidate_presented();
         self.dirty();
         self.observe_activity();
         self.account_images(false);
@@ -495,6 +499,18 @@ impl Backend {
         self.observe_activity();
         self.account_images(false);
     }
+    pub(super) fn selection_generation(&self)->u64{self.generation}
+    pub(super) fn selection_geometry(&self)->(u32,u32){(self.size.cols,self.size.rows)}
+    pub(super) fn selection_scroll_offset(&self)->u64{term_get::<GhosttyTerminalScrollbar>(self.term,GHOSTTY_TERMINAL_DATA_SCROLLBAR).map_or(0,|s|s.offset)}
+    pub(super) fn selection_exists(&mut self)->bool{self.selection.exists(self.term)}
+    pub(super) fn selection_apply(&mut self,op:SelectOp)->bool{self.selection.apply(self.term,op,self.size.cols,self.size.rows)}
+    pub(super) fn selection_apply_at(&mut self,op:SelectOp,top:Option<(u32,u16)>)->bool{self.selection.apply_at(self.term,op,self.size.cols,self.size.rows,top)}
+    pub(super) fn selection_note_presented(&mut self){self.selection.note_presented(self.term,self.size.cols,self.size.rows,self.generation);}
+    pub(super) fn selection_presented_top(&mut self,generation:u64)->Option<(u32,u16)>{self.selection.presented_top(self.term,generation,self.size.cols,self.size.rows)}
+    pub(super) fn selection_projection(&mut self)->Projection{
+        self.selection.projection(self.term,self.size.cols,self.size.rows)
+    }
+    pub(super) fn selection_copy(&mut self)->Result<Vec<u8>,u32>{let copied=self.selection.copy(self.term);self.observe_activity();copied}
     pub fn release_render(&mut self) {
         self.render = None;
         self.visible = false;
@@ -595,7 +611,7 @@ impl Backend {
             Some((a.min(b), a.max(b)))
         }
     }
-    fn modes(&self) -> u32 {
+    pub(super) fn modes(&self) -> u32 {
         let alt = term_get::<GhosttyTerminalScreen>(self.term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN)
             == Some(GHOSTTY_TERMINAL_SCREEN_ALTERNATE);
         let flags = [
@@ -682,6 +698,7 @@ impl Backend {
             .unwrap_or(GHOSTTY_MOUSE_SHAPE_TEXT),
             ..Default::default()
         };
+        let mut render_snapshot_ok=false;
         if !cells.is_null() && capacity >= required {
             if !self.visible {
                 self.visible = true;
@@ -697,6 +714,7 @@ impl Backend {
                 if !image.is_null(){unsafe{image.write(revision)};}
                 let stable_images=revision!=0&&revision==previous_image;
                 let r = self.render.as_mut().unwrap();
+                render_snapshot_ok=r.generation==self.generation;
                 if m.has_images==0&&r.image_key.take().is_some(){
                     // Release large image-placement high-water allocations
                     // once the graphics store is empty; small buffers are reused.
@@ -940,6 +958,12 @@ impl Backend {
             }
         }
         if !meta.is_null() {
+            let p=self.selection_projection();
+            m.selection_state=p.state;m.selection_visible=if render_snapshot_ok{p.visible}else{0};m.selection_first=p.first;m.selection_last=p.last;
+            if render_snapshot_ok{
+                m.generation=self.generation;
+                self.selection.note_presented(self.term,cols,rows,self.generation);
+            }else{self.selection.invalidate_presented();}
             unsafe { meta.write(m) }
         };
         required
@@ -1263,6 +1287,7 @@ impl Backend {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.render = None;
+        self.selection.clear();
         IMAGE_TOTAL.fetch_sub(self.image_bytes, Ordering::AcqRel);
         unsafe {
             ghostty_terminal_free(self.term);

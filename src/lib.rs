@@ -71,6 +71,11 @@ pub struct MytermSnapshot {
     pub has_images: u32,
     pub mouse_shape: u32,
     pub default_bg: u32,
+    pub selection_state:u32,
+    pub selection_visible:u32,
+    pub selection_first:u32,
+    pub selection_last:u32,
+    pub generation:u64,
 }
 
 #[repr(C)]
@@ -1049,4 +1054,5 @@ pub unsafe extern "C" fn myterm_kitty_keyboard_flags(session: *mut MytermSession
 }
 
 mod ui_model;
+mod history_selection;
 mod pane_ui;

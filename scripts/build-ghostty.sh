@@ -41,7 +41,7 @@ fetch "$src" "$src_sha" "$base/$src"
 fetch "$deps" "$deps_sha" "$base/$deps"
 fetch "$compiler" "$zig_sha" "https://ziglang.org/download/$zig/$compiler"
 [ "$fetch_only" = 0 ] || exit 0
-features='-all,+render-state,+input-encode,+selection,+color,+kitty-graphics,+grid-introspection'
+features='-all,+render-state,+input-encode,+selection,+color,+kitty-graphics,+grid-introspection,+formatter'
 key=$({
     printf '%s\n' "$src_sha" "$deps_sha" "$zig_sha" "$features" "ReleaseFast baseline strip"
     for p in "$root"/patches/libghostty-vt/*.patch; do
