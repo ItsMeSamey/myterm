@@ -2805,8 +2805,9 @@ public:
             return false;
         };
         const bool ok=write(a)&&await(a,Qt::red)&&write(b)&&await(b,Qt::green)&&
-            write("../invalid-theme")&&await(native,{})&&write(a)&&await(a,Qt::red)&&
-            QFile::remove(config)&&await(native,{})&&QApplication::palette()==palette;
+            write("../invalid-theme")&&await(native,{})&&QIcon::themeSearchPaths().contains(root)&&
+            write(a)&&await(a,Qt::red)&&QFile::remove(config)&&await(native,{})&&
+            QIcon::themeSearchPaths().contains(root)&&QApplication::palette()==palette;
         if(ok)fprintf(stderr,"MyTerm live configured icon theme, atomic replace and invalid/delete fallback PASS\n");
         return ok;
     }

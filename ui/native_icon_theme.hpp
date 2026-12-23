@@ -61,6 +61,9 @@ public:
         }else if(overridden_){
             QIcon::setThemeName(QString());overridden_=false;
         }
+        // Some Qt platform loaders reset the path list to :/icons when
+        // an explicit theme is cleared. Keep the validated native roots.
+        if(roots!=QIcon::themeSearchPaths())QIcon::setThemeSearchPaths(roots);
         return rootsChanged||before!=QIcon::themeName();
     }
 private:
