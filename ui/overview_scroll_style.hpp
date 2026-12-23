@@ -84,7 +84,7 @@ public:
  }
  int pixelMetric(PixelMetric metric,const QStyleOption*o=nullptr,const QWidget*w=nullptr)const override{
   if(slimBar(w)){if(metric==PM_ScrollBarExtent)return barExtent;if(metric==PM_ScrollBarSliderMin)return thumbMinimum;}
-  
+
   return QProxyStyle::pixelMetric(metric,o,w);
  }
  QSize sizeFromContents(ContentsType type,const QStyleOption *o,const QSize &s,const QWidget *w=nullptr)const override{

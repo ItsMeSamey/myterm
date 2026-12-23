@@ -2744,6 +2744,17 @@ public:
             const auto part=[&](QStyle::SubControl sub){auto o=option();return style->subControlRect(QStyle::CC_ScrollBar,&o,sub,&bar);};
             if(style->pixelMetric(QStyle::PM_ScrollBarExtent,nullptr,&bar)!=6||part(QStyle::SC_ScrollBarGroove)!=bar.rect()||
                !part(QStyle::SC_ScrollBarAddLine).isEmpty()||!part(QStyle::SC_ScrollBarSubLine).isEmpty())return false;
+            // Extreme dimensions still produce bounded geometry, and a
+            // range-free bar has one full-size thumb (painted track only).
+            {
+                auto tiny=option();tiny.rect=vertical?QRect(0,0,1,5):QRect(0,0,5,1);
+                const auto shortThumb=style->subControlRect(QStyle::CC_ScrollBar,&tiny,QStyle::SC_ScrollBarSlider,&bar);
+                if(shortThumb!=tiny.rect)return false;
+                tiny.rect=QRect();
+                if(!style->subControlRect(QStyle::CC_ScrollBar,&tiny,QStyle::SC_ScrollBarSlider,&bar).isEmpty())return false;
+                auto empty=option();empty.maximum=empty.minimum;empty.sliderPosition=empty.minimum;
+                if(style->subControlRect(QStyle::CC_ScrollBar,&empty,QStyle::SC_ScrollBarSlider,&bar)!=bar.rect())return false;
+            }
             const auto begin=part(QStyle::SC_ScrollBarSlider).center(); const auto end=bar.rect().center();
             auto send=[&](QEvent::Type type,QPoint pos,Qt::MouseButton button,Qt::MouseButtons buttons){
                 QMouseEvent e(type,QPointF(pos),QPointF(bar.mapToGlobal(pos)),button,buttons,Qt::NoModifier);QApplication::sendEvent(&bar,&e);
