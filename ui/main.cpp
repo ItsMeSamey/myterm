@@ -19,8 +19,8 @@
 #include <QKeyEvent>
 #include <QMainWindow>
 #include <QMenu>
-#include <QStyleFactory>
 #include <QStyle>
+#include <QStyleFactory>
 #include <QFileInfo>
 #include <unordered_map>
 #include <QMouseEvent>
@@ -66,6 +66,7 @@
 #include <limits>
 #include <cmath>
 #include <vector>
+#include <utility>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -1351,7 +1352,29 @@ protected:
         if (!fontSet_) updateMetrics();
         QPainter painter(this);
         paintContents(painter,event->region());
-        if(scrollThumbVisible_&&meta_.history_size){painter.fillRect(scrollThumbRect(),QColor(170,170,170,210));}
+        if(scrollThumbVisible_&&meta_.history_size){
+            auto accent=chromeForegroundOnTerminal(QPalette::Highlight);
+            accent.setAlpha(210);painter.fillRect(scrollThumbRect(),accent);
+        }
+    }
+
+    QColor chromeForegroundOnTerminal(QPalette::ColorRole role)const{
+        // Chrome uses live system roles, not the ANSI palette. A light
+        // system theme's normal text can be dark over the deliberately
+        // black terminal; choose the most contrasting available role.
+        auto color=palette().color(role);
+        const auto luminance=[](const QColor &c){
+            return (54*c.red()+183*c.green()+19*c.blue())/256;
+        };
+        const auto backgroundLuminance=luminance(defaultBg_);
+        if(std::abs(luminance(color)-backgroundLuminance)<80){
+            for(auto alternative:{QPalette::HighlightedText,QPalette::ToolTipText,QPalette::WindowText,QPalette::Highlight}){
+                const auto candidate=palette().color(alternative);
+                if(std::abs(luminance(candidate)-backgroundLuminance)>
+                   std::abs(luminance(color)-backgroundLuminance))color=candidate;
+            }
+        }
+        return color;
     }
 
     // QPainter already has the system damage clip. Limit model traversal and
@@ -1362,7 +1385,7 @@ protected:
         painter.fillRect(dirty, defaultBg_);
         if (!error_.isEmpty()) {
             painter.setFont(fontSet_->normal);
-            painter.setPen(QColor(255, 115, 115));
+            painter.setPen(chromeForegroundOnTerminal(QPalette::Text));
             painter.drawText(rect().adjusted(margin, margin, -margin, -margin),
                              Qt::AlignLeft | Qt::TextWordWrap, error_);
             return;
@@ -1494,13 +1517,13 @@ protected:
         drawCursor(painter,glyphGrid);
         if (meta_.exited) {
             painter.setFont(fontSet_->normal);
-            painter.setPen(QColor(210, 160, 110));
+            painter.setPen(palette().color(QPalette::ToolTipText));
             const QString status = meta_.exit_code == UINT32_MAX ? QStringLiteral("Shell exited — Enter to close")
                 : QStringLiteral("Shell exited (%1) — Enter to close").arg(meta_.exit_code);
             const QRect badge = QFontMetrics(fontSet_->normal, this).boundingRect(status).adjusted(-6, -4, 6, 4);
             const QRect box(std::max(margin,width() - badge.width() - margin), margin,
                             std::min(badge.width(),std::max(0,width()-2*margin)), badge.height());
-            painter.fillRect(box, QColor::fromRgba(background));
+            painter.fillRect(box,palette().color(QPalette::ToolTipBase));
             painter.drawText(box, Qt::AlignCenter, status);
         }
     }
@@ -2208,10 +2231,19 @@ public:
         for(const auto &c:it->second->cells)if(c.ch&&c.ch<128)text.append(QChar(ushort(c.ch)));else text.append(QLatin1Char(' '));
         return text.contains(marker);
     }
+    void refreshChrome(bool geometry){
+        chromeGeometryDirty_|=geometry;
+        if(visualSuspended_||!isVisible())return;
+        if(chromeGeometryDirty_){chromeGeometryDirty_=false;layoutCards();ensureVisible(selected_);}
+        damage(QRegion(rect()));
+    }
     void setVisualSuspended(bool b){
         if(visualSuspended_==b)return;visualSuspended_=b;std::fill(previewDirty_.begin(),previewDirty_.end(),false);
         if(b){fonts_.clear();std::vector<MytermCell>().swap(scratch_);graphemes_.reset();QString().swap(text_);}
-        else if(isVisible())update();
+        else if(isVisible()){
+            if(chromeGeometryDirty_){chromeGeometryDirty_=false;layoutCards();ensureVisible(selected_);}
+            update();
+        }
         updateLive();
     }
     void outputChanged(TerminalView *view){
@@ -2240,7 +2272,7 @@ public:
         std::vector<MytermCell>().swap(scratch_);graphemes_.reset();QString().swap(text_);
     }
 protected:
-    void showEvent(QShowEvent *event)override{QWidget::showEvent(event);layoutCards();ensureVisible(selected_);updateLive();}
+    void showEvent(QShowEvent *event)override{QWidget::showEvent(event);chromeGeometryDirty_=false;layoutCards();ensureVisible(selected_);updateLive();}
     void hideEvent(QHideEvent *event)override{for(auto &v:liveVisible_)if(v)v->setLivePreview(false);liveVisible_.clear();QWidget::hideEvent(event);}
     void wheelEvent(QWheelEvent *event)override{
         const int delta=event->pixelDelta().y()?event->pixelDelta().y():event->angleDelta().y()/2;
@@ -2419,7 +2451,7 @@ private:
     QList<Entry> entries_;QList<QRect> cards_,groupCards_;std::vector<MytermCell> scratch_;GraphemeViewport graphemes_;QString text_;
     std::unordered_map<uint32_t,std::unique_ptr<FrozenPreview>> frozen_;size_t frozenBytes_=0;
     static constexpr int toolbar=28,header=22,closeSize=19;
-    int selected_=0,hovered_=-1,columns_=1,renderedTiles_=0;bool addHovered_=false,visualSuspended_=false;
+    int selected_=0,hovered_=-1,columns_=1,renderedTiles_=0;bool addHovered_=false,visualSuspended_=false,chromeGeometryDirty_=false;
     QHash<int,std::shared_ptr<const FontSet>> fonts_;
     std::function<void(int)> choose_,remove_,cycle_;std::function<void()> close_,add_;std::function<void(const QRegion&)> damage_;
 };
@@ -2506,15 +2538,7 @@ public:
         shortcut("Next layout",QKeySequence("Ctrl+Shift+L"),[this]{toggleZoom();});
         zoomAction_ = shortcut(QStringLiteral("Pane overview"), QKeySequence(QStringLiteral("Ctrl+Space")), [this] { toggleOverview(); });
         zoomAction_->setAutoRepeat(false);
-        const auto icon=[this](QAction *action,const QString &theme,QStyle::StandardPixmap fallback){
-            action->setIcon(QIcon::fromTheme(theme,style()->standardIcon(fallback)));
-            action->setIconVisibleInMenu(true);
-        };
-        icon(newTabAction_,"tab-new",QStyle::SP_FileIcon);
-        icon(hSplitAction_,"view-split-left-right",QStyle::SP_TitleBarShadeButton);
-        icon(vSplitAction_,"view-split-top-bottom",QStyle::SP_TitleBarUnshadeButton);
-        icon(zoomAction_,"view-grid",QStyle::SP_TitleBarMaxButton);
-        icon(closeAction_,"window-close",QStyle::SP_TitleBarCloseButton);
+        refreshChromeIcons();
         shortcut("Increase font size",QKeySequence("Ctrl+Shift+="),[this]{changeAllFonts(2);});
         shortcut("Increase font size (+)",QKeySequence("Ctrl+Shift++"),[this]{changeAllFonts(2);});
         shortcut("Decrease font size",QKeySequence("Ctrl+Shift+-"),[this]{changeAllFonts(-2);});
@@ -2658,6 +2682,72 @@ public:
         while(wait.elapsed()<1800&&!view->visibleText().contains(u"REMAP_MARKER")){QCoreApplication::processEvents();view->repaint();QThread::msleep(5);}
         const bool ok=!view->visualSuspended()&&view->fontIdentity()!=nullptr&&view->visibleText().contains(u"REMAP_MARKER");
         if(ok)fprintf(stderr,"Unexposed visual release, actual hide/show, hidden PTY continuation, resume current snapshot PASS\n");
+        return ok;
+    }
+
+    // Test-only: real live application palette/style notifications must
+    // repaint native chrome without recoloring terminal content or changing
+    // the active pane/selection. No theme polling or private Qt API.
+    bool verifyLiveTheme(){
+        auto *view=activeView();if(!view||!view->ready())return false;
+        const auto saved=QApplication::palette();
+        const QString initialStyle=QApplication::style()->objectName();
+        const QSize terminalSize=view->size();
+        auto paletteFor=[&](QColor window,QColor button,QColor highlight){
+            auto p=saved;p.setColor(QPalette::Window,window);p.setColor(QPalette::Button,button);
+            p.setColor(QPalette::Highlight,highlight);p.setColor(QPalette::WindowText,QColor(240,241,242));
+            p.setColor(QPalette::ButtonText,QColor(250,251,252));p.setColor(QPalette::HighlightedText,QColor(17,18,19));
+            return p;
+        };
+        auto sample=[](const QImage &image,QPoint p){
+            const auto scale=image.devicePixelRatio();
+            return image.pixelColor(qBound(0,qRound(p.x()*scale),image.width()-1),
+                                    qBound(0,qRound(p.y()*scale),image.height()-1));
+        };
+        const auto first=paletteFor(QColor(17,87,111),QColor(50,100,150),QColor(190,55,84));
+        const auto second=paletteFor(QColor(190,200,210),QColor(65,115,85),QColor(65,45,190));
+        auto settleChrome=[&]{
+            for(unsigned i=0;i<4;++i){QCoreApplication::processEvents();if(!chromeRefreshPending_)break;}
+        };
+        const bool ok=[&]{
+            toggleOverview();if(surface_->currentWidget()!=overview_)return false;
+            QEvent leave(QEvent::Leave);QApplication::sendEvent(overview_,&leave);
+            const auto selected=overview_->selected();
+            if(selected<0||selected>=overview_->entries().size())return false;
+            overview_->ensureVisible(selected);
+            const auto card=overview_->cardRect(selected);
+            if(card.isEmpty()||!overview_->rect().contains(card.topLeft()))return false;
+            auto check=[&](const QPalette &p){
+                QApplication::setPalette(p);settleChrome();
+                overview_->repaint();const auto image=overview_->grab().toImage();
+                if(image.isNull()||chromeRefreshPending_)return false;
+                return sample(image,QPoint(1,1))==p.color(QPalette::Window)
+                    && sample(image,overview_->addRect().topLeft()+QPoint(2,2))==p.color(QPalette::Button)
+                    && sample(image,overview_->cardRect(selected).topLeft())==p.color(QPalette::Highlight)
+                    && overview_->cardRect(selected)==card&&activeView()==view;
+            };
+            if(!check(first)||!check(second)||QApplication::style()->objectName()!=initialStyle)return false;
+            // Switch a real Qt style when two installed styles are available.
+            // The test restores the original style before exiting.
+            const auto styles=QStyleFactory::keys();
+            const auto original=std::find_if(styles.begin(),styles.end(),[&](const QString& x){return x.compare(initialStyle,Qt::CaseInsensitive)==0;});
+            const auto alternative=std::find_if(styles.begin(),styles.end(),[&](const QString& x){return x.compare(initialStyle,Qt::CaseInsensitive)!=0;});
+            if(original!=styles.end()&&alternative!=styles.end()){
+                if(QApplication::setStyle(*alternative)==nullptr)return false;
+                settleChrome();
+                const bool switched=!chromeRefreshPending_&&!newTabAction_->icon().isNull()
+                    &&overview_->selected()==selected&&activeView()==view;
+                if(QApplication::setStyle(*original)==nullptr)return false;
+                settleChrome();if(!switched)return false;
+            }
+            hideOverview();settleChrome();view->repaint();
+            const auto image=view->grab().toImage();
+            return activeView()==view&&view->size()==terminalSize&&!image.isNull()
+                &&image.pixelColor(image.width()-1,image.height()-1)==Qt::black;
+        }();
+        if(surface_->currentWidget()==overview_)hideOverview();
+        QApplication::setPalette(saved);settleChrome();
+        if(ok)fprintf(stderr,"MyTerm live palette/style chrome and pure black terminal PASS (style=%s)\n",qPrintable(initialStyle));
         return ok;
     }
 
@@ -2895,12 +2985,17 @@ protected:
     }
     void changeEvent(QEvent *event)override{
         QMainWindow::changeEvent(event);
-        if(event->type()==QEvent::WindowStateChange){
+        const auto type=event->type();
+        if(type==QEvent::PaletteChange||type==QEvent::ApplicationPaletteChange||type==QEvent::StyleChange||
+           type==QEvent::ThemeChange||type==QEvent::FontChange||type==QEvent::ApplicationFontChange)
+            deferChromeRefresh(type!=QEvent::PaletteChange&&type!=QEvent::ApplicationPaletteChange);
+        if(type==QEvent::WindowStateChange){
             if(isMinimized())setVisualSuspended(true);
             else if(isVisible()&&windowHandle()&&windowHandle()->isExposed())setVisualSuspended(false);
         }
     }
     bool eventFilter(QObject *object,QEvent *event) override {
+        if(object==windowHandle()&&event->type()==QEvent::ThemeChange)deferChromeRefresh(true);
         if(object==windowHandle()&&event->type()==QEvent::Expose){
             if(!windowHandle()->isExposed()){
                 requestedHandle_.clear();
@@ -2934,6 +3029,29 @@ protected:
         return QMainWindow::eventFilter(object,event);
     }
 private:
+    void refreshChromeIcons(){
+        const auto icon=[this](QAction *action,const QString &theme,QStyle::StandardPixmap fallback){
+            if(!action)return;
+            action->setIcon(QIcon::fromTheme(theme,style()->standardIcon(fallback)));
+            action->setIconVisibleInMenu(true);
+        };
+        icon(newTabAction_,"tab-new",QStyle::SP_FileIcon);
+        icon(hSplitAction_,"view-split-left-right",QStyle::SP_TitleBarShadeButton);
+        icon(vSplitAction_,"view-split-top-bottom",QStyle::SP_TitleBarUnshadeButton);
+        icon(zoomAction_,"view-grid",QStyle::SP_TitleBarMaxButton);
+        icon(closeAction_,"window-close",QStyle::SP_TitleBarCloseButton);
+    }
+    void deferChromeRefresh(bool geometry){
+        chromeGeometryPending_|=geometry;
+        if(chromeRefreshPending_)return;
+        chromeRefreshPending_=true;
+        QTimer::singleShot(0,this,[this]{
+            chromeRefreshPending_=false;
+            const bool geometry=std::exchange(chromeGeometryPending_,false);
+            refreshChromeIcons();
+            if(overview_)overview_->refreshChrome(geometry);
+        });
+    }
     void setVisualSuspended(bool suspended){
         if(visualSuspended_==suspended)return;
         visualSuspended_=suspended;
@@ -2980,6 +3098,7 @@ private:
     QElapsedTimer lastFrameActivity_;
     QTimer trimTimer_;
     bool trimRetry_=false,visualSuspended_=false,hasBeenExposed_=false,frameDispatching_=false;
+    bool chromeRefreshPending_=false,chromeGeometryPending_=false;
     QList<QPointer<TerminalView>> pendingRefresh_;
     QList<std::pair<QPointer<QWidget>,QRegion>> pendingDamage_;
 
@@ -3195,10 +3314,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && QByteArray(argv[1]) == "--protocol-test") return myterm_protocol_test(0);
     if (argc == 2 && QByteArray(argv[1]) == "--emit-test") return myterm_protocol_test(1);
-    // Surrounding UI follows the installed desktop palette and native
-    // Breeze style when available. Terminal glyph/background colors are
-    // explicit Ghostty RGB values, not QApplication palette entries.
-    // Optional Fusion escape hatch, only for environments that request it.
+    // Leave the application style/palette to the platform theme and the
+    // user's configured overrides, so Qt can apply live changes. Terminal
+    // glyph/background colors are explicit Ghostty RGB values.
+    // Optional Fusion escape hatch only for isolated test environments.
     const bool minimalTheme=qEnvironmentVariable("MYTERM_DESKTOP_THEME")=="0";
     const bool hadTheme=qEnvironmentVariableIsSet("QT_QPA_PLATFORMTHEME"),hadStyle=qEnvironmentVariableIsSet("QT_STYLE_OVERRIDE");
     const QByteArray originalTheme=qgetenv("QT_QPA_PLATFORMTHEME"),originalStyle=qgetenv("QT_STYLE_OVERRIDE");
@@ -3208,9 +3327,6 @@ int main(int argc, char **argv) {
         app.setStyle("Fusion");
         if(hadTheme)qputenv("QT_QPA_PLATFORMTHEME",originalTheme);else qunsetenv("QT_QPA_PLATFORMTHEME");
         if(hadStyle)qputenv("QT_STYLE_OVERRIDE",originalStyle);else qunsetenv("QT_STYLE_OVERRIDE");
-    }else if(QStyleFactory::keys().contains(QStringLiteral("Breeze"),Qt::CaseInsensitive)&&
-             app.style()->objectName().compare(QStringLiteral("breeze"),Qt::CaseInsensitive)!=0){
-        const QPalette desktop=app.palette();app.setStyle("Breeze");app.setPalette(desktop);
     }
     QCoreApplication::setApplicationName(QStringLiteral("myterm"));
 #ifdef MYTERM_BUILD_VERSION
@@ -3234,10 +3350,11 @@ int main(int argc, char **argv) {
     QCommandLineOption fontSize(QStringLiteral("font-size"), QStringLiteral("Terminal point size (7..30)"), QStringLiteral("points"), QStringLiteral("12"));
     QCommandLineOption selectionTest("selection-bench","Compare full-window versus damaged-row selection raster work in a fixture");
     QCommandLineOption damageTest("damage-test","Verify partial paint parity and count raster traversal in a fixture");
+    QCommandLineOption themeTest("theme-test","Verify real live platform palette and style changes using a private application fixture");
     QCommandLineOption notificationTest("self-test-notifications","Verify actual D-Bus delivery on an expressly private test bus");
     QCommandLineOption protocolTest("protocol-test","Run deterministic VT and image protocol assertions without a display");
     QCommandLineOption emitTest("emit-test","Display a color/Unicode/Kitty PNG gallery in the current terminal");
-    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest});
+    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest, themeTest});
     parser.process(app);
     bool ok = false;
     uint lines = parser.value(history).toUInt(&ok);
@@ -3261,13 +3378,22 @@ int main(int argc, char **argv) {
     if(notificationTesting && qEnvironmentVariable("MYTERM_PRIVATE_TEST_BUS")!="1") return 2;
     const bool selectionTesting=parser.isSet(selectionTest);
     const bool damageTesting=parser.isSet(damageTest);
-    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting;
+    const bool themeTesting=parser.isSet(themeTest);
+    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting || themeTesting;
     Window window(parser.value(cwd).toUtf8(),
                   testing ? QByteArray("/bin/sh") : parser.value(shell).toUtf8(), lines,
                   paneCount, parser.isSet(focused), QSize(width, height), points);
     if(!window.activeView()){qCritical("Cannot allocate the requested initial pane topology");return 2;}
     window.show();
     TestNotificationSink sink;
+    if(themeTesting){
+        const auto requested=qEnvironmentVariable("QT_STYLE_OVERRIDE");
+        if(!minimalTheme&&!requested.isEmpty()&&app.style()->objectName().compare(requested,Qt::CaseInsensitive)!=0){
+            qCritical("MyTerm did not honor requested native Qt style");return 1;
+        }
+        QCoreApplication::processEvents();
+        return window.verifyLiveTheme()?0:1;
+    }
     if(damageTesting) {
         auto *view=window.activeView();if(!view||!view->ready())return 1;
         return view->verifyBrailleGrid()&&view->verifyBlockGrid()&&view->verifyBlockPreview()&&view->verifyDamagePainting()&&view->verifyGraphemeOverflow()&&view->verifyStaticImageDamage()?0:1;

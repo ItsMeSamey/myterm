@@ -121,8 +121,8 @@ Arch package recipe is in `PKGBUILD`.
   notification delivery remain live. Released surplus Wayland buffers may
   be trimmed, but compositor-owned/front buffers are never forcibly freed.
 - Terminal colors and black background remain explicit terminal RGB values.
-  Surrounding UI uses the installed desktop palette and native Breeze
-  style when available, with no custom menu stylesheet. Set
+  Surrounding UI follows the live Qt platform palette, style and icon theme,
+  with no custom menu stylesheet or forced desktop style. Set
   `MYTERM_DESKTOP_THEME=0` before launch for the minimal Fusion fallback;
   PTY children retain their original desktop environment.
 
@@ -138,6 +138,8 @@ scrollback and resize.
 color ramps, Unicode, styles and streamed Kitty PNG.
 `myterm --self-test` tests real shell output, the black background, rendered
 raw RGBA and PNG image pixels, hidden-group cycling and group focus/restoration.
+`myterm --theme-test` verifies live palette/style changes, native action icons,
+unchanged pane geometry on palette changes, and the explicit black terminal.
 `myterm --selection-bench --size 3840x2160` measures full versus damaged-row
 raster work in an isolated visual fixture. Package checks use private D-Bus
 for actual desktop-message delivery assertions. `tests/ghostty_scrollback.c`
