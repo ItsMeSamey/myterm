@@ -46,7 +46,7 @@ const READ_CHUNK: usize = 16 * 1024;
 const UNKNOWN_EXIT: u32 = u32::MAX;
 
 #[repr(C)]
-#[derive(Copy, Clone, Default, Debug)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct MytermCell {
     pub ch: u32,
     pub fg: u32,
@@ -69,6 +69,7 @@ pub struct MytermSnapshot {
     pub exited: u32,
     pub exit_code: u32,
     pub has_images: u32,
+    pub mouse_shape: u32,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -812,6 +813,25 @@ pub unsafe extern "C" fn myterm_snapshot(
     };
     unsafe { mutex(&s.terminal).snapshot(cells, capacity, meta) }
 }
+/// Incrementally update a caller-owned viewport and return changed row bits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_snapshot_update(
+    session: *mut MytermSession,
+    cells: *mut MytermCell,
+    capacity: usize,
+    meta: *mut MytermSnapshot,
+    previous_cols: u32,
+    previous_rows: u32,
+    damage: *mut u64,
+) -> usize {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    let mut b = mutex(&s.terminal);
+    let size = b.viewport_size();
+    let force = previous_cols != size.cols || previous_rows != size.rows;
+    unsafe { b.snapshot_rows(cells, capacity, meta, damage, force) }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_set_cell_size(
     session: *mut MytermSession,
@@ -917,6 +937,25 @@ pub unsafe extern "C" fn myterm_key(
         unsafe { std::slice::from_raw_parts(text, len) }
     };
     mutex(&s.terminal).key_input(action, key, mods, consumed, unshifted, text)
+}
+
+/// Mouse interaction is encoded from the live VT state, not UI mode guesses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_mouse(
+    session: *mut MytermSession,
+    action: u32,
+    button: u32,
+    mods: u16,
+    pressed: bool,
+    x: f32,
+    y: f32,
+    cell_width: u32,
+    cell_height: u32,
+) -> c_int {
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return -1;
+    };
+    mutex(&s.terminal).mouse_input(action, button, mods, pressed, x, y, cell_width, cell_height)
 }
 
 #[unsafe(no_mangle)]

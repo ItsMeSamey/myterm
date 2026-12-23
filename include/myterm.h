@@ -2,6 +2,7 @@
 #define MYTERM_H
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -40,6 +41,7 @@ typedef struct MytermSnapshot {
  uint32_t exited;        /* 1 after child exit, 0 running */
  uint32_t exit_code;     /* 0xffffffff if unavailable */
  uint32_t has_images;    /* avoid accessing graphics on ordinary text frames */
+ uint32_t mouse_shape;    /* Ghostty OSC 22 shape, 0=default, 8=text */
 } MytermSnapshot;
 /* Null cwd/shell uses inherited cwd and user's shell. 2..512 cols, 1..256 rows;
    history is capped by core. Null on error; inspect myterm_last_error(). */
@@ -247,6 +249,10 @@ enum {
  MYTERM_KEY_PASTE = 175
 };
 /* Action: release=0, press=1, repeat=2. Mods: shift/ctrl/alt/super/caps/num bits 0..5. Return: 1 accepted, 2 accepted/release needed, 0 busy, -1 unsupported. */
+enum { MYTERM_MOUSE_PRESS=0, MYTERM_MOUSE_RELEASE=1, MYTERM_MOUSE_MOVE=2 };
+enum { MYTERM_MOUSE_NONE=0, MYTERM_MOUSE_LEFT=1, MYTERM_MOUSE_RIGHT=2, MYTERM_MOUSE_MIDDLE=3,
+       MYTERM_MOUSE_WHEEL_UP=4, MYTERM_MOUSE_WHEEL_DOWN=5, MYTERM_MOUSE_WHEEL_LEFT=6, MYTERM_MOUSE_WHEEL_RIGHT=7 };
+int myterm_mouse(MytermSession*,uint32_t action,uint32_t button,uint16_t mods,bool pressed,float x,float y,uint32_t cell_width,uint32_t cell_height);
 int myterm_key(MytermSession*,uint32_t action,uint32_t key,uint16_t mods,uint16_t consumed,uint32_t unshifted,const uint8_t *utf8,size_t len);
 uint32_t myterm_kitty_keyboard_flags(MytermSession*);
 /* Borrowed pixel views: callback must not reenter this session, retain or mutate pixels. */
@@ -259,6 +265,9 @@ typedef struct MytermImage {
 typedef void (*MytermImageFn)(void*,const MytermImage*);
 typedef struct MytermMemory {uint64_t resident_bytes,virtual_bytes,compressed_bytes,compressed_pages,image_bytes; uint32_t compression_supported;} MytermMemory;
 int myterm_set_cell_size(MytermSession*,uint32_t,uint32_t);
+/* Persistent viewport; damage is four uint64_t row masks (up to 256 rows).
+ * Pass previous dimensions=0 on first use or any invalidated buffer. */
+size_t myterm_snapshot_update(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t previous_cols,uint32_t previous_rows,uint64_t *damage);
 void myterm_release_render_cache(MytermSession*);
 size_t myterm_visit_images(MytermSession*,uint32_t,MytermImageFn,void*);
 int myterm_memory(MytermSession*,MytermMemory*);

@@ -156,6 +156,7 @@ struct Render {
     generation: u64,
     placements: Vec<Placement>,
     placements_revision: u64,
+    snapshot_colors: Option<GhosttyRenderStateColors>,
 }
 impl Render {
     fn new() -> io::Result<Self> {
@@ -167,6 +168,7 @@ impl Render {
             generation: 0,
             placements: vec![],
             placements_revision: 0,
+            snapshot_colors: None,
         };
         unsafe {
             checked(ghostty_render_state_new(ptr::null(), &mut r.state))?;
@@ -208,6 +210,7 @@ pub(super) struct Backend {
     shared: Arc<Shared>,
     render: Option<Render>,
     keyboard: Option<Keyboard>,
+    mouse: Option<MouseEncoder>,
     generation: u64,
     history: u32,
     size: Size,
@@ -239,6 +242,7 @@ impl Backend {
             shared,
             render: None,
             keyboard: None,
+            mouse: None,
             generation: 1,
             history,
             size,
@@ -534,6 +538,21 @@ impl Backend {
         capacity: usize,
         meta: *mut MytermSnapshot,
     ) -> usize {
+        unsafe { self.snapshot_rows(cells, capacity, meta, ptr::null_mut(), true) }
+    }
+    pub(super) fn viewport_size(&self) -> Size {
+        self.size
+    }
+    pub unsafe fn snapshot_rows(
+        &mut self,
+        cells: *mut MytermCell,
+        capacity: usize,
+        meta: *mut MytermSnapshot,
+        damage: *mut u64,
+        force: bool,
+    ) -> usize {
+        let incremental = !damage.is_null();
+        let mut mask = [0u64; 4];
         let cols = self.size.cols;
         let rows = self.size.rows;
         let required = (cols * rows) as usize;
@@ -554,6 +573,11 @@ impl Backend {
             exited: self.shared.exited.load(Ordering::Acquire) as u32,
             exit_code: self.shared.exit_code.load(Ordering::Acquire),
             has_images: (self.image_bytes != 0) as u32,
+            mouse_shape: term_get::<GhosttyMouseShape>(
+                self.term,
+                GHOSTTY_TERMINAL_DATA_MOUSE_SHAPE,
+            )
+            .unwrap_or(GHOSTTY_MOUSE_SHAPE_TEXT),
             ..Default::default()
         };
         if !cells.is_null() && capacity >= required {
@@ -606,21 +630,62 @@ impl Backend {
                     flags: 128,
                     ..Default::default()
                 };
-                for i in 0..required {
-                    unsafe { cells.add(i).write(blank) }
-                }
-                if unsafe {
-                    ghostty_render_state_get(
-                        r.state,
-                        GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-                        (&mut r.rows as *mut GhosttyRenderStateRowIterator).cast(),
-                    )
-                } == GHOSTTY_SUCCESS
+                let dirty = out::<GhosttyRenderStateDirty>(|p| unsafe {
+                    ghostty_render_state_get(r.state, GHOSTTY_RENDER_STATE_DATA_DIRTY, p)
+                })
+                .unwrap_or(GHOSTTY_RENDER_STATE_DIRTY_FULL);
+                // OSC palette/default-color changes need not set row dirty bits.
+                let colors_changed = incremental
+                    && r.snapshot_colors.as_ref().is_none_or(|old| {
+                        rgb32(old.foreground) != rgb32(colors.foreground)
+                            || rgb32(old.background) != rgb32(colors.background)
+                            || old
+                                .palette
+                                .iter()
+                                .zip(colors.palette.iter())
+                                .any(|(a, b)| rgb32(*a) != rgb32(*b))
+                    });
+                let full = !incremental
+                    || force
+                    || colors_changed
+                    || m.has_images != 0
+                    || dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL;
+                if (full || dirty == GHOSTTY_RENDER_STATE_DIRTY_PARTIAL)
+                    && unsafe {
+                        ghostty_render_state_get(
+                            r.state,
+                            GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                            (&mut r.rows as *mut GhosttyRenderStateRowIterator).cast(),
+                        )
+                    } == GHOSTTY_SUCCESS
                 {
-                    let mut y = 0usize;
-                    while y < rows as usize
-                        && unsafe { ghostty_render_state_row_iterator_next(r.rows) }
-                    {
+                    let mut next = 0usize;
+                    loop {
+                        let y = if full {
+                            if next >= rows as usize
+                                || !unsafe { ghostty_render_state_row_iterator_next(r.rows) }
+                            {
+                                break;
+                            }
+                            let y = next;
+                            next += 1;
+                            y
+                        } else {
+                            let mut y = 0u16;
+                            if !unsafe {
+                                ghostty_render_state_row_iterator_next_dirty(r.rows, &mut y)
+                            } {
+                                break;
+                            }
+                            y as usize
+                        };
+                        if y >= rows as usize {
+                            break;
+                        }
+                        mask[y / 64] |= 1u64 << (y % 64);
+                        for x in 0..cols as usize {
+                            unsafe { cells.add(y * cols as usize + x).write(blank) };
+                        }
                         let raw = out::<GhosttyCellsView>(|p| unsafe {
                             ghostty_render_state_row_get(
                                 r.rows,
@@ -706,7 +771,12 @@ impl Backend {
                                 (*cells.add((y + 1) * cols as usize - 1)).flags |= 256;
                             }
                         }
-                        y += 1;
+                    }
+                }
+                if incremental {
+                    r.snapshot_colors = Some(colors);
+                    unsafe {
+                        ghostty_render_state_clean(r.state);
                     }
                 }
             } else {
@@ -719,6 +789,12 @@ impl Backend {
                 for i in 0..required {
                     unsafe { cells.add(i).write(blank) }
                 }
+                mask = [u64::MAX; 4];
+            }
+        }
+        if incremental {
+            unsafe {
+                ptr::copy_nonoverlapping(mask.as_ptr(), damage, 4);
             }
         }
         if !meta.is_null() {
@@ -1356,6 +1432,171 @@ mod tests {
     }
 }
 
+/// One lazy encoder and reusable event per active mouse-reporting session.
+struct MouseEncoder {
+    encoder: GhosttyMouseEncoder,
+    event: GhosttyMouseEvent,
+}
+impl MouseEncoder {
+    fn new() -> io::Result<Self> {
+        let mut mouse = Self {
+            encoder: ptr::null_mut(),
+            event: ptr::null_mut(),
+        };
+        unsafe {
+            checked(ghostty_mouse_encoder_new(ptr::null(), &mut mouse.encoder))?;
+            checked(ghostty_mouse_event_new(ptr::null(), &mut mouse.event))?;
+            checked(ghostty_mouse_encoder_set(
+                mouse.encoder,
+                GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
+                (&true as *const bool).cast(),
+            ))?;
+        }
+        Ok(mouse)
+    }
+    fn encode(
+        &mut self,
+        terminal: GhosttyTerminal,
+        action: u32,
+        button: u32,
+        mods: u16,
+        pressed: bool,
+        x: f32,
+        y: f32,
+        geometry: &GhosttyMouseEncoderSize,
+        send: impl FnOnce(&[u8]) -> bool,
+    ) -> i32 {
+        let result = (|| unsafe {
+            checked(ghostty_mouse_encoder_set_from_terminal(
+                self.encoder,
+                terminal,
+            ))?;
+            checked(ghostty_mouse_encoder_set(
+                self.encoder,
+                GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
+                (geometry as *const GhosttyMouseEncoderSize).cast(),
+            ))?;
+            checked(ghostty_mouse_encoder_set(
+                self.encoder,
+                GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
+                (&pressed as *const bool).cast(),
+            ))?;
+            checked(ghostty_mouse_event_set_action(self.event, action))?;
+            if button == 0 {
+                checked(ghostty_mouse_event_clear_button(self.event))?;
+            } else {
+                checked(ghostty_mouse_event_set_button(self.event, button))?;
+            }
+            checked(ghostty_mouse_event_set_mods(self.event, mods))?;
+            checked(ghostty_mouse_event_set_position(
+                self.event,
+                GhosttyMousePosition { x, y },
+            ))?;
+            let mut buf = [0u8; 128];
+            let mut n = 0;
+            checked(ghostty_mouse_encoder_encode(
+                self.encoder,
+                self.event,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut n,
+            ))?;
+            if n > buf.len() {
+                return Err(io::Error::other("mouse encoder length"));
+            }
+            Ok(if n == 0 {
+                0
+            } else if send(&buf[..n]) {
+                1
+            } else {
+                -1
+            })
+        })();
+        result.unwrap_or(-1)
+    }
+}
+impl Drop for MouseEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.event.is_null() {
+                ghostty_mouse_event_free(self.event);
+            }
+            if !self.encoder.is_null() {
+                ghostty_mouse_encoder_free(self.encoder);
+            }
+        }
+    }
+}
+impl Backend {
+    pub fn mouse_input(
+        &mut self,
+        action: u32,
+        button: u32,
+        mods: u16,
+        pressed: bool,
+        x: f32,
+        y: f32,
+        cell_width: u32,
+        cell_height: u32,
+    ) -> i32 {
+        if action > 2
+            || button > 11
+            || !x.is_finite()
+            || !y.is_finite()
+            || cell_width == 0
+            || cell_height == 0
+            || cell_width > 4096
+            || cell_height > 4096
+        {
+            return -1;
+        }
+        if !term_get::<bool>(self.term, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING).unwrap_or(false) {
+            // Forget a prior same-cell report when tracking is disabled.
+            if let Some(mouse) = &mut self.mouse {
+                unsafe {
+                    ghostty_mouse_encoder_reset(mouse.encoder);
+                }
+            }
+            return 0;
+        }
+        if self.mouse.is_none() {
+            let Ok(mouse) = MouseEncoder::new() else {
+                return -1;
+            };
+            self.mouse = Some(mouse);
+        }
+        let geometry = GhosttyMouseEncoderSize {
+            size: size_of::<GhosttyMouseEncoderSize>(),
+            screen_width: self.size.cols * cell_width,
+            screen_height: self.size.rows * cell_height,
+            cell_width,
+            cell_height,
+            ..Default::default()
+        };
+        let shared = &self.shared;
+        self.mouse.as_mut().unwrap().encode(
+            self.term,
+            action,
+            button,
+            mods,
+            pressed,
+            x,
+            y,
+            &geometry,
+            |bytes| {
+                shared.enqueue(
+                    bytes,
+                    if action == GHOSTTY_MOUSE_ACTION_RELEASE {
+                        RESPONSE_LIMIT
+                    } else {
+                        0
+                    },
+                )
+            },
+        )
+    }
+}
+
 struct Keyboard {
     encoder: GhosttyKeyEncoder,
     event: GhosttyKeyEvent,
@@ -1691,6 +1932,94 @@ mod keyboard_tests {
         let size = Size::new(80, 25).unwrap();
         let shared = Arc::new(Shared::new(size).unwrap());
         Backend::new(size, 0, shared).unwrap()
+    }
+    #[test]
+    fn incremental_viewport_matches_full_snapshot_and_reports_sparse_damage() {
+        let mut b = backend();
+        let mut cells = vec![MytermCell::default(); 80 * 25];
+        let mut meta = MytermSnapshot::default();
+        let mut damage = [0u64; 4];
+        let update = |b: &mut Backend,
+                      cells: &mut Vec<MytermCell>,
+                      meta: &mut MytermSnapshot,
+                      damage: &mut [u64; 4],
+                      force| {
+            let cap = cells.len();
+            unsafe { b.snapshot_rows(cells.as_mut_ptr(), cap, meta, damage.as_mut_ptr(), force) };
+            let mut full = vec![MytermCell::default(); cap];
+            let mut full_meta = MytermSnapshot::default();
+            unsafe { b.snapshot(full.as_mut_ptr(), cap, &mut full_meta) };
+            assert!(
+                cells.iter().zip(&full).all(|(a, b)| a == b),
+                "first mismatch: {:?}",
+                cells
+                    .iter()
+                    .zip(&full)
+                    .enumerate()
+                    .find(|(_, (a, b))| a != b)
+            );
+            assert_eq!(meta.cursor_col, full_meta.cursor_col);
+            assert_eq!(meta.cursor_row, full_meta.cursor_row);
+        };
+        update(&mut b, &mut cells, &mut meta, &mut damage, true);
+        assert_eq!(damage[0].count_ones(), 25);
+        update(&mut b, &mut cells, &mut meta, &mut damage, false);
+        assert_eq!(damage, [0; 4]);
+        b.write(b"\x1b[4;10Hhello");
+        update(&mut b, &mut cells, &mut meta, &mut damage, false);
+        assert_ne!(damage[0] & (1 << 3), 0);
+        assert!(damage[0].count_ones() < 25, "{damage:?}");
+        b.write(b"\x1b]22;pointer\x07");
+        update(&mut b, &mut cells, &mut meta, &mut damage, false);
+        assert_eq!(damage, [0; 4]);
+        assert_eq!(meta.mouse_shape, GHOSTTY_MOUSE_SHAPE_POINTER);
+        b.write(b"\x1b[2J\x1b[8;1Hwide: \xe6\xbc\xa2\x1b[1;31m red\x1b[0m");
+        update(&mut b, &mut cells, &mut meta, &mut damage, false);
+        b.write(b"\x1b]11;#112233\x07");
+        update(&mut b, &mut cells, &mut meta, &mut damage, false);
+        for _ in 0..30 {
+            b.write(b"line\r\n");
+        }
+        update(&mut b, &mut cells, &mut meta, &mut damage, false);
+    }
+    #[test]
+    fn mouse_encoder_follows_live_tracking_formats_and_deduplicates() {
+        let mut b = backend();
+        let event = |b: &mut Backend, action, button, mods, pressed, x, y| {
+            let rc = b.mouse_input(action, button, mods, pressed, x, y, 10, 20);
+            assert!(rc >= 0);
+            mutex(&b.shared.commands)
+                .input
+                .drain(..)
+                .collect::<Vec<u8>>()
+        };
+        assert!(event(&mut b, 0, 1, 0, true, 41., 101.).is_empty());
+        b.write(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(event(&mut b, 0, 2, 2, true, 41., 101.), b"\x1b[<18;5;6M");
+        assert!(event(&mut b, 2, 2, 0, true, 51., 101.).is_empty());
+        assert_eq!(event(&mut b, 1, 2, 0, false, 51., 101.), b"\x1b[<2;6;6m");
+        b.write(b"\x1b[?1002h");
+        assert!(event(&mut b, 2, 0, 0, false, 41., 101.).is_empty());
+        assert_eq!(event(&mut b, 0, 1, 1, true, 41., 101.), b"\x1b[<4;5;6M");
+        assert!(event(&mut b, 2, 1, 1, true, 42., 102.).is_empty());
+        assert_eq!(event(&mut b, 2, 1, 0, true, 51., 101.), b"\x1b[<32;6;6M");
+        assert_eq!(event(&mut b, 1, 1, 0, false, 51., 101.), b"\x1b[<0;6;6m");
+        b.write(b"\x1b[?1003h");
+        assert_eq!(event(&mut b, 2, 0, 0, false, 41., 101.), b"\x1b[<35;5;6M");
+        assert!(event(&mut b, 2, 0, 0, false, 42., 101.).is_empty());
+        assert_eq!(event(&mut b, 0, 6, 2, true, 41., 101.), b"\x1b[<82;5;6M");
+        b.write(b"\x1b[?1016h");
+        let a = event(&mut b, 2, 0, 0, false, 41., 101.);
+        let other = event(&mut b, 2, 0, 0, false, 42., 101.);
+        assert!(!a.is_empty() && !other.is_empty() && a != other);
+        b.write(b"\x1b[?1016l\x1b[?1006l\x1b[?9h");
+        assert_eq!(event(&mut b, 0, 1, 1, true, 41., 101.), b"\x1b[M %&");
+        assert!(event(&mut b, 1, 1, 0, false, 41., 101.).is_empty());
+        assert!(event(&mut b, 2, 1, 0, true, 51., 101.).is_empty());
+        b.write(b"\x1b[?9l\x1b[?1000h\x1b[?1015h");
+        assert_eq!(event(&mut b, 0, 1, 0, true, 41., 101.), b"\x1b[32;5;6M");
+        b.write(b"\x1b[?1015l\x1b[?1005h");
+        assert_eq!(event(&mut b, 0, 1, 0, true, 41., 101.), b"\x1b[M %&");
     }
     #[test]
     fn key_encoder_follows_real_terminal_modes() {

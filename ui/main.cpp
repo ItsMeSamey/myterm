@@ -54,6 +54,9 @@
 #include <limits>
 #include <cmath>
 #include <vector>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace {
 constexpr int margin = 0;
@@ -61,7 +64,7 @@ constexpr int maxCols = 512;
 constexpr int maxRows = 256;
 constexpr int maxPasteBytes = 64 * 1024;
 constexpr QRgb background = 0xff000000;
-enum { MouseLeft = 0, MouseMiddle = 1, MouseRight = 2, MouseRelease = 3 };
+
 
 QColor rgb(uint32_t value) { return QColor::fromRgb(value & 0xffffffu); }
 struct SessionDeleter {
@@ -151,7 +154,10 @@ public:
                 // terminal model/PTY, but allocate no UI grid.
                 myterm_drain(session_.get());
                 dispatchNotices();
-                if (isVisible()) { snapshotDirty_=true; schedulePaint(); }
+                if (isVisible()) {
+                    snapshotDirty_=true;
+                    if(!snapshotQueued_){snapshotQueued_=true;QTimer::singleShot(0,this,[this]{snapshotQueued_=false;if(isVisible()&&snapshotDirty_)refresh();});}
+                }
                 else if(previewChanged_) previewChanged_();
             });
         } else {
@@ -258,6 +264,55 @@ public:
         if (!len || len > size_t(path.size())) return {};
         path.resize(qsizetype(len)); return path;
     }
+    bool verifyAppMouseRouting() {
+        // A real PTY consumer enables OpenCode-style tracking and prints the
+        // exact bytes it received. No hook substitutes for the GUI dispatcher.
+        if(!sendInput("stty -echo -icanon min 0 time 10; printf '\\033[?1003h\\033[?1006h\\033]22;pointer\\007%s%s\\n' MYTERM_MOUSE_ READY; dd bs=1 status=none | od -An -tx1 -v; stty sane; printf '\\033[?1003l\\033[?1006l\\033]22;\\007%s%s\\n' MYTERM_MOUSE_ DONE\n"))return false;
+        auto waitFor=[&](QStringView marker,int ms){QElapsedTimer t;t.start();while(t.elapsed()<ms){QApplication::processEvents();repaint();if(visibleText().contains(marker))return true;QThread::msleep(5);}return false;};
+        if(!waitFor(u"MYTERM_MOUSE_READY",2000) || !(meta_.mode & MYTERM_MOUSE_MOTION) || meta_.mouse_shape!=3){fprintf(stderr,"mouse fixture not ready: mode=%u shape=%u cursor=%d\n",meta_.mode,meta_.mouse_shape,int(cursor().shape()));return false;}
+        updatePointer(Qt::NoModifier);if(cursor().shape()!=Qt::PointingHandCursor)return false;
+        const auto point=[&](int x,int y){return QPointF(x*cellWidth_+1,y*cellHeight_+1);};
+        const auto mouse=[&](QEvent::Type type,int x,int y,Qt::MouseButton button,Qt::MouseButtons buttons,Qt::KeyboardModifiers mods=Qt::NoModifier){
+            const auto at=point(x,y);QMouseEvent e(type,at,mapToGlobal(at.toPoint()),button,buttons,mods);QApplication::sendEvent(this,&e);
+        };
+        QByteArray want;
+        const auto seq=[&](int code,int x,int y,bool release=false){want+="\x1b[<"+QByteArray::number(code)+';'+QByteArray::number(x+1)+';'+QByteArray::number(y+1)+(release?'m':'M');};
+        // Hover/dedup, app right click despite Ctrl, and a context event after
+        // modifiers change. It must never open the terminal's own menu.
+        mouse(QEvent::MouseMove,4,5,Qt::NoButton,Qt::NoButton);seq(35,4,5);
+        mouse(QEvent::MouseMove,4,5,Qt::NoButton,Qt::NoButton);
+        mouse(QEvent::MouseButtonPress,4,5,Qt::RightButton,Qt::RightButton,Qt::ControlModifier);seq(18,4,5);
+        mouse(QEvent::MouseButtonRelease,4,5,Qt::RightButton,Qt::NoButton,Qt::ControlModifier|Qt::ShiftModifier);seq(22,4,5,true);
+        QContextMenuEvent context(QContextMenuEvent::Mouse,point(4,5).toPoint(),mapToGlobal(point(4,5).toPoint()),Qt::ControlModifier|Qt::ShiftModifier);
+        QApplication::sendEvent(this,&context);
+        // Shift alone must be delivered. Changing modifiers mid-drag must
+        // retain app ownership and deliver a matching release.
+        mouse(QEvent::MouseButtonPress,3,3,Qt::LeftButton,Qt::LeftButton,Qt::ShiftModifier);seq(4,3,3);
+        mouse(QEvent::MouseMove,5,3,Qt::NoButton,Qt::LeftButton,Qt::ControlModifier|Qt::ShiftModifier);seq(52,5,3);
+        mouse(QEvent::MouseButtonRelease,5,3,Qt::LeftButton,Qt::NoButton);seq(0,5,3,true);
+        // Ctrl+Shift starts an ordinary local selection even if the app owns
+        // mouse mode; releasing the modifiers mid-gesture cannot leak bytes.
+        mouse(QEvent::MouseButtonPress,1,1,Qt::LeftButton,Qt::LeftButton,Qt::ControlModifier|Qt::ShiftModifier);
+        if(cursor().shape()!=Qt::IBeamCursor){fprintf(stderr,"mouse override cursor=%d\n",int(cursor().shape()));return false;}
+        mouse(QEvent::MouseMove,5,1,Qt::NoButton,Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease,5,1,Qt::LeftButton,Qt::NoButton);
+        if(!selectionActive_ || selectionRange().second-selectionRange().first!=4){fprintf(stderr,"mouse local selection: active=%d span=%zu\n",int(selectionActive_),selectionRange().second-selectionRange().first);return false;}
+        clearSelection();
+        // Ctrl scroll is application input, not an in-terminal font change;
+        // horizontal scroll is also passed through the negotiated encoder.
+        const auto at=point(4,4);int original=fontSize_;
+        QWheelEvent wheel(at,mapToGlobal(at.toPoint()),QPoint(),QPoint(120,120),Qt::NoButton,Qt::ControlModifier,Qt::NoScrollPhase,false);
+        QApplication::sendEvent(this,&wheel);seq(80,4,4);seq(82,4,4);
+        if(fontSize_!=original){fprintf(stderr,"mouse app wheel zoomed\n");return false;}
+        if(!waitFor(u"MYTERM_MOUSE_DONE",4000)){fprintf(stderr,"mouse fixture did not finish\n");return false;}
+        const auto text=visibleText();const auto start=text.lastIndexOf("MYTERM_MOUSE_READY"),end=text.lastIndexOf("MYTERM_MOUSE_DONE");
+        if(start<0 || end<=start){fprintf(stderr,"mouse fixture missing markers\n");return false;}
+        const auto found=text.mid(start+QStringLiteral("MYTERM_MOUSE_READY").size(),end-start-QStringLiteral("MYTERM_MOUSE_READY").size()).simplified();
+        const auto expected=QString::fromLatin1(want.toHex(' '));
+        if(found!=expected){fprintf(stderr,"Mouse bytes mismatch: got '%s', expected '%s'\n",found.toUtf8().constData(),expected.toUtf8().constData());return false;}
+        if((meta_.mode & MYTERM_MOUSE_MOTION) || meta_.mouse_shape!=8){fprintf(stderr,"mouse fixture did not restore mode/shape\n");return false;}
+        return true;
+    }
     bool verifySelectionMarker(QStringView marker) {
         if(!meta_.cols || marker.isEmpty())return false;
         const size_t n=size_t(marker.size());
@@ -347,7 +402,7 @@ public:
         }
         paste(); return true;
     }
-    bool contextMenuAllowed() const { return !reportsMouse(QApplication::keyboardModifiers()); }
+
     bool sendInput(const QByteArray &bytes, bool returnToBottom = true) {
         if (!ready() || exited() || bytes.isEmpty()) return false;
         if (!myterm_input(session_.get(), reinterpret_cast<const uint8_t *>(bytes.constData()),
@@ -572,6 +627,16 @@ protected:
     }
 
     bool event(QEvent *event) override {
+        if(event->type()==QEvent::UngrabMouse) finishMouseGesture();
+        if(event->type()==QEvent::ContextMenu) {
+            auto *menu=static_cast<QContextMenuEvent*>(event);
+            syncPending();
+            if(menu->reason()==QContextMenuEvent::Mouse) {
+                const bool owned=rightGestureKnown_ ? rightAppOwned_ : reportsMouse(menu->modifiers());
+                rightGestureKnown_=false;
+                if(owned){event->accept();return true;}
+            }
+        }
 #if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
         if (event->type() == QEvent::DevicePixelRatioChange && isVisible()) {
             QTimer::singleShot(0, this, [this] {
@@ -588,6 +653,7 @@ protected:
     }
 
     void hideEvent(QHideEvent *event) override {
+        finishMouseGesture();
         QWidget::hideEvent(event);
         // Hidden tabs retain only the Rust model, not a duplicate visual grid.
         std::vector<MytermCell>().swap(cells_);
@@ -614,6 +680,7 @@ protected:
 
     void focusOutEvent(QFocusEvent *event) override {
         syncPending();
+        finishMouseGesture();
         if (session_) for(size_t i=1;i<176;++i) if(keysReported.test(i))
             myterm_key(session_.get(),0,uint32_t(i),0,0,keyBases[i],nullptr,0);
         keysReported.reset();keysDown.reset();
@@ -627,6 +694,7 @@ protected:
     void keyPressEvent(QKeyEvent *event) override {
         syncPending();
         const auto mods = event->modifiers();
+        updatePointer(mods);
         const bool ctrl = mods.testFlag(Qt::ControlModifier);
         const bool shift = mods.testFlag(Qt::ShiftModifier);
         const bool alt = mods.testFlag(Qt::AltModifier);
@@ -687,6 +755,10 @@ protected:
     }
 
     void keyReleaseEvent(QKeyEvent *event) override {
+        auto mods=event->modifiers();
+        if(event->key()==Qt::Key_Control)mods.setFlag(Qt::ControlModifier,false);
+        if(event->key()==Qt::Key_Shift)mods.setFlag(Qt::ShiftModifier,false);
+        updatePointer(mods);
         if(event->isAutoRepeat()){event->accept();return;}
         const auto k=termKey(event,keysDown,true);
         if(k.key&&k.key<176&&keysDown.test(k.key)){
@@ -711,14 +783,20 @@ protected:
     void mousePressEvent(QMouseEvent *event) override {
         syncPending();
         setFocus(Qt::MouseFocusReason);
-        if (reportsMouse(event->modifiers())) {
-            int button = mouseButton(event->button());
-            if (button >= 0) {
-                activeMouseButton_ = button;
-                reportMouse(button, false, event->position(), event->modifiers());
-                event->accept(); return;
-            }
+        lastMousePosition_=event->position();
+        updatePointer(event->modifiers());
+        const auto button=mouseButton(event->button());
+        const bool app=button && (appMouseButtons_ || reportsMouse(event->modifiers())) && !localMouseButtons_;
+        if(event->button()==Qt::RightButton) {rightGestureKnown_=true;rightAppOwned_=app;}
+        if(app) {
+            // Bind each press to a destination until release, independently of
+            // later modifier changes. Never leave a TUI's drag stuck.
+            appMouseButtons_|=event->button();activeMouseButton_=event->button();
+            lastDoubleClick_.invalidate();
+            reportMouse(MYTERM_MOUSE_PRESS,button,lastMousePosition_,event->modifiers());
+            event->accept();return;
         }
+        localMouseButtons_|=event->button();
         if (event->button() == Qt::MiddleButton) {
             paste(QApplication::clipboard()->supportsSelection() ? QClipboard::Selection : QClipboard::Clipboard);
             event->accept(); return;
@@ -726,7 +804,7 @@ protected:
         if (event->button() == Qt::LeftButton && !cells_.empty()) {
             const auto previous = selectionActive_ ? std::optional(selectionRange()) : std::nullopt;
             const auto index=indexAt(event->position());
-            if(event->modifiers().testFlag(Qt::ShiftModifier) && selectionActive_){
+            if(event->modifiers().testFlag(Qt::ShiftModifier) && !selectionOverride(event->modifiers()) && selectionActive_){
                 wordSelecting_=false;selecting_=true;moveSelection(index);event->accept();return;
             }
             if(lastDoubleClick_.isValid() && lastDoubleClick_.elapsed()<=QApplication::doubleClickInterval() && (event->position()-lastDoublePoint_).manhattanLength()<QApplication::startDragDistance()){
@@ -748,6 +826,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent *event) override {
         syncPending();
         if(event->button()!=Qt::LeftButton || reportsMouse(event->modifiers()) || cells_.empty()){mousePressEvent(event);return;}
+        localMouseButtons_|=Qt::LeftButton;lastMousePosition_=event->position();
         const auto old=selectionActive_?std::optional(selectionRange()):std::nullopt;
         wordOrigin_=wordRange(indexAt(event->position()));
         selectionAnchor_=wordOrigin_.first;selectionEnd_=wordOrigin_.second;
@@ -756,30 +835,27 @@ protected:
         QRegion r=rangeRows(wordOrigin_);if(old)r+=rangeRows(*old);schedulePaint(r);event->accept();
     }
     void mouseMoveEvent(QMouseEvent *event) override {
-        syncPending();
-        if (reportsMouse(event->modifiers()) &&
-            ((meta_.mode & MYTERM_MOUSE_MOTION) || ((meta_.mode & MYTERM_MOUSE_DRAG) && event->buttons()))) {
-            reportMouse((event->buttons() ? activeMouseButton_ : MouseRelease) + 32,
-                        false, event->position(), event->modifiers());
-            event->accept(); return;
+        syncPending();lastMousePosition_=event->position();updatePointer(event->modifiers());
+        if (selecting_ && localMouseButtons_.testFlag(Qt::LeftButton) && event->buttons().testFlag(Qt::LeftButton)) {
+            moveSelection(indexAt(event->position()));event->accept();return;
         }
-        if (selecting_ && event->buttons().testFlag(Qt::LeftButton)) {
-            moveSelection(indexAt(event->position()));
-            event->accept(); return;
+        if (!localMouseButtons_ && (appMouseButtons_ || (!event->buttons() && reportsMouse(event->modifiers())))) {
+            reportMouse(MYTERM_MOUSE_MOVE, mouseButton(activeMouseButton_), lastMousePosition_,event->modifiers());
+            event->accept();return;
         }
         QWidget::mouseMoveEvent(event);
     }
 
     void mouseReleaseEvent(QMouseEvent *event) override {
-        syncPending();
-        if (reportsMouse(event->modifiers())) {
-            int button = mouseButton(event->button());
-            if (button >= 0) {
-                reportMouse(button, true, event->position(), event->modifiers());
-                activeMouseButton_ = MouseRelease;
-                event->accept(); return;
-            }
+        syncPending();lastMousePosition_=event->position();
+        if(appMouseButtons_.testFlag(event->button())) {
+            appMouseButtons_.setFlag(event->button(),false);
+            reportMouse(MYTERM_MOUSE_RELEASE,mouseButton(event->button()),lastMousePosition_,event->modifiers());
+            if(activeMouseButton_==event->button()) activeMouseButton_=firstAppMouseButton();
+            event->accept();return;
         }
+        localMouseButtons_.setFlag(event->button(),false);
+        updatePointer(event->modifiers());
         if (event->button() == Qt::LeftButton && selecting_) {
             selecting_ = false;
             moveSelection(indexAt(event->position()));
@@ -791,26 +867,30 @@ protected:
     void wheelEvent(QWheelEvent *event) override {
         syncPending();
         if (!ready()) return;
-        if (event->modifiers().testFlag(Qt::ControlModifier)) {
+        const bool app=!localMouseButtons_ && (appMouseButtons_ || reportsMouse(event->modifiers()));
+        // Ctrl+wheel is a local zoom gesture only if the application is not
+        // capturing the mouse. Otherwise preserve its modifier and direction.
+        if (!app && event->modifiers().testFlag(Qt::ControlModifier) && !selectionOverride(event->modifiers())) {
             if (event->angleDelta().y()) changeFont(event->angleDelta().y() > 0 ? 1 : -1);
             event->accept(); return;
         }
-        wheelRemainder_ += event->angleDelta().y();
-        int steps = wheelRemainder_ / 120;
-        wheelRemainder_ %= 120;
-        if (!steps && event->pixelDelta().y()) {
-            pixelRemainder_ += event->pixelDelta().y();
-            steps = pixelRemainder_ / std::max(cellHeight_, 1);
-            pixelRemainder_ %= std::max(cellHeight_, 1);
+        if(app!=wheelApp_){wheelRemainder_=pixelRemainder_={};wheelApp_=app;}
+        wheelRemainder_+=event->angleDelta();
+        QPoint steps(wheelRemainder_.x()/120,wheelRemainder_.y()/120);
+        wheelRemainder_=QPoint(wheelRemainder_.x()%120,wheelRemainder_.y()%120);
+        if(event->angleDelta().isNull() && !event->pixelDelta().isNull()) {
+            pixelRemainder_+=event->pixelDelta();
+            steps=QPoint(pixelRemainder_.x()/std::max(1,cellWidth_),pixelRemainder_.y()/std::max(1,cellHeight_));
+            pixelRemainder_=QPoint(pixelRemainder_.x()%std::max(1,cellWidth_),pixelRemainder_.y()%std::max(1,cellHeight_));
         }
-        if (steps && reportsMouse(event->modifiers())) {
-            const int button = steps > 0 ? 64 : 65;
-            for (int n = 0; n < std::min(std::abs(steps), 32); ++n)
-                reportMouse(button, false, event->position(), event->modifiers());
-        } else if (steps) {
-            clearSelection();
-            myterm_scroll(session_.get(), std::clamp(steps * 3, -96, 96));
-            refresh();
+        if(app) {
+            const auto sendSteps=[&](int n,int positive,int negative) {
+                for(int i=0;i<std::min(std::abs(n),32);++i)reportMouse(MYTERM_MOUSE_PRESS,n>0?positive:negative,event->position(),event->modifiers());
+            };
+            sendSteps(steps.y(),MYTERM_MOUSE_WHEEL_UP,MYTERM_MOUSE_WHEEL_DOWN);
+            sendSteps(steps.x(),MYTERM_MOUSE_WHEEL_LEFT,MYTERM_MOUSE_WHEEL_RIGHT);
+        } else if(steps.y()) {
+            clearSelection();myterm_scroll(session_.get(),std::clamp(steps.y()*3,-96,96));refresh();
         }
         event->accept();
     }
@@ -920,33 +1000,42 @@ private:
         }
     }
 
-    void syncPending() {if(snapshotDirty_)refresh(false);}
+    void syncPending() {if(snapshotDirty_)refresh();}
     void refresh(bool repaint=true) {
         if (!ready() || !isVisible()) return;
         snapshotDirty_=false;
         MytermSnapshot current{};
-        // Reuse one caller-owned buffer. If a resize races notification, retry
-        // once against the required size; the next readiness edge will finish.
-        size_t required = myterm_snapshot(session_.get(), cells_.data(), cells_.size(), &current);
-        if (required > static_cast<size_t>(maxCols) * maxRows) return;
-        if (required > cells_.size()) {
-            cells_.resize(required);
-            required = myterm_snapshot(session_.get(), cells_.data(), cells_.size(), &current);
-            if (required > cells_.size()) { cells_.clear(); return; }
+        std::array<uint64_t,4> rows{};
+        const auto previous=meta_;
+        const auto snapshot=[&](bool force){return myterm_snapshot_update(session_.get(),cells_.data(),cells_.size(),&current,
+            force?0:previous.cols,force?0:previous.rows,rows.data());};
+        size_t required=snapshot(cells_.empty());
+        if(required>static_cast<size_t>(maxCols)*maxRows)return;
+        if(required>cells_.size()){
+            cells_.resize(required);required=snapshot(true);
+            if(required>cells_.size()){cells_.clear();return;}
         }
-        if (!required || required != static_cast<size_t>(current.cols) * current.rows) return;
-        if (selectionActive_ && (current.display_offset != meta_.display_offset
-                                || current.cols != meta_.cols || current.rows != meta_.rows))
-            clearSelection();
+        if(!required || required!=size_t(current.cols)*current.rows)return;
+        const bool geometry=current.cols!=previous.cols||current.rows!=previous.rows;
+        const bool moved=current.display_offset!=previous.display_offset;
+        if(selectionActive_&&(moved||geometry))clearSelection();
         cells_.resize(required);
-        if(cells_.capacity()>8192 && cells_.capacity()>required*3) {
-            std::vector<MytermCell>(cells_).swap(cells_);
+        if(cells_.capacity()>8192 && cells_.capacity()>required*3)std::vector<MytermCell>(cells_).swap(cells_);
+        meta_=current;updatePointer(QApplication::keyboardModifiers());
+        QRegion damage;
+        const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
+        const bool hasRows=std::any_of(rows.begin(),rows.end(),[](uint64_t v){return v!=0;});
+        const auto oldBg=defaultBg_;
+        if(hasRows)for(const auto&cell:cells_)if(cell.flags&MYTERM_DEFAULT_BG){defaultBg_=rgb(cell.bg);break;}
+        if(oldBg!=defaultBg_||geometry||moved||current.exited!=previous.exited||current.exit_code!=previous.exit_code||current.has_images||previous.has_images)damage=rect();
+        else {
+            for(uint32_t y=0;y<current.rows;++y)if(rows[y/64]&(1ull<<(y%64)))rowDamage(y);
+            if(current.cursor_row!=previous.cursor_row||current.cursor_col!=previous.cursor_col||current.cursor_shape!=previous.cursor_shape){
+                if(previous.cursor_shape)rowDamage(previous.cursor_row);
+                if(current.cursor_shape)rowDamage(current.cursor_row);
+            }
         }
-        meta_ = current;
-        for (const auto &cell : cells_) {
-            if (cell.flags & MYTERM_DEFAULT_BG) { defaultBg_ = rgb(cell.bg); break; }
-        }
-        if(repaint)schedulePaint();
+        if(repaint)schedulePaint(damage);
     }
 
     static void appendCell(QString &target, const MytermCell &cell) {
@@ -1081,40 +1170,71 @@ private:
         }
     }
 
+    void updatePointer(Qt::KeyboardModifiers mods) {
+        Qt::CursorShape shape=Qt::ArrowCursor;
+        if(exited() || localMouseButtons_ || (selectionOverride(mods) && !appMouseButtons_))shape=Qt::IBeamCursor;
+        else switch(meta_.mouse_shape) {
+            case 2:shape=Qt::WhatsThisCursor;break;
+            case 3:shape=Qt::PointingHandCursor;break;
+            case 4:shape=Qt::BusyCursor;break;
+            case 5:shape=Qt::WaitCursor;break;
+            case 6:case 7:shape=Qt::CrossCursor;break;
+            case 8:case 9:shape=Qt::IBeamCursor;break;
+            case 10:shape=Qt::DragLinkCursor;break;
+            case 11:shape=Qt::DragCopyCursor;break;
+            case 12:case 17:shape=Qt::SizeAllCursor;break;
+            case 13:case 14:shape=Qt::ForbiddenCursor;break;
+            case 15:shape=Qt::OpenHandCursor;break;
+            case 16:shape=Qt::ClosedHandCursor;break;
+            case 18:case 21:case 23:case 28:shape=Qt::SizeHorCursor;break;
+            case 19:case 20:case 22:case 29:shape=Qt::SizeVerCursor;break;
+            case 24:case 27:case 30:shape=Qt::SizeBDiagCursor;break;
+            case 25:case 26:case 31:shape=Qt::SizeFDiagCursor;break;
+            default:break;
+        }
+        if(cursor().shape()!=shape)setCursor(shape);
+    }
+    static bool selectionOverride(Qt::KeyboardModifiers mods) {
+        return mods.testFlag(Qt::ControlModifier) && mods.testFlag(Qt::ShiftModifier);
+    }
     bool reportsMouse(Qt::KeyboardModifiers mods) const {
-        return !exited() && !mods.testFlag(Qt::ShiftModifier)
+        return !exited() && !selectionOverride(mods)
             && (meta_.mode & (MYTERM_MOUSE_CLICK | MYTERM_MOUSE_DRAG | MYTERM_MOUSE_MOTION));
     }
-
-    static int mouseButton(Qt::MouseButton button) {
-        switch (button) {
-            case Qt::LeftButton: return MouseLeft;
-            case Qt::MiddleButton: return MouseMiddle;
-            case Qt::RightButton: return MouseRight;
-            default: return -1;
+    static unsigned mouseButton(Qt::MouseButton button) {
+        switch(button){
+        case Qt::LeftButton:return MYTERM_MOUSE_LEFT;
+        case Qt::MiddleButton:return MYTERM_MOUSE_MIDDLE;
+        case Qt::RightButton:return MYTERM_MOUSE_RIGHT;
+        case Qt::BackButton:return 8;
+        case Qt::ForwardButton:return 9;
+        case Qt::ExtraButton3:return 10;
+        case Qt::ExtraButton4:return 11;
+        default:return MYTERM_MOUSE_NONE;
         }
     }
-
-    void reportMouse(int button, bool release, const QPointF &pos, Qt::KeyboardModifiers mods) {
-        if (!meta_.cols || !meta_.rows) return;
-        int col = std::clamp(static_cast<int>((pos.x() - margin) / cellWidth_), 0, static_cast<int>(meta_.cols) - 1) + 1;
-        int row = std::clamp(static_cast<int>((pos.y() - margin) / cellHeight_), 0, static_cast<int>(meta_.rows) - 1) + 1;
-        int flags = (mods.testFlag(Qt::ShiftModifier) ? 4 : 0)
-                  | (mods.testFlag(Qt::AltModifier) ? 8 : 0)
-                  | (mods.testFlag(Qt::ControlModifier) ? 16 : 0);
-        QByteArray sequence;
-        if (meta_.mode & MYTERM_MOUSE_SGR) {
-            sequence = "\x1b[<" + QByteArray::number(button | flags) + ';'
-                       + QByteArray::number(col) + ';' + QByteArray::number(row)
-                       + (release ? 'm' : 'M');
-        } else {
-            if (col > 223 || row > 223) return;
-            sequence = "\x1b[M";
-            sequence.append(static_cast<char>(32 + ((release ? MouseRelease : button) | flags)));
-            sequence.append(static_cast<char>(32 + col));
-            sequence.append(static_cast<char>(32 + row));
+    Qt::MouseButton firstAppMouseButton() const {
+        for(auto button:{Qt::LeftButton,Qt::RightButton,Qt::MiddleButton,Qt::BackButton,Qt::ForwardButton,Qt::ExtraButton3,Qt::ExtraButton4})
+            if(appMouseButtons_.testFlag(button))return button;
+        return Qt::NoButton;
+    }
+    void finishMouseGesture() {
+        while(appMouseButtons_){
+            auto button=firstAppMouseButton();if(button==Qt::NoButton)break;
+            appMouseButtons_.setFlag(button,false);
+            reportMouse(MYTERM_MOUSE_RELEASE,mouseButton(button),lastMousePosition_,QApplication::keyboardModifiers());
         }
-        sendInput(sequence, false);
+        appMouseButtons_={};localMouseButtons_={};activeMouseButton_=Qt::NoButton;selecting_=false;
+    }
+    void reportMouse(unsigned action,unsigned button,const QPointF &pos,Qt::KeyboardModifiers mods) {
+        if(!ready() || exited() || !meta_.cols || !meta_.rows)return;
+        if(meta_.display_offset){myterm_scroll_bottom(session_.get());clearSelection();refresh();}
+        const uint16_t flags=(mods.testFlag(Qt::ShiftModifier)?1:0)|(mods.testFlag(Qt::ControlModifier)?2:0)
+            |(mods.testFlag(Qt::AltModifier)?4:0)|(mods.testFlag(Qt::MetaModifier)?8:0);
+        const unsigned w=std::max(1,sentCellWidth_),h=std::max(1,sentCellHeight_);
+        const float x=float((pos.x()-margin)*w/std::max(1,cellWidth_)),y=float((pos.y()-margin)*h/std::max(1,cellHeight_));
+        const bool pressed=bool(appMouseButtons_)||action==MYTERM_MOUSE_PRESS;
+        if(myterm_mouse(session_.get(),action,button,flags,pressed,x,y,w,h)<0 && action!=MYTERM_MOUSE_MOVE)QApplication::beep();
     }
 
     QByteArray encodeKey(QKeyEvent *event) const {
@@ -1222,10 +1342,14 @@ private:
     int cellWidth_ = 8, cellHeight_ = 16, baseline_ = 12;
     int requestedCols_ = 80, requestedRows_ = 24;
     int sentCellWidth_ = 0, sentCellHeight_ = 0;
-    int activeMouseButton_ = MouseRelease, wheelRemainder_ = 0, pixelRemainder_ = 0;
+    Qt::MouseButtons appMouseButtons_,localMouseButtons_;
+    Qt::MouseButton activeMouseButton_=Qt::NoButton;
+    QPointF lastMousePosition_;
+    QPoint wheelRemainder_,pixelRemainder_;
+    bool wheelApp_=false,rightGestureKnown_=false,rightAppOwned_=false;
     bool selectionActive_ = false, selecting_ = false,wordSelecting_=false,lineSelecting_=false;
     std::pair<size_t,size_t> wordOrigin_{};QElapsedTimer lastDoubleClick_;QPointF lastDoublePoint_;
-    bool snapshotDirty_=false;
+    bool snapshotDirty_=false,snapshotQueued_=false;
     size_t selectionAnchor_ = 0, selectionEnd_ = 0;
 };
 
@@ -1494,6 +1618,16 @@ public:
         return !isVisible() && tabs_->count()==0;
     }
 
+    bool verifyAppMouse() {
+        const int before=tabs_->count(),original=tabs_->currentIndex();
+        newTab(1,true);
+        if(tabs_->count()!=before+1)return false;
+        auto *view=currentViews().value(0);
+        const bool ok=view && view->verifyAppMouseRouting();
+        closeTab(tabs_->currentIndex());
+        return ok && tabs_->count()==before && tabs_->currentIndex()==original;
+    }
+
     bool verifyExitedSession() {
         const auto before=tabs_->count();
         const int original=tabs_->currentIndex();
@@ -1594,7 +1728,7 @@ private:
     void armTrim() {
         if(!QGuiApplication::platformName().startsWith("wayland"))return;
         trimRetry_=true;
-        trimTimer_.start(200);
+        trimTimer_.start(3000);
     }
     QTimer trimTimer_;
     bool trimRetry_=false;
@@ -1632,7 +1766,6 @@ private:
         view->setDamageCallback([this,view](const QRegion &r){queueDamage(view,r);});
         view->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(view, &QWidget::customContextMenuRequested, this, [this, view](const QPoint &pos) {
-            if (!view->contextMenuAllowed()) return;
             view->setFocus();
             QMenu menu(this);
             menu.addAction(QStringLiteral("Copy"), view, [view] { view->copy(); });
@@ -1877,6 +2010,11 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+#if defined(__GLIBC__)
+    // The GUI and bounded PTY workers do not need one 64 MiB glibc arena
+    // reservation per helper thread. Keep an explicit user override intact.
+    if(!qEnvironmentVariableIsSet("MALLOC_ARENA_MAX")&&!qEnvironmentVariableIsSet("GLIBC_TUNABLES"))mallopt(M_ARENA_MAX,2);
+#endif
     if (QByteArray(argv[0]).split('/').last()=="myterm-test") {
         if(argc==1) return myterm_protocol_test(0);
         if(argc==2 && QByteArray(argv[1])=="--visual") return myterm_protocol_test(1);
@@ -1984,6 +2122,7 @@ int main(int argc, char **argv) {
         while(!window.isActiveWindow() && activation.elapsed()<200) {app.processEvents(); QThread::msleep(5);}
         app.processEvents();
         if (!window.verifyKittyBindings(window.isActiveWindow())) { fprintf(stderr,"MyTerm Kitty tab bindings self-test failed\n"); return 1; }
+        if (!window.verifyAppMouse()) { fprintf(stderr,"MyTerm app mouse routing self-test failed\n"); return 1; }
         if (!window.verifyExitedSession()) { fprintf(stderr,"MyTerm exited session retention/Enter close self-test failed\n"); return 1; }
         if (!window.verifyZoom()) { fprintf(stderr,"MyTerm pane zoom/restore self-test failed\n"); return 1; }
         auto *view = window.activeView();
