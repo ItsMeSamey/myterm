@@ -169,13 +169,14 @@ public:
         if (fd >= 0) {
             notifier_ = new QSocketNotifier(fd, QSocketNotifier::Read, this);
             connect(notifier_, &QSocketNotifier::activated, this, [this] {
+                if(retired_)return;
                 // Drain the edge even for hidden panes. Hidden panes retain the
                 // terminal model/PTY, but allocate no UI grid.
                 myterm_drain(session_.get());
                 dispatchNotices();
                 if (isVisible()) {
                     snapshotDirty_=true;
-                    if(!snapshotQueued_){snapshotQueued_=true;QTimer::singleShot(0,this,[this]{snapshotQueued_=false;if(isVisible()&&snapshotDirty_)refresh();});}
+                    if(!snapshotQueued_){snapshotQueued_=true;QTimer::singleShot(0,this,[this]{snapshotQueued_=false;if(!retired_&&isVisible()&&snapshotDirty_)refresh();});}
                 }
                 else if(previewChanged_) previewChanged_();
             });
@@ -191,7 +192,19 @@ public:
     QSize sizeHint() const override { return {80 * cellWidth_ + 2 * margin, 24 * cellHeight_ + 2 * margin}; }
     QSize minimumSizeHint() const override { return {2 * cellWidth_ + 2 * margin, cellHeight_ + 2 * margin}; }
 
-    bool ready() const { return session_ != nullptr && error_.isEmpty(); }
+    // Logical lifetime ends synchronously when the Rust model removes the
+    // pane. QObject/session destruction is deferred until the current event
+    // returns, but queued input and notifier work must not survive retirement.
+    void retire() {
+        if(retired_)return;
+        retired_=true;
+        if(notifier_)notifier_->setEnabled(false);
+        snapshotDirty_=false;
+        if(contextMenu_)contextMenu_->close();
+    }
+    bool retired() const{return retired_;}
+    void setOpenContextMenu(QMenu *menu){contextMenu_=menu;}
+    bool ready() const { return !retired_ && session_ != nullptr && error_.isEmpty(); }
     bool exited() const { return meta_.exited != 0; }
     uint32_t exitCode() const { return meta_.exit_code; }
     void setExitCallback(std::function<void()> cb) {exitCallback_=std::move(cb);}
@@ -204,6 +217,7 @@ public:
     void setZoomCallback(std::function<void()> cb) {zoomCallback_=std::move(cb);}
     void setGroupCallback(std::function<void(int)> cb){groupCallback_=std::move(cb);}
     void dispatchNotices() {
+        if(retired_)return;
         MytermNotice notice{};
         while(session_ && myterm_pane_take_notice(session_.get(), &notice)) {
             QString title=QString::fromUtf8(reinterpret_cast<const char*>(notice.title),notice.title_len);
@@ -217,7 +231,7 @@ public:
     void setPreviewCallback(std::function<void()> cb){previewChanged_=std::move(cb);}
     int previewFontSize()const{return fontSize_;}
     bool paintPreview(QPainter &painter,const QRect &target,std::vector<MytermCell> &scratch,QString &text,const std::shared_ptr<const FontSet>&font) {
-        if(!session_ || target.isEmpty())return false;
+        if(retired_ || !session_ || target.isEmpty())return false;
         MytermSnapshot meta{};
         size_t n=myterm_snapshot(session_.get(),scratch.data(),scratch.size(),&meta);
         if(n>size_t(maxCols)*maxRows || !n)return false;
@@ -274,11 +288,12 @@ public:
         return true;
     }
     void schedulePaint(const QRegion &damage) {
-        if(damage.isEmpty())return;
+        if(retired_||damage.isEmpty())return;
         if(damageCallback_)damageCallback_(damage);else update(damage);
     }
     void schedulePaint() {schedulePaint(QRegion(rect()));}
     QByteArray currentDirectory() const {
+        if(retired_)return {};
         QByteArray path(4096, Qt::Uninitialized);
         size_t len = myterm_cwd(session_.get(), reinterpret_cast<uint8_t *>(path.data()), size_t(path.size()));
         if (!len || len > size_t(path.size())) return {};
@@ -543,7 +558,7 @@ public:
         return true;
     }
     bool pasteForCodex() {
-        if (!session_ || !myterm_foreground_codex(session_.get())) return false;
+        if (retired_ || !session_ || !myterm_foreground_codex(session_.get())) return false;
         const auto *mime = QApplication::clipboard()->mimeData();
         if (!mime) return true;
         for (const auto &format : {QStringLiteral("image/png"), QStringLiteral("image/jpeg"), QStringLiteral("image/webp")}) {
@@ -630,12 +645,14 @@ public:
     }
 
     void copy() {
+        if(retired_)return;
         syncPending();
         auto bytes=myterm_pane_copy(paneUi_.get(),cells_.data(),cells_.size(),meta_.cols);
         if(bytes.len) QApplication::clipboard()->setText(QString::fromUtf8(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len)));
         myterm_ui_bytes_free(bytes);
     }
     void paste(QClipboard::Mode source = QClipboard::Clipboard) {
+        if(retired_)return;
         syncPending();
         const auto text=QApplication::clipboard()->text(source);
         if(text.size()>maxPasteBytes){QApplication::beep();return;}
@@ -649,6 +666,7 @@ public:
 
     void changeFont(int steps) { if(fontCallback_)fontCallback_(steps);else setFontPoints(fontSize_ + steps); }
     void setFontPoints(int requested) {
+        if(retired_)return;
         const int points = std::clamp(requested, 7, 30);
         if (points == fontSize_) return;
         fontSize_ = points;
@@ -661,6 +679,7 @@ public:
 
 protected:
     void paintEvent(QPaintEvent *event) override {
+        if(retired_)return;
         syncPending();
         if (!fontSet_) updateMetrics();
         QPainter painter(this);
@@ -812,6 +831,21 @@ protected:
     }
 
     bool event(QEvent *event) override {
+        if(retired_){
+            // ShortcutOverride must be accepted as well as the key itself:
+            // otherwise Qt can dispatch the old key to the window's now
+            // active replacement pane through a shared QAction.
+            switch(event->type()){
+            case QEvent::ShortcutOverride:case QEvent::Shortcut:
+            case QEvent::KeyPress:case QEvent::KeyRelease:
+            case QEvent::MouseButtonPress:case QEvent::MouseButtonRelease:
+            case QEvent::MouseButtonDblClick:case QEvent::MouseMove:
+            case QEvent::Wheel:case QEvent::ContextMenu:case QEvent::InputMethod:
+            case QEvent::UngrabMouse:
+                event->accept();return true;
+            default:break;
+            }
+        }
         if(event->type()==QEvent::UngrabMouse) finishMouseGesture();
         if(event->type()==QEvent::ContextMenu) {
             auto *menu=static_cast<QContextMenuEvent*>(event);
@@ -824,7 +858,7 @@ protected:
 #if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
         if (event->type() == QEvent::DevicePixelRatioChange && isVisible()) {
             QTimer::singleShot(0, this, [this] {
-                if (isVisible()) { updateMetrics(); resizeModel(); refresh(); }
+                if (!retired_&&isVisible()) { updateMetrics(); resizeModel(); refresh(); }
             });
         }
 #endif
@@ -850,12 +884,14 @@ protected:
 
     void showEvent(QShowEvent *event) override {
         QWidget::showEvent(event);
+        if(retired_)return;
         updateMetrics();
         resizeModel();
         refresh();
     }
 
     void focusInEvent(QFocusEvent *event) override {
+        if(retired_){QWidget::focusInEvent(event);return;}
         syncPending();
         QWidget::focusInEvent(event);
         if(focusCallback_)focusCallback_();
@@ -864,6 +900,7 @@ protected:
     }
 
     void focusOutEvent(QFocusEvent *event) override {
+        if(retired_){QWidget::focusOutEvent(event);return;}
         syncPending();
         finishMouseGesture();
         myterm_pane_release_keys(paneUi_.get(),session_.get());
@@ -1278,7 +1315,7 @@ private:
         syncPending();auto m=mouseEventBase(kind,e->position(),e->modifiers());m.button=uint32_t(e->button());m.buttons=uint32_t(e->buttons().toInt());
         const bool handled=runMousePlan(m);updatePointer(e->modifiers());return handled;
     }
-    void finishMouseGesture(){runMousePlan(mouseEventBase(6,{},QApplication::keyboardModifiers()));}
+    void finishMouseGesture(){if(!retired_)runMousePlan(mouseEventBase(6,{},QApplication::keyboardModifiers()));}
     bool runMousePlan(const MytermPaneMouseEvent &m){
         MytermPaneMousePlan plan{};std::array<MytermPaneMouseReport,64> reports;
         if(!myterm_pane_mouse(paneUi_.get(),session_.get(),&m,cells_.data(),cells_.size(),&plan,reports.data(),reports.size()))return false;
@@ -1303,6 +1340,8 @@ private:
     Session session_;
     std::unique_ptr<QTemporaryDir> attachmentDir_;
     QSocketNotifier *notifier_ = nullptr;
+    QPointer<QMenu> contextMenu_;
+    bool retired_=false;
     QString error_;
     std::shared_ptr<const FontSet> fontSet_;
     uint32_t paneId_=0;
@@ -1799,6 +1838,10 @@ private:
     MytermUiState uiState()const{MytermUiState state{};myterm_ui_state(model_.get(),&state);return state;}
     QWidget *nodeWidget(uint32_t id)const{return widgets_.value(id).data();}
     TerminalView *paneWidget(uint32_t id)const{return dynamic_cast<TerminalView *>(nodeWidget(id));}
+    TerminalView *livePane(uint32_t id)const{
+        auto *view=projecting_?nullptr:paneWidget(id);
+        return view&&!view->retired()?view:nullptr;
+    }
     QSplitter *splitWidget(uint32_t id)const{return qobject_cast<QSplitter*>(nodeWidget(id));}
     static Qt::Orientation orientation(uint32_t o){return o==2?Qt::Vertical:Qt::Horizontal;}
 
@@ -1813,22 +1856,26 @@ private:
     TerminalView *makeView(QWidget *parent,uint32_t id,const QByteArray &dir = {}) {
         auto *view=new TerminalView(dir.isEmpty()?cwd_:dir,shell_,history_,myterm_ui_pane_font(model_.get(),id),parent);
         view->setPaneId(id);
-        view->setFocusCallback([this,id]{if(!projecting_)dispatchUi(MYTERM_UI_FOCUS_CHANGED,id,0);});
-        view->setFontCallback([this,id](int delta){dispatchUi(MYTERM_UI_FONT_PANE,id,delta);});
-        view->setZoomCallback([this] {toggleOverview();});
+        view->setFocusCallback([this,id]{if(livePane(id))dispatchUi(MYTERM_UI_FOCUS_CHANGED,id,0);});
+        view->setFontCallback([this,id](int delta){if(livePane(id))dispatchUi(MYTERM_UI_FONT_PANE,id,delta);});
+        view->setZoomCallback([this,id] {if(livePane(id))toggleOverview();});
         view->setPreviewCallback([this,view]{if(overview_)overview_->outputChanged(view);});
-        view->setGroupCallback([this](int delta){switchGroup(delta);});
-        view->setExitCallback([this,view]{closePane(view);});
+        view->setGroupCallback([this,id](int delta){if(livePane(id))switchGroup(delta);});
+        view->setExitCallback([this,id]{if(livePane(id))dispatchUi(MYTERM_UI_CLOSE_PANE,id);});
         view->setDamageCallback([this,view](const QRegion &r){queueDamage(view,r);});
         view->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(view,&QWidget::customContextMenuRequested,this,[this,view](const QPoint &pos){
+        connect(view,&QWidget::customContextMenuRequested,this,[this,id](const QPoint &pos){
+            auto *view=livePane(id);if(!view)return;
             view->setFocus();
             QMenu menu(this);
             menu.addAction(QStringLiteral("Copy"),view,[view]{view->copy();});
             menu.addAction(QStringLiteral("Paste"),view,[view]{view->paste();});
             menu.addSeparator();
             for(auto *action:{newTabAction_,hSplitAction_,vSplitAction_,zoomAction_,closeAction_})menu.addAction(action);
+            const QPointer<TerminalView> alive(view);
+            view->setOpenContextMenu(&menu);
             menu.exec(view->mapToGlobal(pos));
+            if(alive)alive->setOpenContextMenu(nullptr);
         });
         return view;
     }
@@ -1865,7 +1912,7 @@ private:
             nested->addWidget(original);widgets_.insert(a.a,nested);break;}
         case MYTERM_UI_ORIENT:{auto *split=splitWidget(a.a);Q_ASSERT(split);split->setOrientation(orientation(a.b));break;}
         case MYTERM_UI_EQUALIZE:{auto *split=splitWidget(a.a);Q_ASSERT(split);split->setSizes(QList<int>(split->count(),1));break;}
-        case MYTERM_UI_REMOVE_PANE:{auto *view=paneWidget(a.a);Q_ASSERT(view);widgets_.remove(a.a);view->hide();view->setParent(this);view->deleteLater();break;}
+        case MYTERM_UI_REMOVE_PANE:{auto *view=paneWidget(a.a);Q_ASSERT(view);view->retire();widgets_.remove(a.a);view->hide();view->setParent(this);view->deleteLater();break;}
         case MYTERM_UI_COLLAPSE:{
             auto *split=splitWidget(a.a);auto *grand=splitWidget(a.b);auto *child=nodeWidget(a.c);Q_ASSERT(split&&grand&&child);
             const int index=grand->indexOf(split);Q_ASSERT(index>=0);
@@ -1873,7 +1920,7 @@ private:
             if(old!=split)qFatal("MyTerm UI projection failed to collapse splitter");
             widgets_.remove(a.a);delete old;child->show();break;}
         case MYTERM_UI_REMOVE_SPLIT:{auto *split=splitWidget(a.a);Q_ASSERT(split);widgets_.remove(a.a);delete split;break;}
-        case MYTERM_UI_FORGET_NODE:widgets_.remove(a.a);break;
+        case MYTERM_UI_FORGET_NODE:if(auto *view=paneWidget(a.a))view->retire();widgets_.remove(a.a);break;
         case MYTERM_UI_REMOVE_GROUP:{
             auto *page=groupRoots_.value(a.a).data();Q_ASSERT(page);groupRoots_.remove(a.a);
             tabs_->removeWidget(page);page->deleteLater();break;}

@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=17
+pkgrel=18
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 license=('custom:Unspecified')
@@ -27,6 +27,7 @@ build() {
 check() {
     cd "$startdir"
     GHOSTTY_VT_PREFIX="$(cat .tmp/ghostty-prefix-path)" CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen -- --test-threads=1
+    tests/run_pane_lifetime.sh "$srcdir/target/release/libmyterm_core.a"
     "$srcdir/build/myterm" --protocol-test
     local run
     run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
