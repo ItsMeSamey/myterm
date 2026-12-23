@@ -372,7 +372,31 @@ public:
             QKeyEvent ctrlUp(QEvent::KeyRelease,Qt::Key_Control,Qt::NoModifier);
             QApplication::sendEvent(this,&shiftUp);QApplication::sendEvent(this,&ctrlUp);
             const bool kept=selectionActive_&&selectionRange()==std::make_pair(start,start+n-1);
-            lastDoubleClick_.invalidate();clearSelection();schedulePaint();return kept;
+            if(!kept){clearSelectionDamage();return false;}
+            syncPending();
+            if(!selectionActive_)return false;
+            const QRegion oldDamage=rangeRows(selectionRange());
+            QRegion localDamage;
+            auto previousCallback=std::move(damageCallback_);
+            damageCallback_=[&](const QRegion &r){
+                localDamage+=r;
+                if(previousCallback)previousCallback(r);else update(r);
+            };
+            const auto pressKey=[this](int code){
+                QKeyEvent p(QEvent::KeyPress,code,Qt::NoModifier);
+                QApplication::sendEvent(this,&p);
+                QKeyEvent r(QEvent::KeyRelease,code,Qt::NoModifier);
+                QApplication::sendEvent(this,&r);
+            };
+            pressKey(Qt::Key_Left);
+            const bool cleared=!selectionActive_&&localDamage==oldDamage;
+            localDamage=QRegion{};
+            pressKey(Qt::Key_Right);
+            const bool noRedundantPaint=localDamage.isEmpty();
+            damageCallback_=std::move(previousCallback);
+            lastDoubleClick_.invalidate();
+            fprintf(stderr,"MyTerm key damage cleared_rows=%d no_redundant_paint=%d\n",int(cleared),int(noRedundantPaint));
+            return cleared&&noRedundantPaint;
         }
         return false;
     }
@@ -882,19 +906,17 @@ protected:
         }
         if(exited()) {event->accept();return;}
         // IME/pasted multi-character text is already composed, not a physical key.
-        if(!event->key() && event->text().size()>1) {sendInput(event->text().toUtf8());event->accept();return;}
+        if(!event->key() && event->text().size()>1) {if(sendInput(event->text().toUtf8()))clearSelectionDamage();event->accept();return;}
         const bool modifierOnly=event->key()==Qt::Key_Control||event->key()==Qt::Key_Shift||event->key()==Qt::Key_Alt||event->key()==Qt::Key_Meta||event->key()==Qt::Key_AltGr||event->key()==Qt::Key_CapsLock||event->key()==Qt::Key_NumLock||event->key()==Qt::Key_ScrollLock;
         const auto k=termKey(event,keysDown,false);
         if(session_ && (k.key||!k.text.isEmpty())){
             const int rc=myterm_key(session_.get(),event->isAutoRepeat()?2:1,k.key,k.mods,k.consumed,k.base,reinterpret_cast<const uint8_t*>(k.text.constData()),size_t(k.text.size()));
-            if(rc>=0){if(rc>0){if(k.key&&k.key<176){keysDown.set(k.key);keyBases[k.key]=k.base;if(rc==2)keysReported.set(k.key);}if(!modifierOnly){clearSelection();schedulePaint();}} else QApplication::beep();event->accept();return;}
+            if(rc>=0){if(rc>0){if(k.key&&k.key<176){keysDown.set(k.key);keyBases[k.key]=k.base;if(rc==2)keysReported.set(k.key);}if(!modifierOnly)clearSelectionDamage();} else QApplication::beep();event->accept();return;}
             if(myterm_kitty_keyboard_flags(session_.get())){event->accept();return;}
         }
         const QByteArray bytes = encodeKey(event);
         if (!bytes.isEmpty()) {
-            clearSelection();
-            schedulePaint();
-            sendInput(bytes);
+            if(sendInput(bytes))clearSelectionDamage();
             event->accept();
         } else {
             QWidget::keyPressEvent(event);
@@ -915,7 +937,7 @@ protected:
         QWidget::keyReleaseEvent(event);
     }
     void inputMethodEvent(QInputMethodEvent *event) override {
-        if (!exited() && !event->commitString().isEmpty()) sendInput(event->commitString().toUtf8());
+        if (!exited() && !event->commitString().isEmpty() && sendInput(event->commitString().toUtf8())) clearSelectionDamage();
         event->accept();
     }
 
@@ -1300,6 +1322,13 @@ private:
     }
     void clearSelection() {
         selectionActive_ = false; selecting_ = false;wordSelecting_=false;lineSelecting_=false;
+    }
+    // Selection colors can split shaped ASCII runs, so erase the affected
+    // rows, not just the selected cells. No selection means no local paint.
+    void clearSelectionDamage() {
+        const QRegion old = selectionActive_ ? rangeRows(selectionRange()) : QRegion{};
+        clearSelection();
+        schedulePaint(old);
     }
     size_t indexAt(const QPointF &pos) const {
         if (!meta_.cols || !meta_.rows) return 0;

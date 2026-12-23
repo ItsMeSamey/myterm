@@ -1,7 +1,7 @@
 # Maintainer: ItsMeSamey
 pkgname=myterm
 pkgver=0.1.0
-pkgrel=9
+pkgrel=10
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 license=('custom:Unspecified')
