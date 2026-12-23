@@ -1566,11 +1566,11 @@ public:
         setMouseTracking(true);refresh_.setSingleShot(true);
         connect(&refresh_,&QTimer::timeout,this,[this]{QRegion r;r.swap(pending_);if(isVisible())damage(r);});
     }
-    void setCallbacks(std::function<void(int)> choose,std::function<void()> close,std::function<void(const QRegion&)> paint) {
-        choose_=std::move(choose);close_=std::move(close);damage_=std::move(paint);
+    void setCallbacks(std::function<void(int)> choose,std::function<void()> close,std::function<void(int)> remove,std::function<void()> add,std::function<void(const QRegion&)> paint) {
+        choose_=std::move(choose);close_=std::move(close);remove_=std::move(remove);add_=std::move(add);damage_=std::move(paint);
     }
     void setEntries(QList<Entry> entries,TerminalView *active){
-        entries_=std::move(entries);selected_=0;hovered_=-1;
+        refresh_.stop();pending_=QRegion();entries_=std::move(entries);selected_=0;hovered_=-1;addHovered_=false;
         for(int i=0;i<entries_.size();++i)if(entries_[i].view==active){selected_=i;break;}
         layoutCards();update();
     }
@@ -1578,6 +1578,18 @@ public:
     int selected()const{return selected_;}
     int renderedTiles()const{return renderedTiles_;}
     QRect cardRect(int i)const{return cards_.value(i);}
+    QRect closeRect(int i)const{const auto card=cardRect(i);return QRect(card.right()-footer+1,card.bottom()-footer+1,footer,footer).intersected(card);}
+    QRect addRect()const{return QRect(std::max(0,width()-96),0,std::min(96,width()),toolbar);}
+    bool verifyZeroPadding()const{
+        if(cards_.isEmpty())return false;
+        QRegion occupied;
+        for(int i=0;i<cards_.size();++i){
+            const auto card=cards_[i],preview=previewRect(i);
+            if(preview.left()!=card.left()||preview.right()!=card.right()||preview.top()!=card.top())return false;
+            occupied+=card;
+        }
+        return occupied==QRegion(QRect(0,toolbar,width(),std::max(0,height()-toolbar)));
+    }
     void outputChanged(TerminalView *view){
         if(!isVisible())return;
         for(int i=0;i<entries_.size();++i)if(entries_[i].view==view){pending_+=previewRect(i);break;}
@@ -1610,11 +1622,16 @@ protected:
         QPainter painter(this);painter.fillRect(event->rect(),Qt::black);
         painter.setRenderHint(QPainter::Antialiasing,false);
         renderedTiles_=0;
+        painter.setFont(QApplication::font());
+        if(event->region().intersects(addRect())){
+            painter.fillRect(addRect(),addHovered_?QColor(55,55,65):QColor(24,24,28));
+            painter.setPen(Qt::white);painter.drawText(addRect(),Qt::AlignCenter,QStringLiteral("+  New tab"));
+        }
         for(int i=0;i<entries_.size();++i){
             const QRect card=cards_.value(i);
             if(!event->region().intersects(card))continue;
             const bool selected=i==selected_,hovered=i==hovered_;
-            painter.fillRect(card,selected?QColor(48,48,57):hovered?QColor(31,31,35):QColor(19,19,21));
+            painter.fillRect(QRect(card.x(),card.bottom()-footer+1,card.width(),footer).intersected(card),selected?QColor(48,48,57):hovered?QColor(31,31,35):QColor(19,19,21));
             const QRect preview=previewRect(i);
             if(entries_[i].view && !preview.isEmpty() && event->region().intersects(preview)){
                 const int size=entries_[i].view->previewFontSize();
@@ -1624,20 +1641,36 @@ protected:
             }
             painter.setPen(selected?Qt::white:QColor(185,185,190));
             painter.setFont(QApplication::font());
-            painter.drawText(card.adjusted(8,card.height()-23,-8,-3),Qt::AlignVCenter|Qt::AlignLeft,
-                QStringLiteral("Group %1  ·  Pane %2").arg(entries_[i].group+1).arg(entries_[i].pane+1));
-            painter.setPen(selected?QColor(133,162,190):QColor(48,48,57));painter.drawRect(card.adjusted(0,0,-1,-1));
+            const QRect label(card.x()+4,card.bottom()-footer+1,std::max(0,card.width()-footer-4),footer);
+            painter.drawText(label,Qt::AlignVCenter|Qt::AlignLeft,
+                painter.fontMetrics().elidedText(QStringLiteral("Group %1  ·  Pane %2").arg(entries_[i].group+1).arg(entries_[i].pane+1),Qt::ElideRight,label.width()));
+            painter.fillRect(closeRect(i),hovered?QColor(75,50,53):QColor(35,35,39));
+            painter.setPen(Qt::white);painter.drawText(closeRect(i),Qt::AlignCenter,QStringLiteral("×"));
         }
     }
     void mouseMoveEvent(QMouseEvent *event)override {
-        const int next=indexAt(event->position().toPoint());
-        if(next==hovered_)return;
-        const int before=hovered_;hovered_=next;
-        QRegion changed=borderRegion(before);changed+=borderRegion(next);damage(changed);
+        const QPoint point=event->position().toPoint();
+        const bool addHover=addRect().contains(point);
+        QRegion changed;
+        if(addHover!=addHovered_){addHovered_=addHover;changed+=addRect();}
+        const int next=indexAt(point);
+        if(next!=hovered_){const int before=hovered_;hovered_=next;changed+=borderRegion(before);changed+=borderRegion(next);}
+        damage(changed);
     }
-    void leaveEvent(QEvent *event)override {const int old=hovered_;hovered_=-1;damage(borderRegion(old));QWidget::leaveEvent(event);}
+    void leaveEvent(QEvent *event)override {const int old=hovered_;hovered_=-1;QRegion changed=borderRegion(old);if(addHovered_){addHovered_=false;changed+=addRect();}damage(changed);QWidget::leaveEvent(event);}
     void mousePressEvent(QMouseEvent *event)override {
-        if(event->button()==Qt::LeftButton){const int index=indexAt(event->position().toPoint());if(index>=0&&choose_)choose_(index);event->accept();return;}
+        const QPoint point=event->position().toPoint();
+        const bool left=event->button()==Qt::LeftButton,middle=event->button()==Qt::MiddleButton;
+        if(left||middle){
+            const int index=indexAt(point);
+            event->accept();
+            if(left&&addRect().contains(point)){if(add_)add_();return;}
+            if(index>=0){
+                if(middle||closeRect(index).contains(point)){if(remove_)remove_(index);}
+                else if(left&&choose_)choose_(index);
+            }
+            return;
+        }
         QWidget::mousePressEvent(event);
     }
     void keyPressEvent(QKeyEvent *event)override {
@@ -1654,28 +1687,30 @@ protected:
     }
 private:
     void damage(const QRegion &r){if(!r.isEmpty()){if(damage_)damage_(r);else update(r);}}
-    QRect previewRect(int i)const{return cards_.value(i).adjusted(5,5,-5,-24);}
+    QRect previewRect(int i)const{return cards_.value(i).adjusted(0,0,0,-footer);}
     QRegion borderRegion(int i)const{return QRegion(cards_.value(i)).subtracted(previewRect(i));}
     void setSelected(int index){if(index==selected_)return;QRegion r=borderRegion(selected_);selected_=index;r+=borderRegion(selected_);damage(r);}
     int indexAt(const QPoint &p)const{for(int i=0;i<cards_.size();++i)if(cards_[i].contains(p))return i;return -1;}
     void layoutCards(){
         cards_.clear();const int count=entries_.size();if(!count)return;
-        const qreal ratio=qreal(std::max(1,width()))/std::max(1,height());
+        const int available=std::max(0,height()-toolbar);
+        const qreal ratio=qreal(std::max(1,width()))/std::max(1,available);
         columns_=std::clamp(int(std::ceil(std::sqrt(count*ratio/1.65))),1,count);
         const int rows=(count+columns_-1)/columns_;
-        // Bound the one-pane overview so the thumbnail remains visibly a preview.
-        const int gap=12,boxW=std::min(720,std::max(1,(width()-gap*(columns_+1))/columns_)),boxH=std::min(480,std::max(1,(height()-gap*(rows+1))/rows));
-        const int totalW=columns_*boxW+(columns_-1)*gap,totalH=rows*boxH+(rows-1)*gap;
-        const int x=(width()-totalW)/2,y=(height()-totalH)/2;
+        // Integer edge partitioning uses every pixel, including odd sizes.
+        // Final partial rows expand rather than leaving empty padding.
         for(int i=0;i<count;++i){
             const int row=i/columns_,col=i%columns_,inRow=std::min(columns_,count-row*columns_);
-            cards_.append(QRect(x+(columns_-inRow)*(boxW+gap)/2+col*(boxW+gap),y+row*(boxH+gap),boxW,boxH));
+            const int x=width()*col/inRow,right=width()*(col+1)/inRow;
+            const int y=toolbar+available*row/rows,bottom=toolbar+available*(row+1)/rows;
+            cards_.append(QRect(x,y,right-x,bottom-y));
         }
     }
     QList<Entry> entries_;QList<QRect> cards_;std::vector<MytermCell> scratch_;QString text_;
-    int selected_=0,hovered_=-1,columns_=1,renderedTiles_=0;QTimer refresh_;
+    static constexpr int toolbar=28,footer=24;
+    int selected_=0,hovered_=-1,columns_=1,renderedTiles_=0;bool addHovered_=false;QTimer refresh_;
     QRegion pending_;QHash<int,std::shared_ptr<const FontSet>> fonts_;
-    std::function<void(int)> choose_;std::function<void()> close_;std::function<void(const QRegion&)> damage_;
+    std::function<void(int)> choose_,remove_;std::function<void()> close_,add_;std::function<void(const QRegion&)> damage_;
 };
 
 class TestNotificationSink final : public QDBusVirtualObject {
@@ -1718,10 +1753,11 @@ public:
         surface_->setCurrentWidget(tabs_);
         setCentralWidget(surface_);
         overview_->setCallbacks([this](int i){choosePreview(i);},[this]{hideOverview();},
-            [this](const QRegion &r){queueDamage(overview_,r);});
+            [this](int i){if(i>=0&&i<overview_->entries().size()){auto view=overview_->entries()[i].view;if(view)closePane(view);}},
+            [this]{newTab(1,true);},[this](const QRegion &r){queueDamage(overview_,r);});
         connect(tabs_, &QStackedWidget::currentChanged, this, [this](int) {
             restoreAllPanes();
-            focusCurrent();
+            if(surface_->currentWidget()!=overview_)focusCurrent();
         });
         newTabAction_ = shortcut(QStringLiteral("New tab"), QKeySequence(QStringLiteral("Ctrl+Shift+T")), [this] { newTab(1, true); });
         shortcut("Close tab", QKeySequence("Ctrl+Shift+Q"), [this] {closeTab(tabs_->currentIndex());});
@@ -1803,6 +1839,33 @@ public:
         if(tabs_->currentIndex()!=index+1) return false;
         key(added,Qt::Key_Q,mod);
         return tabs_->count()==before && tabs_->currentIndex()==index;
+    }
+
+    bool verifyOverviewActions(){
+        const int original=tabs_->currentIndex(),before=tabs_->count();
+        auto *originalView=activeView(); const unsigned total=totalViews();
+        auto click=[&](QPoint pt,Qt::MouseButton button){
+            QMouseEvent e(QEvent::MouseButtonPress,pt,overview_->mapToGlobal(pt),button,button,Qt::NoModifier);
+            QApplication::sendEvent(overview_,&e);
+        };
+        auto find=[&](TerminalView *v){for(int i=0;i<overview_->entries().size();++i)if(overview_->entries()[i].view==v)return i;return -1;};
+        toggleOverview();
+        if(surface_->currentWidget()!=overview_||!overview_->verifyZeroPadding())return false;
+        click(overview_->addRect().center(),Qt::LeftButton);
+        if(surface_->currentWidget()!=tabs_||tabs_->count()!=before+1||totalViews()!=total+1)return false;
+        auto *added=activeView();
+        split(Qt::Vertical);
+        if(totalViews()!=total+2)return false;
+        auto *splitView=activeView();if(splitView==added)return false;
+        tabs_->setCurrentIndex(original); originalView->setFocus();
+        toggleOverview();
+        int i=find(splitView);if(i<0)return false;
+        click(overview_->cardRect(i).center(),Qt::MiddleButton);
+        if(surface_->currentWidget()!=overview_||totalViews()!=total+1||find(splitView)>=0||find(originalView)<0||find(added)<0||!overview_->verifyZeroPadding())return false;
+        i=find(added);click(overview_->closeRect(i).center(),Qt::LeftButton);
+        if(surface_->currentWidget()!=overview_||tabs_->count()!=before||totalViews()!=total||find(added)>=0||!overview_->verifyZeroPadding())return false;
+        hideOverview();
+        return surface_->currentWidget()==tabs_&&tabs_->currentIndex()==original&&activeView()==originalView;
     }
 
     static bool finishTestShell(TerminalView *view) {
@@ -2068,28 +2131,33 @@ private:
     }
 
     void closeTab(int index) {
-        if(surface_->currentWidget()==overview_)hideOverview();
+        const bool preview=surface_->currentWidget()==overview_;
         restoreAllPanes();
         if (index < 0 || index >= tabs_->count()) return;
         auto *page = tabs_->widget(index);
         tabs_->removeWidget(page);
         page->deleteLater(); // Avoid deleting a shortcut event receiver mid-dispatch.
-        if (!tabs_->count()) close();
+        if (!tabs_->count()) {overview_->release();close();}
+        else if(preview) refreshOverview();
         else focusCurrent();
     }
 
     void closePane(TerminalView *requested=nullptr) {
-        if(surface_->currentWidget()==overview_)hideOverview();
+        const bool preview=surface_->currentWidget()==overview_;
+        auto *view=requested?requested:preview?overview_->entries().value(overview_->selected()).view.data():activeView();
+        if(!view)return;
+        int group=-1;QList<TerminalView*> views;
+        for(int i=0;i<tabs_->count();++i){views.clear();collect(tabs_->widget(i),views);if(views.contains(view)){group=i;break;}}
+        if(group<0)return;
         restoreAllPanes();
-        auto *view = requested ? requested : activeView();
-        if (!view || !currentViews().contains(view)) return;
-        if (currentViews().size() <= 1) { closeTab(tabs_->currentIndex()); return; }
+        if(views.size()<=1){closeTab(group);return;}
+        QWidget *root=tabs_->widget(group);
         auto *parent = qobject_cast<QSplitter *>(view->parentWidget());
         if (!parent) return;
         view->hide(); view->setParent(this); view->deleteLater();
         // Collapse redundant nested splitters so repeated edits don't leave
         // empty containers or a growing widget hierarchy.
-        while (parent && parent != tabs_->currentWidget() && parent->count() <= 1) {
+        while (parent && parent != root && parent->count() <= 1) {
             auto *grandparent = qobject_cast<QSplitter *>(parent->parentWidget());
             if (!grandparent) break;
             int index = grandparent->indexOf(parent);
@@ -2102,7 +2170,7 @@ private:
             } else delete parent;
             parent = grandparent;
         }
-        focusCurrent();
+        if(preview)refreshOverview();else focusCurrent();
     }
 
     void changeAllFonts(int step) {
@@ -2153,14 +2221,22 @@ private:
         if(surface_->currentWidget()==overview_){hideOverview();return;}
         auto *active=activeView();if(!active)return;
         overviewOrigin_=active;
+        refreshOverview(active);
+        surface_->setCurrentWidget(overview_);
+        overview_->setFocus(Qt::ShortcutFocusReason);
+    }
+    void refreshOverview(TerminalView *selected=nullptr){
+        if(!selected)selected=overview_->entries().value(overview_->selected()).view.data();
         QList<Overview::Entry> entries;
         for(int group=0;group<tabs_->count();++group){
             QList<TerminalView*> views;collect(tabs_->widget(group),views);
             for(int pane=0;pane<views.size();++pane)entries.push_back({views[pane],group,pane});
         }
-        overview_->setEntries(std::move(entries),active);
-        surface_->setCurrentWidget(overview_);
-        overview_->setFocus(Qt::ShortcutFocusReason);
+        const auto contains=[&](TerminalView *v){return std::any_of(entries.cbegin(),entries.cend(),[v](const auto &e){return e.view==v;});};
+        if(!contains(overviewOrigin_))overviewOrigin_=activeView();
+        if(!contains(selected))selected=overviewOrigin_;
+        overview_->setEntries(std::move(entries),selected);
+        if(surface_->currentWidget()==overview_)overview_->setFocus(Qt::ShortcutFocusReason);
     }
     void hideOverview(){
         if(surface_->currentWidget()!=overview_)return;
@@ -2333,6 +2409,7 @@ int main(int argc, char **argv) {
         while(!window.isActiveWindow() && activation.elapsed()<200) {app.processEvents(); QThread::msleep(5);}
         app.processEvents();
         if (!window.verifyKittyBindings(window.isActiveWindow())) { fprintf(stderr,"MyTerm Kitty tab bindings self-test failed\n"); return 1; }
+        if(!window.verifyOverviewActions()){fprintf(stderr,"MyTerm overview close/new/zero-padding self-test failed\n");return 1;}
         if (!window.verifyAppMouse()) { fprintf(stderr,"MyTerm app mouse routing self-test failed\n"); return 1; }
         if (!window.verifyExitedSession()) { fprintf(stderr,"MyTerm exited session retention/Enter close self-test failed\n"); return 1; }
         if (!window.verifyZoom()) { fprintf(stderr,"MyTerm pane zoom/restore self-test failed\n"); return 1; }
