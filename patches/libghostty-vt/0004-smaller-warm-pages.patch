@@ -1,0 +1,13 @@
+--- a/src/terminal/page.zig
++++ b/src/terminal/page.zig
+@@ -2167,8 +2167,8 @@
+ /// pages of standard capacity use a pooled allocator instead of single-use
+ /// mmaps.
+ pub const std_capacity: Capacity = .{
+-    .cols = 215,
+-    .rows = 215,
++    .cols = 128,
++    .rows = 128,
+     .styles = 128,
+     .grapheme_bytes = if (builtin.is_test) 512 else 8192,
+ };

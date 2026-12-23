@@ -57,3 +57,43 @@ These single-run measurements are page accounting, not process RSS.
 Map truncated Zstd frames and too-small output to the existing Ghostty
 codec errors. Malformed encoded pages remain retryable; the retained
 mapping is restored only after an exact successful decode.
+
+## 0004: smaller standard warm pages
+
+Reduce the pooled standard cell capacity from 215×215 to 128×128,
+retaining existing page metadata, reflow, oversized-page fallback, compression
+and exact restoration semantics. This cuts the standard page from 397,312 to
+159,744 bytes. A cold scrollback cannot compress the currently visible/active
+page(s); smaller standard pages reduce the uncompressed warm tail and cap
+individual compression/decompression stalls. No new dependency or codec.
+
+Three repeats of 10,001 rows in tests/ghostty_scrollback.c, median cold page
+accounting (decimal kB):
+
+| Columns | Dense v16 → smaller | Sparse v16 → smaller | Mixed Unicode/log v16 → smaller |
+|---:|---:|---:|---:|
+| 80 | 1172 → 959 | 566 → 339 | 769 → 538 |
+| 120 | 1582 → 1354 | 581 → 351 | 768 → 577 |
+| 180 | 2520 → 1942 | 982 → 367 | 797 → 582 |
+| 240 | 3111 → 2526 | 997 → 373 | 786 → 770 |
+| 512 | 5746 → 5331 | 1008 → 617 | 812 → 810 |
+
+Linux process anonymous PSS corroborates the page estimates (at 80 columns,
+mixed 2536 → 1892 KiB). Raw virtual page accounting increases by 6–12% for
+very long scrollback because more pages carry metadata; that is not physical
+resident usage. A full absolute cell-by-cell diagnostic traversing the page
+list for each cell becomes up to 3× slower at wide grids, but the application's
+viewport paint and copy paths do not do that. Three runs of 600 random
+history scroll+render updates (optional fourth argument to the benchmark)
+retained sub-millisecond latency, and median p99 improved at every tested
+width (at 80/240 columns, 0.218/0.150 ms → 0.097/0.123 ms). The cold-touch
+p95 at narrow grids increased to about 0.075 ms. Actual word selection follows
+the production grid-ref/word/project path; measured p95 remains below 2 µs up
+to 512 cols. Every compressed history round-tripped its raw cell hash exactly.
+
+Private 1280×720 Weston/Pixman, 16 panes, 10,000 lines per pane, settled at
+matched 35×8 grids: loaded process anonymous PSS 18,136 → 13,148 KiB (−27.5%),
+total PSS 33,506 → 27,054 KiB (−19.3%). Both sampled 0% CPU and zero voluntary
+switches after a six-second settle. Real Qt selection raster, protocol,
+Unicode, image, resize/reflow, notification and 1/4/16-pane graphical tests
+passed. This is process RAM, not VRAM.

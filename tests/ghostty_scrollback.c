@@ -11,13 +11,22 @@ static double now_ms(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return t.tv_sec*1e3+t.tv_nsec*1e-6;
 }
+static void process_mem(void) {
+    FILE *f=fopen("/proc/self/smaps_rollup","r");if(!f)return;
+    unsigned rss=0,anon=0;char line[128];
+    while(fgets(line,sizeof line,f)) {
+        if(sscanf(line,"Rss: %u kB",&rss)==1)continue;
+        if(sscanf(line,"Pss_Anon: %u kB",&anon)==1)continue;
+    }
+    fclose(f);printf("process_rss_kib=%u process_anon_kib=%u\n",rss,anon);
+}
 static void mem(GhosttyTerminal t,const char *label) {
     GhosttyTerminalMemoryUsage m=GHOSTTY_INIT_SIZED(GhosttyTerminalMemoryUsage);
     size_t n;
     assert(ghostty_terminal_get(t,GHOSTTY_TERMINAL_DATA_MEMORY_USAGE,&m)==GHOSTTY_SUCCESS);
     assert(ghostty_terminal_get(t,GHOSTTY_TERMINAL_DATA_TOTAL_ROWS,&n)==GHOSTTY_SUCCESS);
     printf("%s rows=%zu resident=%"PRIu64" virtual=%"PRIu64" compressed=%"PRIu64" pages=%"PRIu64"/%"PRIu64"\n",
-       label,n,m.primary_resident_bytes,m.primary_virtual_bytes,m.primary_compressed_bytes,m.primary_compressed_pages,m.primary_pages);
+       label,n,m.primary_resident_bytes,m.primary_virtual_bytes,m.primary_compressed_bytes,m.primary_compressed_pages,m.primary_pages);process_mem();
 }
 static uint32_t rng=123456789;
 static char rnd(void){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return 33+rng%94;}
@@ -33,16 +42,56 @@ static uint64_t hash(GhosttyTerminal t,unsigned cols) {
     }
     return h;
 }
+static int cmp_double(const void *a,const void *b) {
+    const double x=*(const double*)a,y=*(const double*)b;return (x>y)-(x<y);
+}
+static void render_bench(GhosttyTerminal t) {
+    GhosttyTerminalCompressionResult r;
+    do{assert(ghostty_terminal_compress(t,GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL,&r)==GHOSTTY_SUCCESS);}while(r==GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING);
+    GhosttyRenderState state;assert(ghostty_render_state_new(NULL,&state)==GHOSTTY_SUCCESS);
+    size_t rows;assert(ghostty_terminal_get(t,GHOSTTY_TERMINAL_DATA_TOTAL_ROWS,&rows)==GHOSTTY_SUCCESS);
+    double elapsed[600],word_elapsed[600];uint32_t seq=0x157118ab;
+    for(unsigned i=0;i<600;i++){
+        seq=seq*1664525u+1013904223u;
+        GhosttyTerminalScrollViewport v={.tag=GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,.value={.row=seq%(rows-24)}};
+        const double start=now_ms();
+        assert(ghostty_terminal_scroll_viewport(t,v)==GHOSTTY_SUCCESS);
+        assert(ghostty_render_state_update(state,t)==GHOSTTY_SUCCESS);
+        elapsed[i]=now_ms()-start;
+        // Mirror the production MyTerm word_range path: two viewport refs,
+        // Ghostty word selection, then screen-coordinate projections.
+        const double word_start=now_ms();
+        GhosttyGridRef top={0},ref={0};
+        GhosttyPoint q={.tag=GHOSTTY_POINT_TAG_VIEWPORT,.value={.coordinate={.x=2,.y=4}}};
+        GhosttyPoint origin={.tag=GHOSTTY_POINT_TAG_VIEWPORT,.value={.coordinate={.x=0,.y=0}}};
+        assert(ghostty_terminal_grid_ref(t,q,&ref)==GHOSTTY_SUCCESS);
+        assert(ghostty_terminal_grid_ref(t,origin,&top)==GHOSTTY_SUCCESS);
+        GhosttyTerminalSelectWordOptions options=GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);options.ref=ref;
+        GhosttySelection selected={0};GhosttyResult result=ghostty_terminal_select_word(t,&options,&selected);
+        if(result==GHOSTTY_SUCCESS){
+            GhosttyPointCoordinate a,b,c;
+            assert(ghostty_terminal_point_from_grid_ref(t,&top,GHOSTTY_POINT_TAG_SCREEN,&a)==GHOSTTY_SUCCESS);
+            assert(ghostty_terminal_point_from_grid_ref(t,&selected.start,GHOSTTY_POINT_TAG_SCREEN,&b)==GHOSTTY_SUCCESS);
+            assert(ghostty_terminal_point_from_grid_ref(t,&selected.end,GHOSTTY_POINT_TAG_SCREEN,&c)==GHOSTTY_SUCCESS);
+        }else assert(result==GHOSTTY_NO_VALUE);
+        word_elapsed[i]=now_ms()-word_start;
+    }
+    ghostty_render_state_free(state);
+    qsort(elapsed,600,sizeof(double),cmp_double);
+    qsort(word_elapsed,600,sizeof(double),cmp_double);
+    printf("word_selection_ms p50=%.4f p95=%.4f p99=%.4f max=%.4f\n",word_elapsed[300],word_elapsed[570],word_elapsed[594],word_elapsed[599]);
+    printf("scroll_render_random_ms p50=%.4f p95=%.4f p99=%.4f max=%.4f\n",elapsed[300],elapsed[570],elapsed[594],elapsed[599]);
+}
 int main(int argc,char **argv) {
-    assert(argc==3);
-    unsigned c=atoi(argv[1]);int mode=atoi(argv[2]);assert(c>=20&&c<=200&&mode>=0&&mode<=2);
+    assert(argc==3||argc==4);
+    unsigned c=atoi(argv[1]);int mode=atoi(argv[2]);assert(c>=20&&c<=512&&mode>=0&&mode<=2);
     GhosttyTerminal t;assert(ghostty_terminal_new(NULL,&t,c,24)==GHOSTTY_SUCCESS);
     size_t bytes=128*1024*1024, lines=11000;
     assert(ghostty_terminal_set(t,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,&bytes)==GHOSTTY_SUCCESS);
     assert(ghostty_terminal_set(t,GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,&lines)==GHOSTTY_SUCCESS);
     mem(t,"empty");double s=now_ms();
     for(int y=0;y<10000;y++){
-        char b[512];int n;
+        char b[1024];int n;
         if(mode==2){
             // Deterministic code/log-oriented mix: indentation, real terminal
             // attributes, wide/combining glyphs and short hyperlinks.
@@ -63,5 +112,6 @@ int main(int argc,char **argv) {
     assert(r==GHOSTTY_TERMINAL_COMPRESSION_RESULT_COMPLETE);
     printf("compress_ms=%.3f max_step_ms=%.3f steps=%u\n",now_ms()-s,max,steps);mem(t,"cold");
     s=now_ms();assert(hash(t,c)==h);printf("cold_read_ms=%.3f exact_hash=%"PRIx64"\n",now_ms()-s,h);mem(t,"readback");
+    if(argc==4)render_bench(t);
     ghostty_terminal_free(t);
 }
