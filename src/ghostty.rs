@@ -1658,9 +1658,9 @@ mod tests {
     fn real_color_scheme_version_title_and_reset_callbacks(){
         let mut b=backend();
         b.write(b"\x1b[?996n");let reply:Vec<_>=mutex(&b.shared.commands).input.drain(..).collect();
-        assert_eq!(reply,b"\x1b[?997;2n");
-        b.write(b"\x1b]11;#ffffff\x07\x1b[?996n");let reply:Vec<_>=mutex(&b.shared.commands).input.drain(..).collect();
         assert_eq!(reply,b"\x1b[?997;1n");
+        b.write(b"\x1b]11;#ffffff\x07\x1b[?996n");let reply:Vec<_>=mutex(&b.shared.commands).input.drain(..).collect();
+        assert_eq!(reply,b"\x1b[?997;2n");
         b.write(b"\x1b[>q");let reply:Vec<_>=mutex(&b.shared.commands).input.drain(..).collect();
         assert!(String::from_utf8_lossy(&reply).contains(concat!("MyTerm ",env!("CARGO_PKG_VERSION"))));
         b.write(b"\x1b]2;active title\x07");
