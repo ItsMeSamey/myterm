@@ -122,7 +122,9 @@ Arch package recipe is in `PKGBUILD`.
   be trimmed, but compositor-owned/front buffers are never forcibly freed.
 - Terminal colors and black background remain explicit terminal RGB values.
   Surrounding UI follows the live Qt platform palette, style and icon theme,
-  with no custom menu stylesheet or forced desktop style. Set
+  with no custom menu stylesheet or forced desktop style. An explicit, installed
+  KDE icon theme is honored when the platform reports a different theme;
+  atomic config changes update action icons without overriding the palette. Set
   `MYTERM_DESKTOP_THEME=0` before launch for the minimal Fusion fallback;
   PTY children retain their original desktop environment.
 

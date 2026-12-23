@@ -4,6 +4,7 @@
 #include "wayland_trim.hpp"
 #include "page_stack.hpp"
 #include "notification_router.hpp"
+#include "native_icon_theme.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -21,6 +22,8 @@
 #include <QMenu>
 #include <QStyle>
 #include <QStyleFactory>
+#include <QSaveFile>
+#include <QFile>
 #include <QFileInfo>
 #include <unordered_map>
 #include <QMouseEvent>
@@ -2494,6 +2497,7 @@ public:
            bool focused, QSize initialSize, unsigned fontSize)
         : model_(myterm_ui_new(fontSize)),cwd_(std::move(cwd)), shell_(std::move(shell)), history_(history) {
         setWindowTitle(QStringLiteral("MyTerm"));
+        iconTheme_=std::make_unique<NativeIconTheme>(this,[this]{deferChromeRefresh(false);});
         notices_.live=[this](uint32_t pane){return livePane(pane)!=nullptr;};
         notices_.activate=[this](uint32_t pane,const QString &token){
             if(!livePane(pane))return;
@@ -2698,6 +2702,7 @@ public:
     // repaint native chrome without recoloring terminal content or changing
     // the active pane/selection. No theme polling or private Qt API.
     bool verifyLiveTheme(){
+        if(!verifyConfiguredIconTheme())return false;
         auto *view=activeView();if(!view||!view->ready())return false;
         const auto saved=QApplication::palette();
         const QString initialStyle=QApplication::style()->objectName();
@@ -2757,6 +2762,52 @@ public:
         if(surface_->currentWidget()==overview_)hideOverview();
         QApplication::setPalette(saved);settleChrome();
         if(ok)fprintf(stderr,"MyTerm live palette/style chrome and pure black terminal PASS (style=%s)\n",qPrintable(initialStyle));
+        return ok;
+    }
+
+    bool verifyConfiguredIconTheme(){
+        // The normal --theme-test is read-only. The package fixture opts in
+        // with an exact, freshly created private configuration directory.
+        const auto configDir=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+        const auto privateDir=qEnvironmentVariable("MYTERM_PRIVATE_ICON_CONFIG");
+        if(privateDir.isEmpty())return true;
+        if(privateDir!=configDir||privateDir!=qEnvironmentVariable("XDG_CONFIG_HOME")||!iconTheme_)return false;
+        const auto config=QDir(configDir).filePath("kdeglobals");
+        if(QFileInfo::exists(config))return false;
+        const auto native=QIcon::themeName();const auto palette=QApplication::palette();
+        const auto root=QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)).filePath("icons");
+        const QString a="myterm-private-icon-a",b="myterm-private-icon-b";
+        auto make=[&](const QString &name,const QColor &color){
+            const auto base=QDir(root).filePath(name);
+            if(!QDir().mkpath(base+"/16x16/actions"))return false;
+            QFile index(base+"/index.theme");
+            if(!index.open(QIODevice::WriteOnly)||index.write("[Icon Theme]\nName="+name.toUtf8()+"\nDirectories=16x16/actions\n[16x16/actions]\nSize=16\nType=Fixed\nContext=Actions\n")<0)return false;
+            index.close();QPixmap glyph(16,16);glyph.fill(color);
+            return glyph.save(base+"/16x16/actions/tab-new.png","PNG");
+        };
+        if(!make(a,Qt::red)||!make(b,Qt::green))return false;
+        auto write=[&](const QString &name){
+            QSaveFile output(config);
+            const auto data="[Icons]\nTheme="+name.toUtf8()+"\n";
+            return output.open(QIODevice::WriteOnly)&&output.write(data)==data.size()&&output.commit();
+        };
+        auto await=[&](const QString &theme,const QColor &expected){
+            QElapsedTimer clock;clock.start();
+            while(clock.elapsed()<1800){
+                QCoreApplication::processEvents();
+                if(QIcon::themeName()==theme&&!chromeRefreshPending_){
+                    if(!expected.isValid())return true;
+                    const auto pm=newTabAction_->icon().pixmap(16,16).toImage();
+                    if(!pm.isNull()&&pm.pixelColor(pm.width()/2,pm.height()/2)==expected)return true;
+                }
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        const bool ok=write(a)&&await(a,Qt::red)&&write(b)&&await(b,Qt::green)&&
+            write("../invalid-theme")&&await(native,{})&&write(a)&&await(a,Qt::red)&&
+            QFile::remove(config)&&await(native,{})&&QApplication::palette()==palette;
+        if(ok)fprintf(stderr,"MyTerm live configured icon theme, atomic replace and invalid/delete fallback PASS\n");
         return ok;
     }
 
@@ -3039,6 +3090,7 @@ protected:
     }
 private:
     void refreshChromeIcons(){
+        if(iconTheme_)iconTheme_->apply();
         const auto icon=[this](QAction *action,const QString &theme,QStyle::StandardPixmap fallback){
             if(!action)return;
             action->setIcon(QIcon::fromTheme(theme,style()->standardIcon(fallback)));
@@ -3108,6 +3160,7 @@ private:
     QTimer trimTimer_;
     bool trimRetry_=false,visualSuspended_=false,hasBeenExposed_=false,frameDispatching_=false;
     bool chromeRefreshPending_=false,chromeGeometryPending_=false;
+    std::unique_ptr<NativeIconTheme> iconTheme_;
     QList<QPointer<TerminalView>> pendingRefresh_;
     QList<std::pair<QPointer<QWidget>,QRegion>> pendingDamage_;
 

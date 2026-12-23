@@ -38,7 +38,7 @@ check() {
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh "$srcdir/build/myterm" --damage-test
     # Explicit system-style override must be honored, then live palette and
     # style transitions must repaint chrome without touching terminal ANSI.
-    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u QT_QPA_PLATFORMTHEME -u MYTERM_DESKTOP_THEME HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=Fusion SHELL=/bin/sh "$srcdir/build/myterm" --theme-test
+    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u QT_QPA_PLATFORMTHEME -u MYTERM_DESKTOP_THEME HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" MYTERM_PRIVATE_ICON_CONFIG="$run/config" QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=Fusion SHELL=/bin/sh "$srcdir/build/myterm" --theme-test
     for panes in 1 4 5 16 17 30; do
       env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh timeout 20s "$srcdir/build/myterm" --self-test --panes "$panes"
     done

@@ -1,0 +1,77 @@
+#pragma once
+#include <QDir>
+#include <QFileInfo>
+#include <QFileSystemWatcher>
+#include <QIcon>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QTimer>
+#include <functional>
+#include <utility>
+
+// Qt's GTK3 platform on Wayland can report Adwaita even when the desktop
+// explicitly chose another installed icon theme. Respect that configured
+// KDE icon choice locally; never install a manual application palette.
+class NativeIconTheme final : public QObject {
+public:
+    explicit NativeIconTheme(QObject *parent,std::function<void()> changed)
+        :QObject(parent),changed_(std::move(changed)){
+        enabled_=qEnvironmentVariable("MYTERM_DESKTOP_THEME")!="0";
+        if(!enabled_)return;
+        config_=QDir(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)).filePath("kdeglobals");
+        delay_.setSingleShot(true);delay_.setInterval(100);
+        connect(&watcher_,&QFileSystemWatcher::fileChanged,this,[this]{delay_.start();});
+        // Atomic replacement and new/deleted configuration files.
+        connect(&watcher_,&QFileSystemWatcher::directoryChanged,this,[this]{
+            // Ignore unrelated config-directory writes while the file is
+            // still watched; fileChanged covers in-place modifications.
+            if(QFileInfo(config_).isFile()!=watcher_.files().contains(config_))delay_.start();
+        });
+        connect(&delay_,&QTimer::timeout,this,[this]{
+            watchConfig();
+            if(apply()&&changed_)changed_();
+        });
+        watchConfig();apply();
+    }
+    static QString configured(const QStringList &roots){
+        for(const auto &location:QStandardPaths::standardLocations(QStandardPaths::GenericConfigLocation)){
+            QSettings settings(QDir(location).filePath("kdeglobals"),QSettings::IniFormat);
+            const auto name=settings.value("Icons/Theme").toString().trimmed();
+            if(name.isEmpty())continue;
+            if(name=="."||name==".."||name.contains('/')||name.contains('\\'))return {};
+            for(const auto &root:roots)
+                if(QFileInfo(QDir(root).filePath(name+"/index.theme")).isFile())return name;
+            return {}; // Invalid explicit choice: native Qt fallback.
+        }
+        return {};
+    }
+    bool apply(){
+        if(!enabled_)return false;
+        auto roots=QIcon::themeSearchPaths();
+        for(const auto &root:QStandardPaths::locateAll(QStandardPaths::GenericDataLocation,"icons",QStandardPaths::LocateDirectory))
+            if(!roots.contains(root))roots<<root;
+        const auto before=QIcon::themeName();
+        const bool rootsChanged=roots!=QIcon::themeSearchPaths();
+        if(rootsChanged)QIcon::setThemeSearchPaths(roots);
+        const auto selected=configured(roots);
+        if(!selected.isEmpty()){
+            if(QIcon::themeName()!=selected){
+                QIcon::setThemeName(selected);overridden_=true;
+            }
+        }else if(overridden_){
+            QIcon::setThemeName(QString());overridden_=false;
+        }
+        return rootsChanged||before!=QIcon::themeName();
+    }
+private:
+    void watchConfig(){
+        const auto directory=QFileInfo(config_).absolutePath();
+        if(QFileInfo(directory).isDir()&&!watcher_.directories().contains(directory))watcher_.addPath(directory);
+        if(QFileInfo(config_).isFile()&&!watcher_.files().contains(config_))watcher_.addPath(config_);
+    }
+    QFileSystemWatcher watcher_;
+    QTimer delay_;
+    std::function<void()> changed_;
+    QString config_;
+    bool enabled_=false,overridden_=false;
+};
