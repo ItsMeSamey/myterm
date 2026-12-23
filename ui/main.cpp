@@ -2758,12 +2758,12 @@ public:
             if((vertical?thumb.bottom():thumb.right())!=(vertical?bar.rect().bottom():bar.rect().right()))return false;
             bar.setLayoutDirection(Qt::RightToLeft);
             for(bool dark:{false,true}){
-                auto o=option();o.state=QStyle::State_Enabled;o.palette.setColor(QPalette::Base,dark?QColor(25,26,27):QColor(245,246,247));o.palette.setColor(QPalette::Text,dark?QColor(245,246,247):QColor(25,26,27));o.palette.setColor(QPalette::Mid,QColor(120,130,140));
+                auto o=option();o.state=QStyle::State_Enabled;o.palette.setColor(QPalette::Window,dark?QColor(25,26,27):QColor(245,246,247));o.palette.setColor(QPalette::Text,dark?QColor(245,246,247):QColor(25,26,27));o.palette.setColor(QPalette::Mid,QColor(120,130,140));
                 const qreal dpr=bar.devicePixelRatioF();QImage image(bar.size()*dpr,QImage::Format_ARGB32_Premultiplied);image.setDevicePixelRatio(dpr);image.fill(Qt::transparent);
                 {QPainter p(&image);style->drawComplexControl(QStyle::CC_ScrollBar,&o,&p,&bar);}
                 const auto center=thumb.center();const QPoint c(qBound(0,int((center.x()+.5)*dpr),image.width()-1),qBound(0,int((center.y()+.5)*dpr),image.height()-1));
                 const auto a=vertical?image.pixelColor(0,c.y()):image.pixelColor(c.x(),0),b=vertical?image.pixelColor(image.width()-1,c.y()):image.pixelColor(c.x(),image.height()-1);
-                if(a==b||a==o.palette.color(QPalette::Base)||b==o.palette.color(QPalette::Base))return false;
+                if(a==b||a==o.palette.color(QPalette::Window)||b==o.palette.color(QPalette::Window))return false;
             }
         }
         fprintf(stderr,"Overview scrollbar 6px native drag, inverted layout and live-palette glossy pixels PASS\n");return true;

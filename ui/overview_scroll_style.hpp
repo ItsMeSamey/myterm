@@ -20,7 +20,7 @@ class OverviewScrollStyle final:public QProxyStyle {
  static qreal contrast(QColor a,QColor b){auto x=luminance(a),y=luminance(b);return (qMax(x,y)+.05)/(qMin(x,y)+.05);}
  static void glossyThumb(QPainter *p,const QRect &r,const QStyleOptionSlider &s,bool hot){
   if(r.isEmpty())return;
-  const QColor base=s.palette.color(QPalette::Base),text=s.palette.color(QPalette::Text);
+  const QColor base=s.palette.color(QPalette::Window),text=s.palette.color(QPalette::Text);
   QColor thumb=s.palette.color(hot?QPalette::Highlight:QPalette::Mid);
   if(contrast(thumb,base)<1.5)thumb=mix(thumb,text,.5);
   if(contrast(thumb,base)<1.5)thumb=text;
@@ -73,7 +73,7 @@ public:
  void drawComplexControl(ComplexControl cc,const QStyleOptionComplex *o,QPainter *p,const QWidget *w=nullptr)const override{
   if(cc==CC_ScrollBar&&slimBar(w))
    if(const auto *s=qstyleoption_cast<const QStyleOptionSlider*>(o)){
-    p->fillRect(s->rect,s->palette.base());
+    p->fillRect(s->rect,s->palette.window());
     if(s->minimum<s->maximum){
      const bool hot=(s->activeSubControls&SC_ScrollBarSlider)&&(s->state&(State_MouseOver|State_Sunken));
      glossyThumb(p,barRect(*s,SC_ScrollBarSlider),*s,hot);
