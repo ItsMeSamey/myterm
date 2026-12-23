@@ -58,6 +58,28 @@ def gpu_sample(pids, enabled):
     except (OSError, subprocess.SubprocessError):
         return None
 
+def process_counters(pid):
+    """Process CPU ticks and voluntary switches summed across live threads."""
+    try:
+        stat = P(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        ticks = int(stat[11]) + int(stat[12])
+        voluntary, involuntary, thread_ids = 0, 0, []
+        for task in P(f"/proc/{pid}/task").glob("*/status"):
+            try:
+                lines = task.read_text().splitlines()
+            except OSError:
+                continue
+            thread_ids.append(int(task.parent.name))
+            for line in lines:
+                if line.startswith("voluntary_ctxt_switches:"):
+                    voluntary += int(line.split()[1])
+                elif line.startswith("nonvoluntary_ctxt_switches:"):
+                    involuntary += int(line.split()[1])
+        return {"at": time.monotonic(), "cpu_ticks": ticks, "voluntary": voluntary,
+                "involuntary": involuntary, "thread_ids": sorted(thread_ids)}
+    except (OSError, ValueError, IndexError):
+        return None
+
 def samples(proc, count, gpu, compositor=None):
     ans = []
     for _ in range(count):
@@ -67,7 +89,7 @@ def samples(proc, count, gpu, compositor=None):
         data = {str(p): smaps(p) for p in sorted(pids)}
         if data[str(proc.pid)] is None:
             raise RuntimeError("host smaps unavailable")
-        ans.append({"host": data.pop(str(proc.pid)), "descendants":data, "gpu_fb_mib_by_pid":gpu_sample(pids|({compositor} if compositor else set()),gpu)})
+        ans.append({"host": data.pop(str(proc.pid)), "counters":process_counters(proc.pid), "descendants":data, "gpu_fb_mib_by_pid":gpu_sample(pids|({compositor} if compositor else set()),gpu)})
         time.sleep(.5)
     return ans
 
@@ -77,6 +99,16 @@ def summary(raw):
         if not all(key in sample["host"] for sample in raw):continue
         values=[sample["host"][key] for sample in raw]
         out[key]={"min":min(values),"median":statistics.median(values),"max":max(values)}
+    counters = [sample.get("counters") for sample in raw]
+    if len(counters) >= 2 and all(counters):
+        first,last = counters[0],counters[-1]
+        duration = last["at"] - first["at"]
+        if duration > 0:
+            out["one_core_cpu_pct"] = round(100*(last["cpu_ticks"]-first["cpu_ticks"])/(os.sysconf("SC_CLK_TCK")*duration),3)
+            if first["thread_ids"] == last["thread_ids"]:
+                out["voluntary_switches"] = last["voluntary"]-first["voluntary"]
+                out["nonvoluntary_switches"] = last["involuntary"]-first["involuntary"]
+            out["counter_window_s"] = round(duration,3)
     return out
 
 def markers(run, kind):
