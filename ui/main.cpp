@@ -2820,8 +2820,19 @@ public:
             auto *menu=findChild<QMenu*>(QStringLiteral("terminalContextMenu"));
             if(!menu)return;
             checked=true;ok=true;int n=0;
-            for(auto *a:menu->actions())if(!a->isSeparator()){++n;ok&=!a->icon().isNull()&&a->isIconVisibleInMenu();}
-            ok&=n==7;menu->close();
+            const auto expected=qEnvironmentVariable("MYTERM_EXPECT_ICON_THEME");
+            const std::array<QString,7> names{"edit-copy","edit-paste","tab-new","view-split-left-right","view-split-top-bottom","view-grid","window-close"};
+            for(auto *a:menu->actions())if(!a->isSeparator()){
+                ok&=!a->icon().isNull()&&a->isIconVisibleInMenu();
+                if(!expected.isEmpty()&&n<int(names.size())){
+                    const auto native=QIcon::fromTheme(names[size_t(n)]);
+                    const auto size=menu->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,menu);
+                    const auto dpr=menu->devicePixelRatioF();
+                    ok&=!native.isNull()&&a->icon().pixmap(QSize(size,size),dpr).toImage()==native.pixmap(QSize(size,size),dpr).toImage();
+                }
+                ++n;
+            }
+            ok&=n==7;if(!expected.isEmpty())ok&=QIcon::themeName()==expected;menu->close();
         });timer.start(0);
         QContextMenuEvent event(QContextMenuEvent::Keyboard,QPoint(4,4),view->mapToGlobal(QPoint(4,4)));
         QApplication::sendEvent(view,&event);
@@ -3455,6 +3466,9 @@ int main(int argc, char **argv) {
             qCritical("MyTerm did not honor requested native Qt style");return 1;
         }
         QCoreApplication::processEvents();
+        const auto iconTheme=qEnvironmentVariable("MYTERM_EXPECT_ICON_THEME");
+        if(!iconTheme.isEmpty()&&(QIcon::themeName()!=iconTheme||!window.verifyMenuIcons()))return 1;
+        if(!iconTheme.isEmpty())fprintf(stderr,"MyTerm exact native seven menu icon pixmaps PASS (theme=%s)\n",qPrintable(iconTheme));
         return window.verifyLiveTheme()?0:1;
     }
     if(damageTesting) {
