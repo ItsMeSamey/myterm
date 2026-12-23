@@ -76,6 +76,7 @@ using Session = std::unique_ptr<MytermSession, SessionDeleter>;
 struct FontSet {
     QFont normal, styles[4];
     int cellWidth, cellHeight, baseline;
+    uint32_t horizontalBleed = 2;
 };
 using FontCache = QHash<QString, std::weak_ptr<const FontSet>>;
 FontCache &fontCache() { static FontCache cache; return cache; }
@@ -117,6 +118,22 @@ std::shared_ptr<const FontSet> sharedFonts(int points, const QPaintDevice *devic
         font.setItalic(i & 2);
         const qreal advance = QFontMetricsF(font, device).horizontalAdvance(QLatin1Char('M'));
         font.setLetterSpacing(QFont::AbsoluteSpacing, set->cellWidth - advance);
+        // Fixed-pitch ASCII shaping stays anchored to the full run below.
+        // If a font substitution is not fixed pitch, keep full-row text work
+        // rather than assume bounded lateral ink on the fallback face.
+        if (!QFontInfo(font).fixedPitch()) set->horizontalBleed = maxCols;
+        else {
+            const QFontMetricsF styled(font,device);
+            qreal maxDrift=0,maxOverhang=0;
+            for(int c=32;c<127;++c) {
+                const QRectF ink=styled.boundingRect(QChar(c));
+                maxOverhang=std::max({maxOverhang,-ink.left(),ink.right()-set->cellWidth});
+                maxDrift=std::max(maxDrift,std::abs(styled.horizontalAdvance(QChar(c))-set->cellWidth));
+            }
+            // Per-glyph fractional advance can accumulate over an entire run.
+            set->horizontalBleed=std::max(set->horizontalBleed,uint32_t(std::clamp(
+                std::ceil((maxOverhang+maxDrift*maxCols)/set->cellWidth)+1.,2.,double(maxCols))));
+        }
 #if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
         // Honor JetBrains Mono’s default ligature features.
 #endif
@@ -127,6 +144,7 @@ std::shared_ptr<const FontSet> sharedFonts(int points, const QPaintDevice *devic
 
 
 class TerminalView final : public QWidget {
+    struct PaintWork { size_t bgCells=0, fgCells=0, grayPixels=0; };
 public:
     explicit TerminalView(const QByteArray &cwd, const QByteArray &shell,
                           unsigned history, unsigned fontSize, QWidget *parent = nullptr)
@@ -358,6 +376,83 @@ public:
         }
         return false;
     }
+    // A deterministic raster oracle uses the same paintContents/visitImage
+    // entry points as the widget, with no readback or counters in normal use.
+    bool verifyDamagePainting() {
+        const auto savedMeta=meta_;
+        auto savedCells=std::move(cells_);
+        const bool savedSelection=selectionActive_;
+        meta_={};meta_.cols=240;meta_.rows=12;meta_.cursor_shape=MYTERM_CURSOR_HIDDEN;
+        selectionActive_=false;
+        cells_.assign(size_t(meta_.cols)*meta_.rows,MytermCell{0,0xd5d5d5,0,MYTERM_DEFAULT_BG,{}});
+        const auto put=[&](uint32_t row,uint32_t col,const QString &text,uint32_t flags,uint32_t fg) {
+            for(QChar ch:text) {
+                if(col>=meta_.cols)break;
+                cells_[size_t(row)*meta_.cols+col++]={ch.unicode(),fg,0,flags|MYTERM_DEFAULT_BG,{}};
+            }
+        };
+        for(uint32_t row=0;row<meta_.rows;++row) {
+            put(row,0,QString(35,u'N'),0,0x80d090);
+            put(row,190,QString(35,u'X'),MYTERM_BOLD,0x9388cc);
+        }
+        put(2,60,QStringLiteral("       != == -> => === <= >= ffi       "),MYTERM_ITALIC|MYTERM_UNDERLINE,0xeedd99);
+        put(3,70,QStringLiteral("bold -> => !=="),MYTERM_BOLD|MYTERM_STRIKE,0xeeeeee);
+        cells_[size_t(5)*meta_.cols+90]={0x754c,0xfafafa,0x112233,MYTERM_WIDE,{}};
+        cells_[size_t(5)*meta_.cols+91]={0,0xfafafa,0x112233,MYTERM_SPACER,{}};
+        cells_[size_t(7)*meta_.cols+100]={0x1f642,0xfafafa,0,MYTERM_WIDE|MYTERM_DEFAULT_BG,{}};
+        cells_[size_t(7)*meta_.cols+101]={0,0xfafafa,0,MYTERM_SPACER|MYTERM_DEFAULT_BG,{}};
+        for(uint32_t col=40;col<120;++col)cells_[size_t(9)*meta_.cols+col]={0,0x9988aa,0x243344,0,{}};
+        const QRect grid(0,0,int(meta_.cols)*cellWidth_,int(meta_.rows)*cellHeight_);
+        const auto cellRect=[&](int col,int row){return QRect(col*cellWidth_,row*cellHeight_,cellWidth_,cellHeight_);};
+        QRegion dirty(cellRect(69,2));dirty+=cellRect(75,3);dirty+=cellRect(91,5);dirty+=cellRect(101,7);
+        dirty+=cellRect(48,9);dirty+=cellRect(113,9);dirty+=cellRect(115,10);
+        PaintWork fullWork{},partialWork{};
+        QImage full(grid.size(),QImage::Format_ARGB32_Premultiplied);full.fill(Qt::black);
+        {QPainter paint(&full);paintContents(paint,QRegion(grid),&fullWork);}
+        QImage partial=full.copy();
+        {QPainter paint(&partial);paint.setClipRegion(dirty);paint.fillRect(grid,QColor(250,0,255));
+            paintContents(paint,dirty,&partialWork);}
+        bool same=full==partial;
+        if(!same)for(int y=0;y<full.height();++y)for(int x=0;x<full.width();++x)
+            if(full.pixel(x,y)!=partial.pixel(x,y)){fprintf(stderr,"damage cell mismatch x=%d y=%d\n",x,y);y=full.height();break;}
+        meta_=savedMeta;cells_=std::move(savedCells);selectionActive_=savedSelection;
+
+        // Exercise the Gray+alpha route directly; PNG decoders can otherwise
+        // normalize grayscale into RGBA and accidentally miss this branch.
+        constexpr uint32_t w=5200,h=120;
+        QByteArray pixels(qsizetype(w)*h*2,Qt::Uninitialized);
+        for(uint32_t y=0;y<h;++y)for(uint32_t x=0;x<w;++x) {
+            const size_t at=(size_t(y)*w+x)*2;
+            pixels[qsizetype(at)]=char((x*13+y*3)%256);
+            pixels[qsizetype(at+1)]=char((x*7+y*11)%256);
+        }
+        MytermImage image{};image.pixels=reinterpret_cast<const uint8_t*>(pixels.constData());image.len=size_t(pixels.size());
+        image.width=w;image.height=h;image.format=3;image.col=-2;image.row=1;image.offset_x=3;image.offset_y=2;
+        image.dest_w=5009;image.dest_h=217;image.src_x=5;image.src_y=3;image.src_w=w-9;image.src_h=h-7;
+        const QRect imageGrid(0,0,600,260);
+        QRegion imageDirty(QRect(83,40,12,8));imageDirty+=QRect(101,64,9,5);
+        PaintWork imageFull{},imagePartial{};
+        for(qreal dpr:{1.,1.25}) {
+            QImage baseline(QSize(qRound(imageGrid.width()*dpr),qRound(imageGrid.height()*dpr)),QImage::Format_ARGB32_Premultiplied);
+            baseline.setDevicePixelRatio(dpr);baseline.fill(Qt::black);
+            {QPainter paint(&baseline);paint.setClipRect(imageGrid);ImageContext ctx{paint,QRectF(imageGrid),8,18,.119,.93,nullptr,&imageFull};
+                visitImage(&ctx,&image);}
+            QImage candidate=baseline.copy();
+            {QPainter paint(&candidate);paint.setClipRegion(imageDirty);paint.fillRect(imageGrid,Qt::black);
+                ImageContext ctx{paint,QRectF(imageGrid),8,18,.119,.93,&imageDirty,&imagePartial};
+                visitImage(&ctx,&image);}
+            if(baseline!=candidate) {
+                same=false;
+                for(int y=0;y<baseline.height();++y)for(int x=0;x<baseline.width();++x)
+                    if(baseline.pixel(x,y)!=candidate.pixel(x,y)){
+                        fprintf(stderr,"damage Gray+alpha mismatch dpr=%.2f x=%d y=%d\n",double(dpr),x,y);y=baseline.height();break;}
+            }
+        }
+        fprintf(stderr,"MyTerm damage parity=%d bg=%zu/%zu fg=%zu/%zu gray=%zu/%zu bleed=%u\n",int(same),
+            partialWork.bgCells,fullWork.bgCells,partialWork.fgCells,fullWork.fgCells,imagePartial.grayPixels,imageFull.grayPixels,fontSet_->horizontalBleed);
+        return same&&partialWork.bgCells<fullWork.bgCells&&partialWork.fgCells<fullWork.fgCells
+            &&imagePartial.grayPixels<imageFull.grayPixels;
+    }
     bool verifySelectionPerformance() {
         if(!meta_.rows || !meta_.cols || cells_.empty())return false;
         const int steps=std::min<int>(60,meta_.rows-1);
@@ -420,7 +515,7 @@ public:
 
     QString visibleText() const {
         QString result;
-        if (!meta_.cols || cells_.size() != static_cast<size_t>(meta_.cols) * meta_.rows)
+        if (!meta_.cols || !meta_.rows || cells_.size() != static_cast<size_t>(meta_.cols) * meta_.rows)
             return result;
         for (uint32_t row = 0; row < meta_.rows; ++row) {
             for (uint32_t col = 0; col < meta_.cols; ++col) {
@@ -531,7 +626,15 @@ protected:
         syncPending();
         if (!fontSet_) updateMetrics();
         QPainter painter(this);
-        painter.fillRect(event->rect(), defaultBg_);
+        paintContents(painter,event->region());
+    }
+
+    // QPainter already has the system damage clip. Limit model traversal and
+    // image conversion too, while retaining complete shaped ASCII runs.
+    void paintContents(QPainter &painter,const QRegion &damage,PaintWork *work=nullptr) {
+        if(damage.isEmpty())return;
+        const QRect dirty=damage.boundingRect();
+        painter.fillRect(dirty, defaultBg_);
         if (!error_.isEmpty()) {
             painter.setFont(fontSet_->normal);
             painter.setPen(QColor(255, 115, 115));
@@ -542,9 +645,24 @@ protected:
         if (!meta_.cols || cells_.size() != static_cast<size_t>(meta_.cols) * meta_.rows)
             return;
 
-        const int firstRow = std::clamp((event->rect().top() - margin) / cellHeight_, 0, static_cast<int>(meta_.rows) - 1);
-        const int lastRow = std::clamp((event->rect().bottom() - margin) / cellHeight_, 0, static_cast<int>(meta_.rows) - 1);
-        drawImages(painter, 0);
+        const int firstRow = std::clamp((dirty.top() - margin) / cellHeight_, 0, static_cast<int>(meta_.rows) - 1);
+        const int lastRow = std::clamp((dirty.bottom() - margin) / cellHeight_, 0, static_cast<int>(meta_.rows) - 1);
+        const auto columnsInRow=[&](int y)->std::pair<uint32_t,uint32_t> {
+            const int gridWidth=int(meta_.cols)*cellWidth_;
+            int left=margin+gridWidth,right=margin;
+            const auto add=[&](const QRect &r) {
+                if(r.top()<y+cellHeight_&&r.bottom()>=y) {
+                    left=std::min(left,r.left());right=std::max(right,r.right()+1);
+                }
+            };
+            if(damage.rectCount()==1)add(dirty);
+            else for(const QRect &r:damage)add(r);
+            left=std::clamp(left-margin,0,gridWidth);
+            right=std::clamp(right-margin,0,gridWidth);
+            if(left>=right)return {0,0};
+            return {uint32_t(left/cellWidth_),uint32_t((right+cellWidth_-1)/cellWidth_)};
+        };
+        drawImages(painter, 0, damage,work);
         for (int row = firstRow; row <= lastRow; ++row) {
             const int y = margin + row * cellHeight_;
             const size_t rowStart = static_cast<size_t>(row) * meta_.cols;
@@ -552,32 +670,59 @@ protected:
                 size_t index = rowStart + col;
                 return selected(index) || !(cells_[index].flags & MYTERM_DEFAULT_BG);
             };
-            for (uint32_t col = 0; col < meta_.cols;) {
+            const auto [lo,hi]=columnsInRow(y);
+            if(work)work->bgCells+=hi-lo;
+            for (uint32_t col = lo; col < hi;) {
                 if (!paintBg(col)) {
-                    do { ++col; } while (col < meta_.cols && !paintBg(col));
+                    do { ++col; } while (col < hi && !paintBg(col));
                     continue;
                 }
                 const uint32_t start = col;
                 const QColor color = effectiveBg(rowStart + col);
-                do { ++col; } while (col < meta_.cols && paintBg(col) && effectiveBg(rowStart + col) == color);
+                do { ++col; } while (col < hi && paintBg(col) && effectiveBg(rowStart + col) == color);
                 painter.fillRect(QRect(margin + static_cast<int>(start) * cellWidth_, y,
                                       static_cast<int>(col - start) * cellWidth_, cellHeight_), color);
             }
         }
-        drawImages(painter, 1);
+        drawImages(painter, 1, damage,work);
         for (int row = firstRow; row <= lastRow; ++row) {
             const int y = margin + row * cellHeight_;
             const size_t rowStart = static_cast<size_t>(row) * meta_.cols;
             // Text uses arbitrary fallback fonts for codepoints outside ASCII.
             // They are constrained to exact cell coordinates to maintain a grid.
             // Common ASCII text is drawn as a reusable contiguous run.
-            for (uint32_t col = 0; col < meta_.cols;) {
+            const auto [lo,hi]=columnsInRow(y);
+            if(lo==hi)continue;
+            const uint32_t bleed=fontSet_->horizontalBleed;
+            uint32_t first=lo>bleed?lo-bleed:0;
+            const uint32_t last=std::min(meta_.cols,hi+bleed);
+            constexpr uint32_t runStyle=MYTERM_BOLD|MYTERM_ITALIC|MYTERM_UNDERLINE|MYTERM_STRIKE;
+            // Never restart shaping in the middle of a ligature or shift the
+            // origin of a run laid out at fractional font advances. Expand
+            // only the first intersecting run back to its original start.
+            if(first && asciiCell(cells_[rowStart+first])) {
+                const uint32_t style=cells_[rowStart+first].flags&runStyle;
+                const QColor color=effectiveFg(rowStart+first);
+                uint32_t start=first;
+                while(start) {
+                    const size_t index=rowStart+start-1;
+                    const auto &cell=cells_[index];
+                    if(!asciiCell(cell)||(cell.flags&runStyle)!=style||effectiveFg(index)!=color)break;
+                    --start;
+                }
+                // The original outer loop skips leading spaces, while an
+                // existing ASCII group can include trailing/internal spaces.
+                while(start<first&&cells_[rowStart+start].ch==' ')++start;
+                first=start;
+            }
+            for (uint32_t col = first; col < last;) {
                 const size_t index = rowStart + col;
                 const MytermCell &cell = cells_[index];
                 if (cell.flags & MYTERM_SPACER || cell.ch == 0 || cell.ch == ' ') {
                     if ((cell.flags & (MYTERM_UNDERLINE | MYTERM_STRIKE)) && !(cell.flags & MYTERM_SPACER))
                         drawDecorations(painter, cell.flags, effectiveFg(index),
                                         margin + static_cast<int>(col) * cellWidth_, y, cellWidth_);
+                    if(work)++work->fgCells;
                     ++col;
                     continue;
                 }
@@ -595,6 +740,7 @@ protected:
                     } while (col < meta_.cols && asciiCell(cells_[rowStart + col])
                              && (cells_[rowStart + col].flags & (MYTERM_BOLD | MYTERM_ITALIC | MYTERM_UNDERLINE | MYTERM_STRIKE)) == style
                              && effectiveFg(rowStart + col) == color);
+                    if(work)work->fgCells+=col-start;
                     painter.drawText(QPointF(x, y + baseline_), run_);
                     drawDecorations(painter, style, color, x, y,
                                     static_cast<int>(col - start) * cellWidth_);
@@ -607,11 +753,12 @@ protected:
                     painter.drawText(QPointF(x, y + baseline_), glyph_);
                     painter.restore();
                     drawDecorations(painter, style, color, x, y, span * cellWidth_);
+                    if(work)++work->fgCells;
                     ++col;
                 }
             }
         }
-        drawImages(painter, 2);
+        drawImages(painter, 2, damage,work);
         drawCursor(painter);
         if (meta_.exited) {
             painter.setFont(fontSet_->normal);
@@ -909,6 +1056,8 @@ private:
         QRectF grid;
         int cellWidth, cellHeight;
         qreal logicalPerPixelX, logicalPerPixelY;
+        const QRegion *damage=nullptr;
+        PaintWork *work=nullptr;
     };
     static void visitImage(void *opaque, const MytermImage *image) noexcept {
         if (!opaque || !image || !image->pixels || !image->width || !image->height
@@ -934,8 +1083,16 @@ private:
         const QRectF dest(margin + static_cast<qreal>(image->col) * ctx.cellWidth + image->offset_x * ctx.logicalPerPixelX,
                           margin + static_cast<qreal>(image->row) * ctx.cellHeight + image->offset_y * ctx.logicalPerPixelY,
                           image->dest_w * ctx.logicalPerPixelX, image->dest_h * ctx.logicalPerPixelY);
-        const QRectF visible = dest.intersected(ctx.grid);
-        if (visible.isEmpty()) return;
+        const QRectF gridVisible=dest.intersected(ctx.grid);
+        if(gridVisible.isEmpty())return;
+        // Keep the original image origin and scaling. A logical-pixel fringe
+        // is conservative at fractional DPR and nearest-sample boundaries.
+        QRectF visible=gridVisible;
+        if(ctx.damage) {
+            if(!ctx.damage->intersects(gridVisible.adjusted(-1,-1,1,1).toAlignedRect()))return;
+            visible=visible.intersected(QRectF(ctx.damage->boundingRect()).adjusted(-1,-1,1,1));
+            if(visible.isEmpty())return;
+        }
         const QRectF source(image->src_x, image->src_y, image->src_w, image->src_h);
         if (format != QImage::Format_Invalid) {
             const QImage view(image->pixels, static_cast<int>(image->width),
@@ -949,12 +1106,18 @@ private:
         const qreal sx = dest.width() / image->src_w, sy = dest.height() / image->src_h;
         const uint32_t firstRow = static_cast<uint32_t>(std::clamp(std::floor((visible.top() - dest.top()) / sy), 0.0, static_cast<double>(image->src_h)));
         const uint32_t lastRow = static_cast<uint32_t>(std::clamp(std::ceil((visible.bottom() - dest.top()) / sy), 0.0, static_cast<double>(image->src_h)));
-        const uint32_t firstCol = static_cast<uint32_t>(std::clamp(std::floor((visible.left() - dest.left()) / sx), 0.0, static_cast<double>(image->src_w)));
-        const uint32_t lastCol = static_cast<uint32_t>(std::clamp(std::ceil((visible.right() - dest.left()) / sx), 0.0, static_cast<double>(image->src_w)));
+        const uint32_t gridFirstCol=static_cast<uint32_t>(std::clamp(std::floor((gridVisible.left()-dest.left())/sx),0.0,double(image->src_w)));
+        const uint32_t gridLastCol=static_cast<uint32_t>(std::clamp(std::ceil((gridVisible.right()-dest.left())/sx),0.0,double(image->src_w)));
+        const uint32_t visibleFirstCol=static_cast<uint32_t>(std::clamp(std::floor((visible.left()-dest.left())/sx),0.0,double(image->src_w)));
+        const uint32_t visibleLastCol=static_cast<uint32_t>(std::clamp(std::ceil((visible.right()-dest.left())/sx),0.0,double(image->src_w)));
+        // Preserve the original chunk destinations so QPainter's fixed-point
+        // scaling and alpha interpolation are identical to a complete paint.
+        const uint32_t firstCol=gridFirstCol+((visibleFirstCol-gridFirstCol)/chunkPixels)*chunkPixels;
         for (uint32_t y = firstRow; y < lastRow; ++y) {
             const uchar *row = image->pixels + static_cast<size_t>(image->src_y + y) * stride;
-            for (uint32_t x = firstCol; x < lastCol;) {
-                const uint32_t count = std::min(chunkPixels, lastCol - x);
+            for (uint32_t x = firstCol; x < visibleLastCol;) {
+                const uint32_t count = std::min(chunkPixels, gridLastCol - x);
+                if(ctx.work)ctx.work->grayPixels+=count;
                 const uchar *in = row + static_cast<size_t>(image->src_x + x) * 2;
                 for (uint32_t n = 0; n < count; ++n) {
                     const uchar gray = in[n * 2];
@@ -969,14 +1132,14 @@ private:
         }
     }
 
-    void drawImages(QPainter &painter, uint32_t layer) const {
+    void drawImages(QPainter &painter, uint32_t layer,const QRegion &damage,PaintWork *work) const {
         if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return;
         const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
         painter.save();
         painter.setClipRect(grid, Qt::IntersectClip);
         const qreal sx=static_cast<qreal>(cellWidth_)/std::max(1,sentCellWidth_);
         const qreal sy=static_cast<qreal>(cellHeight_)/std::max(1,sentCellHeight_);
-        ImageContext context{painter, grid, cellWidth_, cellHeight_,sx,sy};
+        ImageContext context{painter, grid, cellWidth_, cellHeight_,sx,sy,&damage,work};
         myterm_visit_images(session_.get(), layer, visitImage, &context);
         painter.restore();
     }
@@ -1031,8 +1194,21 @@ private:
         else {
             for(uint32_t y=0;y<current.rows;++y)if(rows[y/64]&(1ull<<(y%64)))rowDamage(y);
             if(current.cursor_row!=previous.cursor_row||current.cursor_col!=previous.cursor_col||current.cursor_shape!=previous.cursor_shape){
-                if(previous.cursor_shape)rowDamage(previous.cursor_row);
-                if(current.cursor_shape)rowDamage(current.cursor_row);
+                const auto cursorDamage=[&](const MytermSnapshot &m) {
+                    if(!m.cursor_shape||m.cursor_row>=current.rows||m.cursor_col>=current.cols)return;
+                    const auto &cell=cells_[size_t(m.cursor_row)*current.cols+m.cursor_col];
+                    // A block cursor redraws its glyph without a cell clip.
+                    // Keep the prior whole-row damage for complex fallback
+                    // glyphs, but narrow ordinary cursor motion and blanks.
+                    if(m.cursor_shape==MYTERM_CURSOR_BLOCK && cell.ch && cell.ch!=' ' && !asciiCell(cell)) {
+                        rowDamage(m.cursor_row);return;
+                    }
+                    const int span=(cell.flags&MYTERM_WIDE)&&m.cursor_col+1<current.cols?2:1;
+                    const int x=margin+int(m.cursor_col)*cellWidth_,y=margin+int(m.cursor_row)*cellHeight_;
+                    const int bleed=m.cursor_shape==MYTERM_CURSOR_BLOCK?int(fontSet_->horizontalBleed)*cellWidth_:0;
+                    damage+=QRect(x-bleed,y,span*cellWidth_+2*bleed,cellHeight_).intersected(rect());
+                };
+                cursorDamage(previous);cursorDamage(current);
             }
         }
         if(repaint)schedulePaint(damage);
@@ -2058,10 +2234,11 @@ int main(int argc, char **argv) {
     QCommandLineOption size(QStringLiteral("size"), QStringLiteral("Initial logical window size WIDTHxHEIGHT"), QStringLiteral("size"), QStringLiteral("900x600"));
     QCommandLineOption fontSize(QStringLiteral("font-size"), QStringLiteral("Terminal point size (7..30)"), QStringLiteral("points"), QStringLiteral("12"));
     QCommandLineOption selectionTest("selection-bench","Compare full-window versus damaged-row selection raster work in a fixture");
+    QCommandLineOption damageTest("damage-test","Verify partial paint parity and count raster traversal in a fixture");
     QCommandLineOption notificationTest("self-test-notifications","Verify actual D-Bus delivery on an expressly private test bus");
     QCommandLineOption protocolTest("protocol-test","Run deterministic VT and image protocol assertions without a display");
     QCommandLineOption emitTest("emit-test","Display a color/Unicode/Kitty PNG gallery in the current terminal");
-    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest});
+    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest});
     parser.process(app);
     bool ok = false;
     uint lines = parser.value(history).toUInt(&ok);
@@ -2084,12 +2261,17 @@ int main(int argc, char **argv) {
     const bool notificationTesting=parser.isSet(notificationTest);
     if(notificationTesting && qEnvironmentVariable("MYTERM_PRIVATE_TEST_BUS")!="1") return 2;
     const bool selectionTesting=parser.isSet(selectionTest);
-    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting;
+    const bool damageTesting=parser.isSet(damageTest);
+    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting;
     Window window(parser.value(cwd).toUtf8(),
                   testing ? QByteArray("/bin/sh") : parser.value(shell).toUtf8(), lines,
                   paneCount, parser.isSet(focused), QSize(width, height), points);
     window.show();
     TestNotificationSink sink;
+    if(damageTesting) {
+        auto *view=window.activeView();if(!view||!view->ready())return 1;
+        return view->verifyDamagePainting()?0:1;
+    }
     if(notificationTesting) {
         auto bus=QDBusConnection::sessionBus();
         if(!bus.registerService("org.freedesktop.Notifications") || !bus.registerVirtualObject("/org/freedesktop/Notifications",&sink))return 2;
@@ -2128,6 +2310,7 @@ int main(int argc, char **argv) {
         auto *view = window.activeView();
         if(view)view->reportFont();
         if (!view || !view->ready()) { qCritical("MyTerm self-test could not create shell"); return 1; }
+        if(!view->verifyDamagePainting())return 1;
         // Exercise the same input handler and render buffer as interactive use;
         // split the sentinel in the command so PTY echo cannot satisfy it.
         QByteArray pixels;
