@@ -117,7 +117,11 @@ try:
                     if width>=160 and height>=100:
                         xx=x+3;yy=y+3;dx=x+min(35,width//2-5)
                         click(xx,yy);assert selected_pixels(w,width,height)==0,('click selects',panes,width,height)
+                        # Ordinary clicks must not be interpreted as a double/triple
+                        # click by Qt or the terminal reducer. Separate gestures.
+                        time.sleep(.65)
                         click(xx,yy,dx);assert selected_pixels(w,width,height)>0,('drag not visible',panes,width,height)
+                        time.sleep(.65)
                         click(xx,yy);assert selected_pixels(w,width,height)==0,('click cannot deselect',panes,width,height)
                     normal=pixel_hash(w,width,height)
                     chord('Control_L','space');time.sleep(.1)
