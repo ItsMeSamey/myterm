@@ -34,6 +34,8 @@
 #include <QFontMetricsF>
 #include <QHash>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QResizeEvent>
 #include <QScrollBar>
 #include <QSocketNotifier>
@@ -74,6 +76,8 @@
 #include <utility>
 #include <cerrno>
 #include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -355,6 +359,12 @@ public:
                 // terminal model/PTY, but allocate no UI grid.
                 myterm_drain(session_.get());
                 dispatchNotices();dispatchClipboard();dispatchTitle();
+                // This atomic getter does not inspect output or poll /proc.
+                // One final worker readiness edge announces child retirement.
+                if(!clipboardRetirementReported_&&!clipboardShell()){
+                    clipboardRetirementReported_=true;
+                    if(clipboardRetired_)clipboardRetired_();
+                }
                 snapshotDirty_=true;
                 if(visualSuspended_)return;
                 if(isVisible()){
@@ -391,6 +401,9 @@ public:
         if(contextMenu_)contextMenu_->close();
     }
     bool retired() const{return retired_;}
+    uint32_t clipboardShell() const{return retired_?0:myterm_clipboard_shell(session_.get());}
+    int openClipboardLease() const{return retired_?-1:myterm_publish_clipboard_pane(session_.get());}
+    void setClipboardRetiredCallback(std::function<void()> cb){clipboardRetired_=std::move(cb);}
     void setOpenContextMenu(QMenu *menu){contextMenu_=menu;}
     bool ready() const { return !retired_ && session_ != nullptr && error_.isEmpty(); }
     bool exited() const { return meta_.exited != 0; }
@@ -2297,6 +2310,8 @@ private:
     std::unique_ptr<QTemporaryDir> attachmentDir_;
     QSocketNotifier *notifier_ = nullptr;
     QPointer<QMenu> contextMenu_;
+    std::function<void()> clipboardRetired_;
+    bool clipboardRetirementReported_=false;
     bool retired_=false;
     QString error_;
     std::shared_ptr<const FontSet> fontSet_;
@@ -2321,6 +2336,76 @@ private:
     int sentCellWidth_ = 0, sentCellHeight_ = 0;
     bool snapshotDirty_=false,snapshotQueued_=false,imageRecoveryQueued_=false,visualSuspended_=false,livePreview_=false;
     uint64_t imageRevision_=0;
+};
+
+// MyWM's optional clipboard authority is a lease tied to the control
+// connection, not a grant that survives a dropped replacement message. The
+// previous socket is shut down synchronously before switching panes. The only
+// idle resource is the acknowledged socket; no periodic timer, polling or
+// clipboard contents are involved.
+class ClipboardPaneLease final : public QObject {
+public:
+    explicit ClipboardPaneLease(QObject *parent):QObject(parent),notifier_(QSocketNotifier::Read,this){
+        notifier_.setEnabled(false);
+        timer_.setSingleShot(true);
+        connect(&notifier_,&QSocketNotifier::activated,this,[this]{readReady();});
+        connect(&timer_,&QTimer::timeout,this,[this]{
+            if(fd_>=0)failed();else attempt();
+        });
+    }
+    ~ClipboardPaneLease()override{closeSocket();}
+    void select(TerminalView *view,bool refresh=false){
+        const uint32_t pid=view?view->clipboardShell():0;
+        if(!pid)view=nullptr;
+        if(view==desired_&&pid==pid_&&!refresh)return;
+        // Revoke even an in-flight old registration. The compositor checks
+        // EOF on every authorization; no stale lease if its queue is full.
+        closeSocket();desired_=view;pid_=pid;attempts_=0;
+        if(desired_)attempt();
+    }
+private:
+    void closeSocket(){
+        timer_.stop();
+        if(fd_>=0){notifier_.setEnabled(false);::shutdown(fd_,SHUT_RDWR);::close(fd_);fd_=-1;}
+        acknowledged_=false;reply_.clear();
+    }
+    void attempt(){
+        if(!desired_||desired_->clipboardShell()!=pid_||attempts_>=3)return;
+        ++attempts_;
+        fd_=desired_->openClipboardLease();
+        if(fd_<0){failed();return;}
+        notifier_.setSocket(fd_);notifier_.setEnabled(true);
+        timer_.start(750); // only for an outstanding ACK; never repeats idle
+    }
+    void failed(){
+        closeSocket();
+        if(desired_&&desired_->clipboardShell()==pid_&&attempts_<3)
+            timer_.start(attempts_==1?40:150);
+    }
+    void readReady(){
+        if(fd_<0)return;
+        char buf[256];
+        const auto n=::recv(fd_,buf,sizeof(buf),MSG_DONTWAIT);
+        if(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR))return;
+        if(n<=0||acknowledged_||reply_.size()+n>1024){failed();return;}
+        reply_.append(buf,qsizetype(n));
+        const auto newline=reply_.indexOf('\n');
+        if(newline<0)return;
+        // Only accept a single response line; no extra application data.
+        const auto response=QJsonDocument::fromJson(reply_.left(newline));
+        if(newline!=reply_.size()-1||!response.isObject()||
+            !response.object().value(QStringLiteral("ok")).toBool()){failed();return;}
+        acknowledged_=true;timer_.stop();reply_.clear();
+        // Keep read notifier active so compositor revocation/HUP invalidates
+        // this local lease. No additional requests on the acknowledged stream.
+    }
+    QPointer<TerminalView> desired_;
+    uint32_t pid_=0;
+    int fd_=-1,attempts_=0;
+    bool acknowledged_=false;
+    QSocketNotifier notifier_;
+    QTimer timer_;
+    QByteArray reply_;
 };
 
 class Overview final : public QWidget {
@@ -2734,6 +2819,9 @@ public:
         surface_->addWidget(overview_);
         surface_->setCurrentWidget(tabs_);
         setCentralWidget(surface_);
+        clipboardFocusConnection_=connect(qApp,&QApplication::focusChanged,this,[this](QWidget*,QWidget*){
+            updateClipboardLease();
+        });
         overview_->setCallbacks([this](int i){choosePreview(i);},[this]{hideOverview();},
             [this](int i){if(i>=0&&i<overview_->entries().size()){auto view=overview_->entries()[i].view;if(view)closePane(view);}},
             [this]{newTab(1,true);},[this](int delta){dispatchUi(MYTERM_UI_OVERVIEW_CYCLE,0,delta);},
@@ -2766,6 +2854,11 @@ public:
         newTab(initialPanes);
         resize(initialSize);
         if (focused && initialPanes > 1) QTimer::singleShot(0, this, [this] { toggleZoom(); });
+    }
+
+    ~Window()override{
+        QObject::disconnect(clipboardFocusConnection_);
+        clipboardLease_.select(nullptr);
     }
 
     TerminalView *activeView() const {
@@ -3551,7 +3644,10 @@ protected:
         // QWidget palette roles may differ when the surrounding window loses
         // focus, even when no palette-change notification is emitted. Repaint
         // the overview chrome without rebuilding fonts, icons or geometry.
-        if(type==QEvent::ActivationChange&&overview_)overview_->refreshChrome(false);
+        if(type==QEvent::ActivationChange){
+            if(overview_)overview_->refreshChrome(false);
+            updateClipboardLease(isActiveWindow());
+        }
         if(type==QEvent::WindowStateChange){
             if(isMinimized())setVisualSuspended(true);
             else if(isVisible()&&windowHandle()&&windowHandle()->isExposed())setVisualSuspended(false);
@@ -3629,6 +3725,17 @@ private:
         // Only release Qt buffers which the compositor already released;
         // never zero out the active/busy scanout buffer.
         if(suspended&&wayland_)QTimer::singleShot(0,this,[this]{if(visualSuspended_)myterm_shm::trim(this);});
+        updateClipboardLease();
+    }
+    void updateClipboardLease(bool refresh=false){
+        if(!clipboardLeaseEnabled_||projecting_||!surface_)return;
+        auto *view=activeView();
+        // Overview, hidden/unexposed window, other widget/app focus, or an
+        // exited root shell must never keep foreground clipboard authority.
+        if(visualSuspended_||!isVisible()||!isActiveWindow()||
+            surface_->currentWidget()!=tabs_||!view||!view->hasFocus()||!view->isVisible())
+            view=nullptr;
+        clipboardLease_.select(view,refresh);
     }
     void requestDamageFrame(QWindow* handle){
         if(visualSuspended_||frameDispatching_||!wayland_||!handle||!handle->isExposed()||
@@ -3659,6 +3766,7 @@ private:
         if(!trimTimer_.isActive())trimTimer_.start(3000);
     }
     const bool wayland_=QGuiApplication::platformName().startsWith("wayland");
+    const bool clipboardLeaseEnabled_=wayland_&&qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(':').contains("mywm",Qt::CaseInsensitive);
     QPointer<QWindow> requestedHandle_;
     QElapsedTimer lastFrameActivity_;
     QTimer trimTimer_;
@@ -3703,6 +3811,7 @@ private:
             if(livePane(id))notices_.send(id,title,body);
         });
         view->setFocusCallback([this,id]{if(livePane(id)){dispatchUi(MYTERM_UI_FOCUS_CHANGED,id,0);updateActiveTitle();}});
+        view->setClipboardRetiredCallback([this,id]{if(activeView()==paneWidget(id))updateClipboardLease();});
         view->setTitleCallback([this,id]{if(livePane(id)==activeView())updateActiveTitle();});
         view->setFontCallback([this,id](int delta){if(livePane(id))dispatchUi(MYTERM_UI_FONT_PANE,id,delta);});
         view->setZoomCallback([this,id] {if(livePane(id))toggleOverview();});
@@ -3735,13 +3844,23 @@ private:
         // the active font configuration alive during that synchronous handoff
         // so the same font/DPI can be reused instead of recalculating hundreds
         // of glyph metrics at every Ctrl+Tab. No hidden pane owns a FontSet.
-        auto *before=activeView();
+        const auto beforeState=uiState();
+        auto *before=paneWidget(beforeState.pane);
         auto previousFont=before?before->fontLease():std::shared_ptr<const FontSet>{};
         const MytermUiAction *actions=nullptr;
         const size_t count=myterm_ui_event(model_.get(),event,id,arg,&actions);
+        if(clipboardLeaseEnabled_){
+            const auto afterState=uiState();
+            // The Rust reducer determines the next active pane. Revoke before
+            // projecting any visibility/focus change, not after the new pane
+            // can already accept input from the user.
+            if(beforeState.pane!=afterState.pane||beforeState.overview!=afterState.overview)
+                clipboardLease_.select(nullptr);
+        }
         projecting_=true;
         for(size_t i=0;i<count;++i)project(actions[i]);
         myterm_ui_finish_event(model_.get());projecting_=false;
+        updateClipboardLease();
         // If the newly visible configuration differs (or nothing is visible),
         // do not let a dead weak-cache key survive this handoff.
         if(previousFont&&previousFont.use_count()==1){previousFont.reset();pruneFontSets();}
@@ -3857,6 +3976,8 @@ private:
     }
 
     NotificationRouter notices_{this};
+    ClipboardPaneLease clipboardLease_{this};
+    QMetaObject::Connection clipboardFocusConnection_;
     QPointer<QWidget> zoomRoot_;
     QPointer<TerminalView> zoomPane_;
     QList<std::pair<QPointer<QSplitter>, QByteArray>> zoomStates_;

@@ -66,6 +66,11 @@ void myterm_free(MytermSession *session); /* asynchronously retires PTY worker *
 int myterm_wait_workers(uint32_t timeout_ms);
 size_t myterm_cwd(MytermSession *, uint8_t *out, size_t capacity);
 uint32_t myterm_foreground_codex(MytermSession *);
+/* Optional compositor active-pane lease. Returns nonblocking owned socket
+   on success; caller waits for ACK and MUST shutdown/close on pane change,
+   focus loss or child exit. Null/retired/exited returns -1. */
+uint32_t myterm_clipboard_shell(const MytermSession *);
+int myterm_publish_clipboard_pane(const MytermSession *);
 int myterm_protocol_test(int visual);
 int myterm_word_range(MytermSession *, uint32_t index, uint32_t *first, uint32_t *last);
 typedef struct MytermNotice {

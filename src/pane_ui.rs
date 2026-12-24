@@ -1306,6 +1306,7 @@ mod tests {
             shared,
             worker: None,
             shell_pid: 0,
+            clipboard_pty_verified: false,
         };
         let mut pane = MytermPaneUi::default();
         let mut event = MytermPaneMouseEvent {
@@ -1389,6 +1390,7 @@ mod tests {
             shared: shared.clone(),
             worker: None,
             shell_pid: 0,
+            clipboard_pty_verified: false,
         };
         let mut pane = MytermPaneUi::default();
         let mut event = MytermPaneMouseEvent {
@@ -1574,6 +1576,7 @@ mod tests {
             shared: shared.clone(),
             worker: None,
             shell_pid: 0,
+            clipboard_pty_verified: false,
         };
         let mut pane = MytermPaneUi::default();
         let text = b"a\r\nb\n\x1b[201~\x03\x00\t\xc3\xa9";

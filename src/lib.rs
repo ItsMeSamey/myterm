@@ -1,5 +1,6 @@
 //! Small Linux PTY/event-loop frontend around libghostty-vt's renderer-independent grid.
 //! Qt sees only the current viewport and owns its own reusable paint buffer.
+mod clipboard_authority;
 mod ghostty;
 mod grapheme_view;
 pub use grapheme_view::MytermGraphemes;
@@ -319,6 +320,7 @@ pub struct MytermSession {
     terminal: Arc<Mutex<ghostty::Backend>>,
     worker: Option<JoinHandle<()>>,
     shell_pid: u32,
+    clipboard_pty_verified: bool,
 }
 
 fn spawn_pty(size: Size, cwd: Option<PathBuf>, shell: Option<String>) -> io::Result<(File, Child)> {
@@ -690,7 +692,15 @@ impl MytermSession {
         )?));
         // Keep child in a guarded slot until the worker is successfully spawned.
         let resources = Arc::new(Mutex::new(Some(spawn_pty(size, cwd, shell)?)));
-        let shell_pid = mutex(&resources).as_ref().unwrap().1.id();
+        let (shell_pid, clipboard_pty_verified) = {
+            let r = mutex(&resources);
+            let (master, child) = r.as_ref().unwrap();
+            // spawn() returns after pre_exec setsid/TIOCSCTTY succeeded.
+            // Check actual kernel foreground group on our owned PTY before
+            // transferring the sole master FD to the PTY worker. No extra FD
+            // or periodic /proc polling; WM validates foreground jobs live.
+            (child.id(), unsafe { libc::tcgetpgrp(master.as_raw_fd()) } > 0)
+        };
         let worker_resources = resources.clone();
         let s = shared.clone();
         let t = terminal.clone();
@@ -709,6 +719,7 @@ impl MytermSession {
                 terminal,
                 worker: Some(handle),
                 shell_pid,
+                clipboard_pty_verified,
             }),
             Err(error) => {
                 if let Some((master, child)) = mutex(&resources).take() {
@@ -762,6 +773,22 @@ impl MytermSession {
         (session == self.shell_pid && fg != 0).then_some(fg)
     }
 }
+// The terminal reports only an owned root child, never arbitrary app PID or
+// cached PGID. The compositor authenticates us and checks live tty/foreground
+// identity. Zero means no authority (including retired/exited sessions).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_clipboard_shell(s: *const MytermSession) -> u32 {
+    let Some(s) = (unsafe { s.as_ref() }) else { return 0; };
+    if !s.clipboard_pty_verified || s.shared.exited.load(Ordering::Acquire) ||
+        s.shared.stop.load(Ordering::Acquire) { return 0; }
+    s.shell_pid
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_publish_clipboard_pane(s: *const MytermSession) -> c_int {
+    clipboard_authority::publish(unsafe { myterm_clipboard_shell(s) })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_cwd(s: *mut MytermSession, out: *mut u8, capacity: usize) -> usize {
     use std::os::unix::ffi::OsStrExt;
@@ -1339,6 +1366,18 @@ mod exited_history_tests {
             term.snapshot(cells.as_mut_ptr(), cells.len(), &mut meta)
         }, cells.len());
         (cells, meta)
+    }
+
+    #[test]
+    fn clipboard_lease_uses_owned_pty_and_retires_on_stop() {
+        let mut s = MytermSession::new(Size::new(80,24).unwrap(), 0,
+            Some(PathBuf::from("/")), Some("/bin/cat".into())).unwrap();
+        assert!(s.clipboard_pty_verified);
+        assert_eq!(unsafe { myterm_clipboard_shell(&s) }, s.shell_pid);
+        s.request_stop();
+        assert_eq!(unsafe { myterm_clipboard_shell(&s) }, 0);
+        assert_eq!(unsafe { myterm_clipboard_shell(std::ptr::null()) }, 0);
+        s.worker.take().unwrap().join().unwrap();
     }
 
     #[test]
