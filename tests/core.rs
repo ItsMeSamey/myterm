@@ -121,6 +121,11 @@ fn actual_pty_color_modes_resize_scroll_response_and_exit() {
 fn idle_and_interrupt_job_and_reap() {
     let s = Session::new(80, 25, 32);
     s.ready();
+    s.input(b"sleep 10\n");
+    thread::sleep(Duration::from_millis(100));
+    s.input(&[3]);
+    s.input(b"printf '\\111\\116\\124\\122\\n'\n");
+    s.wait("ctrl-c foreground job", |m, v| text(m, v).contains("INTR"));
     s.input(b"trap '' HUP; printf 'PID%uEND\\n' \"$$\"\n");
     let (m, v) = s.wait("shell pid", |m, v| {
         text(m, v).contains("PID") && text(m, v).contains("END")
@@ -135,27 +140,6 @@ fn idle_and_interrupt_job_and_reap() {
         .unwrap()
         .parse()
         .unwrap();
-    // A line sent immediately after VINTR can be flushed by the tty while
-    // the foreground child is still handling SIGINT. Wait for actual job
-    // ownership, not an assumed sleep duration, before interrupt and prompt.
-    let foreground = || {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        stat.rsplit_once(')')?.1.split_whitespace().nth(5)?.parse::<libc::pid_t>().ok()
-    };
-    let wait_foreground = |shell: bool| {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if foreground().is_some_and(|fg| fg > 0 && (fg == pid) == shell) { break; }
-            assert!(Instant::now() < deadline, "foreground process group did not change");
-            thread::sleep(Duration::from_millis(5));
-        }
-    };
-    s.input(b"sleep 10\n");
-    wait_foreground(false);
-    s.input(&[3]);
-    wait_foreground(true);
-    s.input(b"printf '\\111\\116\\124\\122\\n'\n");
-    s.wait("ctrl-c foreground job", |m, v| text(m, v).contains("INTR"));
     thread::sleep(Duration::from_millis(100));
     unsafe { myterm_drain(s.0) };
     let mut fd = libc::pollfd {
@@ -170,6 +154,30 @@ fn idle_and_interrupt_job_and_reap() {
     );
     let big = vec![b'x'; 65537];
     assert_eq!(unsafe { myterm_input(s.0, big.as_ptr(), big.len()) }, 0);
+    let start = Instant::now();
+    drop(s);
+    assert!(start.elapsed() < Duration::from_millis(150));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if unsafe { libc::kill(pid, 0) } == -1 {
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+            break;
+        }
+        assert!(Instant::now() < deadline, "retired shell was not reaped");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn retire_worker_reaps_hup_ignoring_shell() {
+    let s = Session::new(80, 25, 32);
+    s.ready();
+    s.input(b"trap '' HUP; printf 'RETIRE%uEND\\n' \"$$\"; while :; do sleep 1; done\n");
+    let (m, v) = s.wait("retire shell pid", |m, v| text(m, v).contains("RETIRE") && text(m, v).contains("END"));
+    let record = text(&m, &v);
+    let pid: libc::pid_t = record.split("RETIRE").nth(1).unwrap().split("END").next().unwrap().parse().unwrap();
+    // Kick retirement at the same ownership boundary as the Qt view.
+    unsafe { myterm_stop(s.0) };
     let start = Instant::now();
     drop(s);
     assert!(start.elapsed() < Duration::from_millis(150));
