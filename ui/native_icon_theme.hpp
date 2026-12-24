@@ -6,12 +6,13 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
+#include "system_palette.hpp"
 #include <functional>
 #include <utility>
 
 // Qt's GTK3 platform on Wayland can report Adwaita even when the desktop
 // explicitly chose another installed icon theme. Respect that configured
-// KDE icon choice locally; never install a manual application palette.
+// KDE icon choice locally. Generic MyWM Qt also needs configured system colors.
 class NativeIconTheme final : public QObject {
 public:
     explicit NativeIconTheme(QObject *parent,std::function<void()> changed)
@@ -29,9 +30,11 @@ public:
         });
         connect(&delay_,&QTimer::timeout,this,[this]{
             watchConfig();
-            if(apply()&&changed_)changed_();
+            const auto old=qApp->palette();
+            systemPalette_=SystemPalette::apply();
+            if((apply()||old!=qApp->palette())&&changed_)changed_();
         });
-        watchConfig();apply();
+        watchConfig();systemPalette_=SystemPalette::apply();apply();
     }
     static QString configured(const QStringList &roots){
         for(const auto &location:QStandardPaths::standardLocations(QStandardPaths::GenericConfigLocation)){
@@ -53,7 +56,12 @@ public:
         const auto before=QIcon::themeName();
         const bool rootsChanged=roots!=QIcon::themeSearchPaths();
         if(rootsChanged)QIcon::setThemeSearchPaths(roots);
-        const auto selected=configured(roots);
+        auto selected=configured(roots);
+        if(systemPalette_&&(selected=="breeze"||selected=="breeze-dark")){
+            const auto p=qApp->palette();
+            const auto variant=p.color(QPalette::Window).lightness()<p.color(QPalette::WindowText).lightness()?QStringLiteral("breeze-dark"):QStringLiteral("breeze");
+            for(const auto &root:roots)if(QFileInfo(QDir(root).filePath(variant+"/index.theme")).isFile()){selected=variant;break;}
+        }
         if(!selected.isEmpty()){
             if(QIcon::themeName()!=selected){
                 QIcon::setThemeName(selected);overridden_=true;
@@ -76,5 +84,5 @@ private:
     QTimer delay_;
     std::function<void()> changed_;
     QString config_;
-    bool enabled_=false,overridden_=false;
+    bool enabled_=false,overridden_=false,systemPalette_=false;
 };

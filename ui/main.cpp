@@ -3076,6 +3076,33 @@ public:
             write("../invalid-theme")&&await(native,{})&&QIcon::themeSearchPaths().contains(root)&&
             write(a)&&await(a,Qt::red)&&QFile::remove(config)&&await(native,{})&&
             QIcon::themeSearchPaths().contains(root)&&QApplication::palette()==palette;
+        // Opt in with generic MyWM environment in this already private
+        // fixture; test the same watched system palette transitions.
+        if(ok&&SystemPalette::needsKdeFallback()){
+            auto scheme=[](bool dark){
+        const QByteArray window=dark?"29,32,35":"228,231,233",view=dark?"18,20,22":"246,248,250",button=dark?"37,41,44":"216,220,223",ink=dark?"243,241,239":"26,29,31";
+        return QByteArray("[Icons]\nTheme=breeze-dark\n[Colors:Window]\nBackgroundNormal=")+window+"\nForegroundNormal="+ink+
+            "\n[Colors:View]\nBackgroundNormal="+view+"\nForegroundNormal="+ink+
+            "\n[Colors:Button]\nBackgroundNormal="+button+"\nForegroundNormal="+ink+
+            "\n[Colors:Selection]\nBackgroundNormal=42,110,168\nForegroundNormal=251,252,253\n";
+    };
+            auto setScheme=[&](bool dark){QSaveFile output(config);const auto bytes=scheme(dark);return output.open(QIODevice::WriteOnly)&&output.write(bytes)==bytes.size()&&output.commit();};
+            auto awaitPalette=[&](bool dark){
+                QElapsedTimer elapsed;elapsed.start();
+                const auto expected=dark?QColor(29,32,35):QColor(228,231,233),base=dark?QColor(18,20,22):QColor(246,248,250),ink=dark?QColor(243,241,239):QColor(26,29,31);
+                const QString icon=dark?"breeze-dark":"breeze";
+                const bool available=QFileInfo("/usr/share/icons/"+icon+"/index.theme").isFile();
+                while(elapsed.elapsed()<1800){
+                    QCoreApplication::processEvents();
+                    const auto p=qApp->palette();
+                    if(!chromeRefreshPending_&&p.color(QPalette::Window)==expected&&p.color(QPalette::Base)==base&&p.color(QPalette::WindowText)==ink&&(!available||QIcon::themeName()==icon))return true;
+                    QThread::msleep(5);
+                }
+                return false;
+            };
+            if(!setScheme(true)||!awaitPalette(true)||!setScheme(false)||!awaitPalette(false)||!QFile::remove(config)||!await(native,{})||qApp->palette()!=palette)return false;
+            fprintf(stderr,"SYSTEM_PALETTE PASS MyTerm generic MyWM dark/light and native restoration\n");
+        }
         if(ok)fprintf(stderr,"MyTerm live configured icon theme, atomic replace and invalid/delete fallback PASS\n");
         return ok;
     }
@@ -3812,6 +3839,7 @@ int main(int argc, char **argv) {
         if(hadTheme)qputenv("QT_QPA_PLATFORMTHEME",originalTheme);else qunsetenv("QT_QPA_PLATFORMTHEME");
         if(hadStyle)qputenv("QT_STYLE_OVERRIDE",originalStyle);else qunsetenv("QT_STYLE_OVERRIDE");
     }
+    if(!minimalTheme)SystemPalette::apply();
     refreshTooltipPalette(app.palette());
     QCoreApplication::setApplicationName(QStringLiteral("myterm"));
 #ifdef MYTERM_BUILD_VERSION
