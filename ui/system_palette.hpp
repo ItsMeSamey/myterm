@@ -14,7 +14,12 @@
 // theme (or a different desktop's native platform theme).
 namespace SystemPalette {
 inline bool needsKdeFallback(){
- return qEnvironmentVariableIsEmpty("QT_QPA_PLATFORMTHEME") &&
+ const auto qpa=qEnvironmentVariable("QT_QPA_PLATFORMTHEME");
+ // The owned session portal adapter provides an appearance preference,
+ // not the user's actual KDE palette roles. Other explicit QPA choices
+ // continue to own their native palette.
+ const bool managedPortal=qpa=="xdgdesktopportal"&&qEnvironmentVariable("MYWM_QT_THEME_DEFAULT")==qpa;
+ return (qpa.isEmpty()||managedPortal) &&
         qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(':').contains("mywm",Qt::CaseInsensitive);
 }
 inline QColor color(const QSettings&settings,const QString&section,const QString&key){
