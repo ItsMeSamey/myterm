@@ -139,6 +139,7 @@ public:
         if(parent)parent->installEventFilter(this);
         refreshChrome();
     }
+    bool chromeRefreshPending() const{return refreshPending_||refreshing_;}
 protected:
     bool event(QEvent *event)override{
         const bool result=QMenu::event(event);
@@ -3265,14 +3266,33 @@ public:
             checked=true;
             auto measure=[&](const QPalette &p)->std::optional<QColor>{
                 QApplication::setPalette(p);
-                QCoreApplication::processEvents();
-                if(!menu->isVisible()||menu->actions().isEmpty())return {};
+                // The popup and real owning Window each coalesce platform
+                // palette/style changes. A single nested processEvents call
+                // can run a palette event which posts the actual refresh for
+                // the following event cycle. Settle only that bounded work;
+                // a stale application, owner or popup still fails the gate.
+                bool converged=false;
+                auto *popup=static_cast<TerminalContextMenu*>(menu);
+                auto group=QPalette::Active;
+                QColor expected;
+                for(int cycle=1;cycle<=6;++cycle){
+                    QCoreApplication::processEvents();
+                    if(!menu->isVisible()||menu->actions().isEmpty())return {};
+                    group=menu->isActiveWindow()?QPalette::Active:QPalette::Inactive;
+                    expected=chromeSurface(p,group);
+                    const auto appRole=QApplication::palette().color(group,QPalette::Window);
+                    const auto ownerRole=palette().color(group,QPalette::Window);
+                    const auto menuRole=menu->palette().color(group,QPalette::Window);
+                    fprintf(stderr,"Context menu transition cycle=%d app=%s owner=%s popup=%s expected=%s pending=%d/%d\n",
+                        cycle,qPrintable(appRole.name()),qPrintable(ownerRole.name()),qPrintable(menuRole.name()),qPrintable(expected.name()),int(chromeRefreshPending_),int(popup->chromeRefreshPending()));
+                    if(appRole==p.color(group,QPalette::Window)&&ownerRole==appRole&&menuRole==expected&&
+                        !chromeRefreshPending_&&!popup->chromeRefreshPending()){converged=true;break;}
+                }
+                if(!converged){fprintf(stderr,"Context menu palette failed bounded event convergence\n");return {};}
                 menu->setActiveAction(nullptr);menu->repaint();
                 const auto image=menu->grab().toImage();
                 const auto action=menu->actionGeometry(menu->actions().front());
                 if(image.isNull()||action.width()<20||action.height()<QFontMetrics(menu->font()).height())return {};
-                const auto group=menu->isActiveWindow()?QPalette::Active:QPalette::Inactive;
-                const auto expected=chromeSurface(p,group);
                 // Count the exact role color over the actual row interior.
                 // Text/icons remain unconstrained, but the solid theme
                 // background must occupy a strict majority. A stale palette
