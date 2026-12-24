@@ -2342,7 +2342,15 @@ public:
     }
     void setVisualSuspended(bool b){
         if(visualSuspended_==b)return;visualSuspended_=b;std::fill(previewDirty_.begin(),previewDirty_.end(),false);
-        if(b){fonts_.clear();std::vector<MytermCell>().swap(scratch_);graphemes_.reset();QString().swap(text_);}
+        if(b){
+            fonts_.clear();std::vector<MytermCell>().swap(scratch_);graphemes_.reset();QString().swap(text_);
+            // Frozen previews are visual copies, not the pane's authoritative
+            // terminal state. If the entire window cannot be observed, return
+            // their memory too. Visible overview sessions still freeze inactive
+            // panes; after exposure we take fresh snapshots only as painted.
+            std::unordered_map<uint32_t,std::unique_ptr<FrozenPreview>>().swap(frozen_);
+            frozenBytes_=0;
+        }
         else if(isVisible()){
             if(chromeGeometryDirty_){chromeGeometryDirty_=false;layoutCards();ensureVisible(selected_);}
             update();
@@ -2759,11 +2767,21 @@ public:
         }
         if(!liveChanged||overview_->frozenBytes()!=retained||!overview_->snapshotText(frozenIndex,u"FROZEN_OLD")||
             overview_->snapshotText(frozenIndex,u"FROZEN_NEW"))return false;
+        // The whole window is now unexposed. Its overview must not pin
+        // inactive visual copies even though Ctrl+Space remains selected.
+        setVisualSuspended(true);
+        if(overview_->frozenBytes()!=0||overview_->frozenCells()!=0||overview_->isFrozen(frozenIndex))return false;
+        if(!inactive->sendInput("printf '\\033[2J\\033[H%s%s' FROZEN_ HIDDEN\n"))return false;
+        QCoreApplication::processEvents();overview_->grab();
+        if(overview_->frozenBytes()!=0||overview_->frozenCells()!=0)return false;
+        setVisualSuspended(false);
+        if(surface_->currentWidget()!=overview_||overview_->grab().isNull()||
+           !overview_->isFrozen(frozenIndex)||overview_->frozenBytes()==0)return false;
         // Selecting the inactive preview drops all frozen data and shows
-        // the current PTY state, including output produced while frozen.
+        // the current PTY state, including output produced while hidden.
         choosePreview(frozenIndex);
         if(surface_->currentWidget()!=tabs_||overview_->frozenCells()!=0||activeView()!=inactive||
-            !waitText(inactive,u"FROZEN_NEW"))return false;
+            !waitText(inactive,u"FROZEN_HIDDEN"))return false;
         closePane(inactive);if(active&&!active->retired())closePane(active);
         dispatchUi(MYTERM_UI_SELECT_GROUP,originalGroup);
         fprintf(stderr,"Overview compact groups live/frozen PTY, Kitty placeholder, cache release PASS (retained=%zu bytes)\n",retained);
