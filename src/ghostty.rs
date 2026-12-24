@@ -583,6 +583,28 @@ impl Backend {
             self.shared.ready.signal();
         }
     }
+    /// DEC alternate-scroll mode (1007) converts vertical wheel movement
+    /// into ordinary cursor keys on the alternate screen, but only when
+    /// applications have not negotiated a mouse reporting mode. Keep the
+    /// mode check and byte enqueue under the terminal lock.
+    pub(super) fn alternate_scroll_enabled(&self) -> bool {
+        self.mode(1007)
+            && term_get::<GhosttyTerminalScreen>(self.term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN)
+                == Some(GHOSTTY_TERMINAL_SCREEN_ALTERNATE)
+            && !term_get::<bool>(self.term, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING).unwrap_or(false)
+    }
+    pub(super) fn alternate_scroll(&self, lines: i32) {
+        let seq = [b'\x1b', if self.mode(1) { b'O' } else { b'[' },
+            if lines > 0 { b'A' } else { b'B' }];
+        let count = lines.unsigned_abs().min(96) as usize;
+        let mut bytes = [0u8; 96 * 3];
+        for chunk in bytes[..count * 3].chunks_exact_mut(3) {
+            chunk.copy_from_slice(&seq);
+        }
+        // Never emit a partial arrow sequence or a partially queued gesture.
+        // A saturated PTY queue may drop the whole gesture as with wheel reports.
+        self.shared.enqueue(&bytes[..count * 3], 0);
+    }
     pub fn scroll(&mut self, lines: Option<i32>) {
         let mut behavior: GhosttyTerminalScrollViewport = unsafe { std::mem::zeroed() };
         match lines {

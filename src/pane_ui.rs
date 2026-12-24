@@ -117,6 +117,7 @@ pub struct MytermPaneUi {
     last_double: Option<(Instant, f64, f64)>,
     wheel_app: bool,
     wheel_zoom: bool,
+    wheel_alternate: bool,
     wheel_precise: bool,
     wheel_angle: (i32, i32),
     wheel_pixel: (i32, i32),
@@ -137,6 +138,7 @@ impl Default for MytermPaneUi {
             last_double: None,
             wheel_app: false,
             wheel_zoom: false,
+            wheel_alternate: false,
             wheel_precise: false,
             wheel_angle: (0, 0),
             wheel_pixel: (0, 0),
@@ -419,6 +421,7 @@ impl MytermPaneUi {
                 self.wheel_pixel = (0,0);
                 self.wheel_app = false;
                 self.wheel_zoom = false;
+                self.wheel_alternate = false;
                 self.wheel_precise = false;
                 self.dragging = false;
                 if self.pending_select.take().is_some(){op=SelectOp::CancelArm;}
@@ -562,11 +565,31 @@ pub unsafe extern "C" fn myterm_pane_mouse(
             }
         }
     }
+    // Local selection overrides, active selection drags, zoom and real
+    // application mouse tracking take priority over alternate scrolling.
+    let alternate_scroll = e.kind == MOUSE_WHEEL
+        && p.local_buttons == 0 && p.app_buttons == 0
+        && !override_selection(e.mods) && e.mods & CTRL == 0 && e.exited == 0
+        && terminal.as_ref().is_some_and(|t| t.alternate_scroll_enabled());
+    if e.kind == MOUSE_WHEEL && alternate_scroll != p.wheel_alternate {
+        // Do not turn a leftover fraction of ordinary scrollback movement
+        // into a keypress when the application changes modes, or vice versa.
+        p.wheel_alternate = alternate_scroll;
+        p.wheel_angle = (0, 0);
+        p.wheel_pixel = (0, 0);
+    }
     let exists = terminal.as_mut().is_some_and(|t| t.selection_exists());
-    let (mut plan, op) = p.mouse(e, exists, unsafe {
+    let (mut plan, mut op) = p.mouse(e, exists, unsafe {
         std::slice::from_raw_parts_mut(reports.cast::<MaybeUninit<MytermPaneMouseReport>>(), 64)
     });
     if let Some(t) = terminal.as_mut() {
+        if alternate_scroll && plan.scroll != 0 {
+            t.alternate_scroll(plan.scroll);
+            plan.scroll = 0;
+            if exists {
+                op = SelectOp::Clear;
+            }
+        }
         if plan.scroll != 0 {
             let before = t.selection_scroll_offset();
             t.scroll(Some(plan.scroll));
@@ -1310,6 +1333,55 @@ mod tests {
             (pane.local_buttons, pane.app_buttons, plan.reports),
             (0, 0, 1)
         );
+    }
+    #[test]
+    fn alternate_scroll_routes_wheel_using_live_modes_and_ownership() {
+        use crate::{Shared, Size, ghostty::Backend};
+        use std::sync::{Arc, Mutex};
+        let size = Size::new(80, 24).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut session = MytermSession {
+            terminal: Arc::new(Mutex::new(Backend::new(size, 1000, shared.clone()).unwrap())),
+            shared: shared.clone(),
+            worker: None,
+            shell_pid: 0,
+        };
+        let mut pane = MytermPaneUi::default();
+        let mut event = MytermPaneMouseEvent {
+            kind: MOUSE_WHEEL, cols: 80, rows: 24, cell_w: 8, cell_h: 16,
+            angle_y: 120, ..Default::default()
+        };
+        let mut plan = MytermPaneMousePlan::default();
+        let mut reports = [MaybeUninit::<MytermPaneMouseReport>::uninit(); 64];
+        // Feed real mode sequences through libghostty before each event.
+        for (sequence, mods, angle, expected, scroll, report_count) in [
+            (&b""[..], 0, 120, &b""[..], 3, 0),
+            (&b""[..], 0, 90, &b""[..], 0, 0),
+            (&b"\x1b[?1049h\x1b[?1007h"[..], 0, 30, &b""[..], 0, 0),
+            (&b""[..], 0, -30, &b""[..], 0, 0),
+            (&b""[..], 0, -60, &b""[..], 0, 0),
+            (&b""[..], 0, 60, &b""[..], 0, 0),
+            (&b""[..], 0, 120, &b"\x1b[A\x1b[A\x1b[A"[..], 0, 0),
+            (&b"\x1b[?1h"[..], 0, -120, &b"\x1bOB\x1bOB\x1bOB"[..], 0, 0),
+            (&b"\x1b[?1007l"[..], 0, 120, &b""[..], 3, 0),
+            (&b"\x1b[?1007h"[..], CTRL|SHIFT, 120, &b""[..], 3, 0),
+            (&b"\x1b[?1003h"[..], 0, 120, &b""[..], 0, 1),
+            (&b"\x1b[?1003l\x1b[?1049l"[..], 0, 120, &b""[..], 3, 0),
+        ] {
+            {
+                let mut t = mutex(&session.terminal);
+                t.write(sequence);
+                event.generation = t.selection_generation();
+                event.mode = t.modes();
+            }
+            event.mods = mods;
+            event.angle_y = angle;
+            assert_eq!(unsafe { myterm_pane_mouse(&mut pane, &mut session, &event,
+                &mut plan, reports.as_mut_ptr().cast(), 64) }, 1);
+            assert_eq!((plan.scroll, plan.reports), (scroll, report_count));
+            let actual: Vec<_> = mutex(&shared.commands).input.drain(..).collect();
+            assert_eq!(actual.as_slice(), expected);
+        }
     }
     #[test]
     fn zoom_accumulates_detents_without_leaking_across_gesture_modes() {
