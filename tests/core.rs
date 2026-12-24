@@ -156,12 +156,16 @@ fn idle_and_interrupt_job_and_reap() {
     assert_eq!(unsafe { myterm_input(s.0, big.as_ptr(), big.len()) }, 0);
     let start = Instant::now();
     drop(s);
-    assert!(start.elapsed() < Duration::from_secs(2));
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
+    assert!(start.elapsed() < Duration::from_millis(150));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if unsafe { libc::kill(pid, 0) } == -1 {
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+            break;
+        }
+        assert!(Instant::now() < deadline, "retired shell was not reaped");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

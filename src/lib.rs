@@ -29,7 +29,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
@@ -268,6 +268,25 @@ impl Shared {
         drop(queue);
         self.command.signal();
         true
+    }
+}
+
+// A pane's PTY worker owns its terminal and child independently of Qt. Keep
+// only a count so final application shutdown can allow the normal HUP/KILL
+// and reaping path to finish without making every pane close join the worker.
+static LIVE_WORKERS: Mutex<usize> = Mutex::new(0);
+static WORKERS_CHANGED: Condvar = Condvar::new();
+struct WorkerTicket;
+impl WorkerTicket {
+    fn new() -> Self {
+        *mutex(&LIVE_WORKERS) += 1;
+        Self
+    }
+}
+impl Drop for WorkerTicket {
+    fn drop(&mut self) {
+        *mutex(&LIVE_WORKERS) -= 1;
+        WORKERS_CHANGED.notify_all();
     }
 }
 
@@ -540,6 +559,14 @@ fn worker(
         }
     }
     mutex(&terminal).release_hold();
+    // On a retired pane, release the worker's potentially large terminal
+    // history/images before the child shutdown grace period (or an unusually
+    // long kernel wait). The visible session, if any, still has its own Arc.
+    drop(terminal);
+    if shared.stop.load(Ordering::Acquire) {
+        *mutex(&shared.commands) = Commands::default();
+        *mutex(&shared.clipboard) = [None, None];
+    }
     if result.is_none() {
         result = shutdown_child(child, master);
     }
@@ -583,10 +610,13 @@ impl MytermSession {
         let worker_resources = resources.clone();
         let s = shared.clone();
         let t = terminal.clone();
+        let ticket = WorkerTicket::new();
         match thread::Builder::new()
             .name("myterm-pty".into())
             .stack_size(256 * 1024)
             .spawn(move || {
+                // Drops on normal exit, unwind, or failed thread creation.
+                let _ticket = ticket;
                 let (master, child) = mutex(&worker_resources).take().expect("owned PTY");
                 worker(master, child, s, t, size);
             }) {
@@ -605,13 +635,22 @@ impl MytermSession {
         }
     }
 }
+impl MytermSession {
+    fn request_stop(&self) {
+        if !self.shared.stop.swap(true, Ordering::AcqRel) {
+            self.shared.command.signal();
+        }
+    }
+}
 impl Drop for MytermSession {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared.command.signal();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.request_stop();
+        // Closing widgets happens on the GUI thread. The existing worker
+        // owns all of its resources through Arcs and reaps its Child; no new
+        // reaper thread or borrowed UI pointer is needed. Joining here would
+        // serialize the 150ms HUP grace period per pane and potentially wait
+        // indefinitely for a child in uninterruptible kernel sleep.
+        drop(self.worker.take());
     }
 }
 
@@ -749,6 +788,23 @@ pub unsafe extern "C" fn myterm_new(
 #[unsafe(no_mangle)]
 pub extern "C" fn myterm_last_error() -> *const c_char {
     LAST_ERROR.with(|value| value.borrow().as_ptr())
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_stop(session: *mut MytermSession) {
+    if let Some(s) = unsafe { session.as_ref() } {
+        s.request_stop();
+    }
+}
+// Call only after the UI has destroyed all sessions, never from a pane event.
+// Bound process shutdown even if a child is stuck in uninterruptible sleep.
+#[unsafe(no_mangle)]
+pub extern "C" fn myterm_wait_workers(timeout_ms: u32) -> c_int {
+    let count = mutex(&LIVE_WORKERS);
+    let timeout = Duration::from_millis(u64::from(timeout_ms.min(2000)));
+    let (count, _) = WORKERS_CHANGED
+        .wait_timeout_while(count, timeout, |n| *n != 0)
+        .unwrap_or_else(|e| e.into_inner());
+    i32::from(*count == 0)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_free(session: *mut MytermSession) {

@@ -60,7 +60,10 @@ typedef struct MytermImageDamage {
 MytermSession *myterm_new(uint32_t cols, uint32_t rows, uint32_t history,
                           const char *cwd, const char *shell);
 const char *myterm_last_error(void); /* thread local until next call */
-void myterm_free(MytermSession *session);
+void myterm_stop(MytermSession *session); /* nonblocking, idempotent */
+void myterm_free(MytermSession *session); /* asynchronously retires PTY worker */
+/* Only after destroying every session on process shutdown; bounded wait. */
+int myterm_wait_workers(uint32_t timeout_ms);
 size_t myterm_cwd(MytermSession *, uint8_t *out, size_t capacity);
 uint32_t myterm_foreground_codex(MytermSession *);
 int myterm_protocol_test(int visual);

@@ -72,6 +72,8 @@
 #include <cmath>
 #include <vector>
 #include <utility>
+#include <cerrno>
+#include <signal.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -308,10 +310,12 @@ public:
         retired_=true;
         selectionScrollTimer_.stop();hideScrollThumb();
         if(notifier_)notifier_->setEnabled(false);
+        // Do not acquire the terminal mutex or wait for the PTY child on
+        // logical retirement. The worker owns its backend and cleanup.
+        if(session_)myterm_stop(session_.get());
         snapshotDirty_=false;
         graphemes_.reset();livePreview_=false;
         std::vector<MytermCell>().swap(cells_);fontSet_.reset();
-        if(session_)myterm_release_render_cache(session_.get());
         if(contextMenu_)contextMenu_->close();
     }
     bool retired() const{return retired_;}
@@ -1603,10 +1607,10 @@ protected:
         std::vector<MytermCell>().swap(cells_);
         graphemes_.reset();
         meta_ = {};
-        if(!visualSuspended_)clearSelection();
+        if(!retired_&&!visualSuspended_)clearSelection();
         fontSet_.reset();
         pruneFontSets();
-        if (session_) myterm_release_render_cache(session_.get());
+        if (!retired_&&session_) myterm_release_render_cache(session_.get());
     }
 
     void showEvent(QShowEvent *event) override {
@@ -3100,6 +3104,57 @@ public:
         return ok && tabs_->count()==before && tabs_->currentIndex()==original;
     }
 
+    bool verifyNonblockingRetire() {
+        const int before=tabs_->count();
+        const auto original=activeView();
+        if(!original||!original->ready())return false;
+        newTab(2,true);
+        auto views=currentViews();if(views.size()!=2||tabs_->count()!=before+1)return false;
+        std::vector<QPointer<TerminalView>> retired;
+        for(auto *view:views){
+            if(!view||!view->ready()||!view->sendInput("trap '' HUP; printf '\\033]2;retire-%u\\007' \"$$\"; while :; do sleep 1; done\n"))return false;
+            retired.emplace_back(view);
+        }
+        const auto spin=[](auto predicate,int timeout){
+            QElapsedTimer timer;timer.start();
+            while(!predicate()&&timer.elapsed()<timeout){QCoreApplication::processEvents();QThread::msleep(2);}
+            return predicate();
+        };
+        std::vector<pid_t> pids;
+        if(!spin([&]{
+            pids.clear();
+            for(const auto &view:retired){
+                if(!view||!view->terminalTitle().startsWith("retire-"))return false;
+                bool ok=false;const int pid=view->terminalTitle().mid(7).toInt(&ok);
+                if(!ok||pid<=1||::kill(pid,0)!=0)return false;
+                pids.push_back(pid);
+            }
+            return pids.size()==2;
+        },3000))return false;
+        // Both shells have ignored HUP and entered a live loop; a synchronous
+        // destructor would wait the 150ms grace twice. Force deferred deletion
+        // here, exactly as the Qt event loop would on returning from close.
+        QElapsedTimer close;close.start();
+        closeTab(tabs_->currentIndex());
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        const auto elapsed=close.elapsed();
+        if(tabs_->count()!=before||activeView()!=original||retired[0]||retired[1])return false;
+        bool tick=false;QTimer tickTimer;tickTimer.setSingleShot(true);
+        QObject::connect(&tickTimer,&QTimer::timeout,&tickTimer,[&tick]{tick=true;});
+        tickTimer.start(0);
+        if(!spin([&]{return tick;},500))return false;
+        // Normal interactive close should not reach even one full HUP grace.
+        // The real asynchronous reap below is independently asserted, so a
+        // fast exit alone must not satisfy the test.
+        if(elapsed>=150){fprintf(stderr,"MyTerm retire blocked GUI for %lldms\n",static_cast<long long>(elapsed));return false;}
+        if(!spin([&]{
+            for(pid_t pid:pids)if(::kill(pid,0)!=-1||errno!=ESRCH)return false;
+            return true;
+        },2000))return false;
+        fprintf(stderr,"MyTerm real two-pane retirement PASS (GUI close %lldms, both shells reaped)\n",static_cast<long long>(elapsed));
+        return true;
+    }
+
     bool verifyExitedSession() {
         const auto before=tabs_->count();
         const int original=tabs_->currentIndex();
@@ -3560,9 +3615,10 @@ int main(int argc, char **argv) {
     QCommandLineOption damageTest("damage-test","Verify partial paint parity and count raster traversal in a fixture");
     QCommandLineOption themeTest("theme-test","Verify real live platform palette and style changes using a private application fixture");
     QCommandLineOption notificationTest("self-test-notifications","Verify actual D-Bus delivery on an expressly private test bus");
+    QCommandLineOption retireTest("retire-test","Verify nonblocking pane-group retirement and PTY reaping (private fixture)");
     QCommandLineOption protocolTest("protocol-test","Run deterministic VT and image protocol assertions without a display");
     QCommandLineOption emitTest("emit-test","Display a color/Unicode/Kitty PNG gallery in the current terminal");
-    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest, themeTest});
+    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest, themeTest, retireTest});
     parser.process(app);
     bool ok = false;
     uint lines = parser.value(history).toUInt(&ok);
@@ -3587,13 +3643,21 @@ int main(int argc, char **argv) {
     const bool selectionTesting=parser.isSet(selectionTest);
     const bool damageTesting=parser.isSet(damageTest);
     const bool themeTesting=parser.isSet(themeTest);
-    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting || themeTesting;
+    const bool retireTesting=parser.isSet(retireTest);
+    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting || themeTesting || retireTesting;
+    // Declared before Window so Qt destroys all widgets/sessions first (also
+    // on early return). Only process exit, not a pane close or event, waits
+    // for the existing PTY workers to finish their bounded shutdown grace.
+    struct WaitWorkersOnExit{~WaitWorkersOnExit(){myterm_wait_workers(1000);}} waitWorkers;
     Window window(parser.value(cwd).toUtf8(),
                   testing ? QByteArray("/bin/sh") : parser.value(shell).toUtf8(), lines,
                   paneCount, parser.isSet(focused), QSize(width, height), points);
     if(!window.activeView()){qCritical("Cannot allocate the requested initial pane topology");return 2;}
     window.show();
     TestNotificationSink sink;
+    if(retireTesting){
+        return window.verifyNonblockingRetire()?0:1;
+    }
     if(themeTesting){
         const auto requested=qEnvironmentVariable("QT_STYLE_OVERRIDE");
         if(!minimalTheme&&!requested.isEmpty()&&app.style()->objectName().compare(requested,Qt::CaseInsensitive)!=0){
