@@ -94,6 +94,38 @@ void setClipboardText(QClipboard::Mode mode,QString text,uint64_t serial){
     QApplication::clipboard()->setText(std::move(text),mode);
 }
 QColor rgb(uint32_t value) { return QColor::fromRgb(value & 0xffffffu); }
+// Shade only chrome, towards the theme's own foreground. Dark palettes get
+// subtly lighter surfaces and light palettes darker ones; terminal VT cells
+// and the pure-black canvas never consult these helpers.
+QColor chromeSurface(const QPalette &palette,QPalette::ColorGroup group){
+    constexpr int percent=6; // One shared raised chrome tone.
+    const auto background=palette.color(group,QPalette::Window);
+    const auto foreground=palette.color(group,QPalette::WindowText);
+    auto blend=[percent](int from,int to){return (from*(100-percent)+to*percent+50)/100;};
+    return QColor(blend(background.red(),foreground.red()),blend(background.green(),foreground.green()),
+                  blend(background.blue(),foreground.blue()));
+}
+QColor chromeSurface(const QPalette &palette){return chromeSurface(palette,palette.currentColorGroup());}
+QPalette contextMenuPalette(){
+    auto palette=QApplication::palette("QMenu");
+    for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}){
+        const auto surface=chromeSurface(palette,group);
+        for(auto role:{QPalette::Window,QPalette::Base,QPalette::Button})palette.setColor(group,role,surface);
+    }
+    return palette;
+}
+class TerminalContextMenu final:public QMenu{
+public:
+    explicit TerminalContextMenu(QWidget *parent):QMenu(parent){setPalette(contextMenuPalette());}
+protected:
+    bool event(QEvent *event)override{
+        const bool result=QMenu::event(event);
+        if(event->type()==QEvent::ApplicationPaletteChange||event->type()==QEvent::StyleChange)
+            setPalette(contextMenuPalette());
+        return result;
+    }
+};
+
 struct SessionDeleter {
     void operator()(MytermSession *session) const { myterm_free(session); }
 };
@@ -2241,6 +2273,11 @@ public:
         return QRect(card.right()-extent+1,card.top(),extent,extent).intersected(card);
     }
     QRect addRect()const{return QRect(std::max(0,width()-96),0,std::min(96,width()),std::min(toolbar,height()));}
+    QRect groupTitleRect(int g)const{
+        if(g<0||g>=groupCards_.size())return {};
+        const auto group=groupCards_[g].translated(0,toolbar-scroll_->value());
+        return QRect(group.x(),group.y(),group.width(),std::min(header,group.height()));
+    }
     bool verifyZeroPadding()const{
         if(cards_.isEmpty()||groupCards_.isEmpty()||scroll_->width()!=scrollWidth()||
            scrollWidth()!=std::min(6,std::max(0,width()/6))||viewport().width()!=std::max(0,width()-scrollWidth()))return false;
@@ -2336,10 +2373,11 @@ protected:
     void paintEvent(QPaintEvent *event)override {
         if(visualSuspended_)return;
         QPainter painter(this);const auto pal=palette();painter.fillRect(event->rect(),pal.window());
+        painter.fillRect(event->rect().intersected(QRect(0,0,width(),std::min(toolbar,height()))),chromeSurface(pal));
         painter.setRenderHint(QPainter::Antialiasing,false);renderedTiles_=0;
         painter.setFont(QApplication::font());
         if(event->region().intersects(addRect())){
-            painter.fillRect(addRect(),addHovered_?pal.highlight():pal.button());
+            painter.fillRect(addRect(),addHovered_?pal.highlight():QBrush(chromeSurface(pal)));
             painter.setPen(addHovered_?pal.highlightedText().color():pal.buttonText().color());
             painter.drawText(addRect(),Qt::AlignCenter,addRect().width()>=70?QStringLiteral("+  New tab"):QStringLiteral("+"));
         }
@@ -2348,8 +2386,9 @@ protected:
         const int offset=scroll_->value();
         const auto start=std::lower_bound(groupCards_.cbegin(),groupCards_.cend(),offset,[](const QRect&r,int y){return r.bottom()<y;});
         for(int g=int(start-groupCards_.cbegin());g<groupCards_.size()&&groupCards_[g].top()<offset+viewportHeight();++g){
-            const auto group=groupCards_[g].translated(0,toolbar-offset);const QRect title(group.x(),group.y(),group.width(),std::min(header,group.height()));
+            const QRect title=groupTitleRect(g);
             if(!visibleDamage.intersects(title))continue;
+            painter.fillRect(title,chromeSurface(pal));
             const auto it=entries_.cbegin()+groupFirst_[size_t(g)];
             painter.setPen(pal.windowText().color());
             painter.drawText(title.adjusted(2,0,-2,0),Qt::AlignVCenter|Qt::AlignLeft,
@@ -2387,7 +2426,7 @@ protected:
             }
             if(visibleDamage.intersects(content))peakScratch=std::max(peakScratch,scratch_.size());
             if(visibleDamage.intersects(close)){
-                painter.fillRect(close,hovered?pal.highlight():pal.button());
+                painter.fillRect(close,hovered?pal.highlight():QBrush(chromeSurface(pal)));
                 painter.setPen(hovered?pal.highlightedText().color():pal.buttonText().color());
                 const int inset=std::max(2,close.width()/4);
                 painter.drawLine(close.topLeft()+QPoint(inset,inset),close.bottomRight()-QPoint(inset,inset));
@@ -2818,8 +2857,11 @@ public:
                 QApplication::setPalette(p);settleChrome();
                 overview_->repaint();const auto image=overview_->grab().toImage();
                 if(image.isNull()||chromeRefreshPending_)return false;
-                return sample(image,QPoint(1,1))==p.color(QPalette::Window)
-                    && sample(image,overview_->addRect().topLeft()+QPoint(2,2))==p.color(QPalette::Button)
+                const auto title=overview_->groupTitleRect(overview_->entries()[selected].group);
+                const bool titleVisible=overview_->rect().contains(title.bottomRight())&&title.top()>=overview_->addRect().bottom()+1;
+                return sample(image,QPoint(1,1))==chromeSurface(p)
+                    &&(!titleVisible||sample(image,title.bottomRight())==chromeSurface(p))
+                    && sample(image,overview_->addRect().topLeft()+QPoint(2,2))==chromeSurface(p)
                     && sample(image,overview_->cardRect(selected).topLeft())==p.color(QPalette::Highlight)
                     && overview_->cardRect(selected)==card&&activeView()==view;
             };
@@ -2903,6 +2945,10 @@ public:
             auto *menu=findChild<QMenu*>(QStringLiteral("terminalContextMenu"));
             if(!menu)return;
             checked=true;ok=true;int n=0;
+            const auto expectedPalette=contextMenuPalette();
+            for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled})
+                for(auto role:{QPalette::Window,QPalette::Base,QPalette::Button})
+                    ok&=menu->palette().color(group,role)==expectedPalette.color(group,role);
             const auto expected=qEnvironmentVariable("MYTERM_EXPECT_ICON_THEME");
             const std::array<QString,7> names{"edit-copy","edit-paste","tab-new","view-split-left-right","view-split-top-bottom","view-grid","window-close"};
             for(auto *a:menu->actions())if(!a->isSeparator()){
@@ -3404,7 +3450,7 @@ private:
         connect(view,&QWidget::customContextMenuRequested,this,[this,id](const QPoint &pos){
             auto *view=livePane(id);if(!view)return;
             view->setFocus();
-            QMenu menu(this);menu.setObjectName(QStringLiteral("terminalContextMenu"));menu.setSeparatorsCollapsible(true);
+            TerminalContextMenu menu(this);menu.setObjectName(QStringLiteral("terminalContextMenu"));menu.setSeparatorsCollapsible(true);
             auto *copy=menu.addAction(QIcon::fromTheme("edit-copy",style()->standardIcon(QStyle::SP_FileIcon)),QStringLiteral("Copy"),view,[view]{view->copy();});
             auto *paste=menu.addAction(QIcon::fromTheme("edit-paste",style()->standardIcon(QStyle::SP_DialogOpenButton)),QStringLiteral("Paste"),view,[view]{view->paste();});
             copy->setIconVisibleInMenu(true);paste->setIconVisibleInMenu(true);
