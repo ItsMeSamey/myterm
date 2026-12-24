@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myterm
 	pkgdesc = Compact native terminal emulator with a Rust core and Qt frontend
 	pkgver = 0.1.0
-	pkgrel = 34
+	pkgrel = 35
 	arch = x86_64
 	license = MIT AND Unicode-3.0 AND Zlib AND (Apache-2.0 OR BSD-3-Clause)
 	makedepends = rust
