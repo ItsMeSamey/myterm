@@ -509,6 +509,14 @@ pub unsafe extern "C" fn myterm_pane_mouse(
         tick.y = p.last_mouse.1;
     }
     let e = &tick;
+    if e.exited != 0 && p.app_buttons != 0 {
+        p.app_buttons = 0;
+        p.active_button = 0;
+        if p.right_owned == Some(true) { p.right_owned = None; }
+        p.wheel_app = false;
+        p.wheel_angle = (0, 0);
+        p.wheel_pixel = (0, 0);
+    }
     // Most hover events need no terminal lock. For local selection gestures
     // use the displayed generation/geometry before mutating gesture state.
     let app =
@@ -633,18 +641,15 @@ pub unsafe extern "C" fn myterm_pane_context_owned(
     mods: u32,
 ) -> i32 {
     unsafe { p.as_mut() }.map_or(0, |p| {
-        i32::from(
-            p.right_owned
-                .take()
-                .unwrap_or_else(|| reports_mouse(mode, exited, mods)),
-        )
+        let prior = p.right_owned.take();
+        i32::from(exited == 0 && prior.unwrap_or_else(|| reports_mouse(mode, exited, mods)))
     })
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_scroll_thumb_allowed(
     p:*const MytermPaneUi,mode:u32,exited:u32,mods:u32
 )->i32{
-    unsafe{p.as_ref()}.map_or(0,|p|i32::from(p.local_buttons==0&&p.app_buttons==0&&!reports_mouse(mode,exited,mods)))
+    unsafe{p.as_ref()}.map_or(0,|p|i32::from(p.local_buttons==0&&(exited!=0||p.app_buttons==0)&&!reports_mouse(mode,exited,mods)))
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_pointer_local(
@@ -777,7 +782,10 @@ pub extern "C" fn myterm_pane_key_policy(
         mods & ALT != 0,
         mods & META != 0,
     );
-    if exited != 0 && matches!(key, GHOSTTY_KEY_ENTER | GHOSTTY_KEY_NUMPAD_ENTER) && mods & 15 == 0
+    if exited != 0
+        && ((mods & 15 == 0
+            && matches!(key, GHOSTTY_KEY_ENTER | GHOSTTY_KEY_NUMPAD_ENTER | GHOSTTY_KEY_ESCAPE))
+            || (mods & 15 == CTRL && key == GHOSTTY_KEY_D))
     {
         return KEY_CLOSE_EXIT;
     }
@@ -1604,6 +1612,23 @@ mod tests {
         assert_eq!(unsafe { myterm_pane_paste(&mut pane, &mut session, text.as_ptr(), text.len()) }, 0);
         assert!(drain().is_empty());
     }
+    #[test]
+    fn exited_close_keys_never_intercept_live_terminal_protocol() {
+        for (key, mods) in [
+            (GHOSTTY_KEY_ENTER, 0), (GHOSTTY_KEY_NUMPAD_ENTER, 0),
+            (GHOSTTY_KEY_ESCAPE, 0), (GHOSTTY_KEY_D, CTRL),
+        ] {
+            assert_eq!(myterm_pane_key_policy(key, mods, 0, 0, 0), KEY_PROTOCOL);
+            assert_eq!(myterm_pane_key_policy(key, mods, 0, 0, 1), KEY_CLOSE_EXIT);
+        }
+        for (key, mods) in [
+            (GHOSTTY_KEY_ENTER, SHIFT), (GHOSTTY_KEY_ESCAPE, CTRL),
+            (GHOSTTY_KEY_D, 0), (GHOSTTY_KEY_D, CTRL | SHIFT),
+        ] { assert_eq!(myterm_pane_key_policy(key, mods, 0, 0, 1), KEY_IGNORE_EXIT); }
+        assert_eq!(myterm_pane_key_policy(GHOSTTY_KEY_C, CTRL | SHIFT, 0, 0, 1), KEY_COPY);
+        assert_eq!(myterm_pane_key_policy(GHOSTTY_KEY_PAGE_UP, SHIFT, 0, 0, 1), KEY_PAGE_UP);
+    }
+
     #[test]
     fn clipboard_and_fallback_are_exact() {
         assert_eq!(paste_bytes(b"a\r\nb\nc", false).unwrap(), b"a\rb\rc");

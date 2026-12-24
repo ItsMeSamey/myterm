@@ -704,6 +704,38 @@ public:
         }
         return false;
     }
+    bool verifyExitedHistory(){
+        if(!exited()||!meta_.history_size||!meta_.cols)return false;
+        const auto footer=exitFooterRect();
+        if(footer.isEmpty()||footer.left()!=0||footer.bottom()!=height()-1||
+           footer.top()<margin+int(meta_.rows)*cellHeight_)return false;
+        const QByteArray marker("MYTERM_EXIT_MARKER");
+        for(size_t start=0;start+size_t(marker.size())<=cells_.size();++start){
+            const size_t end=start+size_t(marker.size())-1;
+            if(start/meta_.cols!=end/meta_.cols)continue;
+            bool match=true;
+            for(qsizetype n=0;n<marker.size();++n)if(cells_[start+size_t(n)].ch!=uint8_t(marker[n])){match=false;break;}
+            if(!match)continue;
+            const auto point=[this](size_t i){return QPointF((i%meta_.cols)*cellWidth_+cellWidth_/2,(i/meta_.cols)*cellHeight_+cellHeight_/2);};
+            const auto a=point(start),b=point(end);
+            QMouseEvent press(QEvent::MouseButtonPress,a,mapToGlobal(a.toPoint()),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QMouseEvent move(QEvent::MouseMove,b,mapToGlobal(b.toPoint()),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QMouseEvent release(QEvent::MouseButtonRelease,b,mapToGlobal(b.toPoint()),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&press);QApplication::sendEvent(this,&move);QApplication::sendEvent(this,&release);
+            const auto exactCopy=[&]{MytermOwnedBytes bytes{};const auto rc=myterm_pane_copy(session_.get(),&bytes);
+                const bool ok=rc==1&&QByteArray::fromRawData(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len))==marker;
+                myterm_ui_bytes_free(bytes);return ok;};
+            if(!exactCopy())return false;
+            const auto wheel=[&](int delta){QWheelEvent e(a,mapToGlobal(a.toPoint()),QPoint(),QPoint(0,delta),
+                Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false,Qt::MouseEventNotSynthesized);QApplication::sendEvent(this,&e);};
+            wheel(120);
+            if(!meta_.display_offset||!exactCopy())return false;
+            wheel(-120);
+            if(meta_.display_offset||!exactCopy())return false;
+            clearSelection();myterm_pane_reset_click(paneUi_.get());return true;
+        }
+        return false;
+    }
     bool verifyScrollThumb(){
         if(!ready()||!meta_.history_size)return false;
         myterm_scroll_bottom(session_.get());refresh();hideScrollThumb();const auto geometry=size();const auto grid=QSize(int(meta_.cols),int(meta_.rows));
@@ -1597,16 +1629,17 @@ protected:
         }
         if(!drawImages(painter, 2, damage,work))return;
         drawCursor(painter,glyphGrid);
-        if (meta_.exited) {
+        const QRect footer=exitFooterRect();
+        if (!footer.isEmpty() && damage.intersects(footer)) {
             painter.setFont(fontSet_->normal);
-            painter.setPen(palette().color(QPalette::ToolTipText));
-            const QString status = meta_.exit_code == UINT32_MAX ? QStringLiteral("Shell exited — Enter to close")
-                : QStringLiteral("Shell exited (%1) — Enter to close").arg(meta_.exit_code);
-            const QRect badge = QFontMetrics(fontSet_->normal, this).boundingRect(status).adjusted(-6, -4, 6, 4);
-            const QRect box(std::max(margin,width() - badge.width() - margin), margin,
-                            std::min(badge.width(),std::max(0,width()-2*margin)), badge.height());
-            painter.fillRect(box,palette().color(QPalette::ToolTipBase));
-            painter.drawText(box, Qt::AlignCenter, status);
+            painter.setPen(chromeForegroundOnTerminal(QPalette::Text));
+            const QString status = meta_.exit_code == UINT32_MAX
+                ? QStringLiteral("Shell exited — Enter / Esc / Ctrl+D to close")
+                : QStringLiteral("Shell exited (%1) — Enter / Esc / Ctrl+D to close").arg(meta_.exit_code);
+            const QRect text=footer.adjusted(3,0,-3,0);
+            painter.fillRect(footer,defaultBg_);
+            if(text.width()>0)painter.drawText(text,Qt::AlignLeft|Qt::AlignVCenter,
+                QFontMetrics(fontSet_->normal,this).elidedText(status,Qt::ElideRight,text.width()));
         }
     }
 
@@ -1701,7 +1734,7 @@ protected:
         const uint32_t key=k.logical,scalar=event->key()>=0&&event->key()<=0x10ffff?uint32_t(event->key()):0;
         const auto policy=k.policy;
         switch(policy){
-        case MYTERM_PANE_CLOSE_EXIT: if(!event->isAutoRepeat()&&!(mods&~Qt::KeypadModifier)&&exitCallback_)exitCallback_();event->accept();return;
+        case MYTERM_PANE_CLOSE_EXIT: if(!event->isAutoRepeat()&&exited()&&exitCallback_)exitCallback_();event->accept();return;
         case MYTERM_PANE_GROUP_NEXT:case MYTERM_PANE_GROUP_PREV:if(groupCallback_){if(!event->isAutoRepeat())groupCallback_(policy==MYTERM_PANE_GROUP_PREV?-1:1);event->accept();return;}break;
         case MYTERM_PANE_OVERVIEW:if(zoomCallback_){if(!event->isAutoRepeat())zoomCallback_();event->accept();return;}break;
         case MYTERM_PANE_CODEX_PASTE:if(pasteForCodex()){event->accept();return;}break;
@@ -1755,7 +1788,7 @@ protected:
 
     bool beginThumbDrag(QMouseEvent *e){
         if(scrollThumbVisible_)syncPending();
-        if(!scrollThumbVisible_||e->button()!=Qt::LeftButton||e->position().x()<width()-7||!meta_.history_size||
+        if(!scrollThumbVisible_||e->button()!=Qt::LeftButton||e->position().x()<width()-7||e->position().y()>=scrollTrackHeight()||!meta_.history_size||
            !myterm_pane_scroll_thumb_allowed(paneUi_.get(),meta_.mode,meta_.exited,modBits(e->modifiers())))return false;
         const auto thumb=scrollThumbRect();scrollDragging_=true;scrollThumbTimer_.stop();
         dragOffset_=thumb.contains(e->position().toPoint())?e->position().toPoint().y()-thumb.top():thumb.height()/2;
@@ -1798,15 +1831,25 @@ protected:
     }
 
 private:
+    int exitFooterHeight(bool exiting=false)const{
+        // Extremely short panes keep their sole text row, never cover it.
+        return (exiting||meta_.exited)&&height()>=2*cellHeight_?cellHeight_:0;
+    }
+    QRect exitFooterRect()const{
+        const int h=exitFooterHeight(),top=height()-h;
+        if(!h||top<margin+int(meta_.rows)*cellHeight_)return {};
+        return QRect(0,top,width(),h);
+    }
+    int scrollTrackHeight()const{return std::max(1,height()-exitFooterRect().height());}
     QRect scrollThumbRect()const{
-        const int h=std::max(1,height());
+        const int h=scrollTrackHeight();
         const uint64_t total=uint64_t(meta_.history_size)+meta_.rows;
         const int len=std::clamp<int>(int(uint64_t(h)*meta_.rows/std::max<uint64_t>(1,total)),std::min(12,h),h);
         const auto travel=h-len;
         const int y=int(uint64_t(travel)*(meta_.history_size-std::min(meta_.history_size,meta_.display_offset))/std::max(1u,meta_.history_size));
         return QRect(std::max(0,width()-3),y,3,len);
     }
-    QRect scrollThumbStrip()const{return QRect(std::max(0,width()-3),0,3,height());}
+    QRect scrollThumbStrip()const{return QRect(std::max(0,width()-3),0,3,scrollTrackHeight());}
     void showScrollThumb(){
         if(!meta_.history_size||width()<12||height()<12||!isVisible()||visualSuspended_||retired_)return;
         scrollThumbVisible_=true;if(!scrollDragging_)scrollThumbTimer_.start(850,this);
@@ -1818,7 +1861,7 @@ private:
     }
     void dragScroll(int y){
         if(!ready())return;
-        const auto thumb=scrollThumbRect();const int travel=std::max(1,height()-thumb.height());
+        const auto thumb=scrollThumbRect();const int travel=std::max(1,scrollTrackHeight()-thumb.height());
         myterm_scroll_fraction(session_.get(),uint32_t(std::clamp(y-dragOffset_,0,travel)),uint32_t(travel));
         refresh();showScrollThumb();
     }
@@ -1937,7 +1980,7 @@ private:
         return stable;
     }
 
-    void resizeModel() {
+    void resizeModel(bool exiting=false) {
         if (!ready()) return;
         const int pw=std::max(1,qRound(cellWidth_*devicePixelRatioF()));
         const int ph=std::max(1,qRound(cellHeight_*devicePixelRatioF()));
@@ -1947,8 +1990,8 @@ private:
             }
         }
         const int cols = std::clamp((width() - 2 * margin) / cellWidth_, 2, maxCols);
-        const int rows = std::clamp((height() - 2 * margin) / cellHeight_, 1, maxRows);
-        if (cols != requestedCols_ || rows != requestedRows_) {
+        const int rows = std::clamp((height() - 2 * margin - exitFooterHeight(exiting)) / cellHeight_, 1, maxRows);
+        if (cols != requestedCols_ || rows != requestedRows_ || exiting) {
             if (myterm_resize(session_.get(), cols, rows)) {
                 requestedCols_ = cols; requestedRows_ = rows;
                 selection_={};selectionScrollTimer_.stop();
@@ -1975,6 +2018,13 @@ private:
         const auto snapshot=[&](bool force){return myterm_snapshot_update_graphemes(session_.get(),cells_.data(),cells_.size(),&current,
             force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&graphics,&graphemes_.store);};
         size_t required=snapshot(cells_.empty());
+        if(current.exited&&!previous.exited){
+            // A single post-reap resize reveals the dedicated bottom chrome.
+            // Snapshot the new real model geometry immediately; the status
+            // never paints over content or changes mouse cell coordinates.
+            resizeModel(true);
+            required=snapshot(true);
+        }
         if(required>static_cast<size_t>(maxCols)*maxRows)return;
         if(required>cells_.size()){
             cells_.resize(required);required=snapshot(true);
@@ -2182,7 +2232,9 @@ private:
         m.double_click_ms=QApplication::doubleClickInterval();m.drag_distance=QApplication::startDragDistance();m.generation=meta_.generation;return m;
     }
     bool mouseEventPlan(uint32_t kind,QMouseEvent *e){
-        syncPending();auto m=mouseEventBase(kind,e->position(),e->modifiers());m.button=uint32_t(e->button());m.buttons=uint32_t(e->buttons().toInt());
+        syncPending();
+        if((kind==1||kind==2)&&exitFooterRect().contains(e->position().toPoint()))return true;
+        auto m=mouseEventBase(kind,e->position(),e->modifiers());m.button=uint32_t(e->button());m.buttons=uint32_t(e->buttons().toInt());
         const bool handled=runMousePlan(m);updatePointer(e->modifiers());return handled;
     }
     void finishMouseGesture(){if(!retired_)runMousePlan(mouseEventBase(6,{},QApplication::keyboardModifiers()));}
@@ -3077,8 +3129,12 @@ public:
         return overview_->releasedGeometry()&&surface_->currentWidget()==tabs_&&tabs_->currentIndex()==original&&activeView()==originalView;
     }
 
-    static bool finishTestShell(TerminalView *view) {
-        if(!view || !view->sendInput("printf '%s%s\\n' MYTERM_EXIT_ MARKER; exit 17\n"))return false;
+    static bool finishTestShell(TerminalView *view,bool history=false) {
+        if(!view)return false;
+        QByteArray command;
+        if(history)command="n=0; while [ \"$n\" -lt 100 ]; do printf 'exit history %s\\n' \"$n\"; n=$((n+1)); done; printf '\\033[?1003h\\033[?1006h'; ";
+        command+="printf '%s%s\\n' MYTERM_EXIT_ MARKER; exit 17\n";
+        if(!view->sendInput(command))return false;
         QElapsedTimer elapsed;elapsed.start();
         while(!view->exited() && elapsed.elapsed()<2000) {
             QApplication::processEvents();view->repaint();QThread::msleep(5);
@@ -3288,7 +3344,7 @@ public:
         newTab(1,true);
         if(tabs_->count()!=before+1)return false;
         auto *tab=currentViews().value(0);
-        if(!finishTestShell(tab))return false;
+        if(!finishTestShell(tab,true)||!tab->verifyExitedHistory())return false;
         sendKey(tab,Qt::Key_A);
         sendKey(tab,Qt::Key_Return,Qt::ShiftModifier);
         sendKey(tab,Qt::Key_Return,Qt::NoModifier,true);
@@ -3299,9 +3355,32 @@ public:
         newTab(2,true);
         auto views=currentViews();
         if(views.size()!=2 || !finishTestShell(views[1]))return false;
-        sendKey(views[1],Qt::Key_Enter,Qt::KeypadModifier);
+        sendKey(views[1],Qt::Key_Escape);
         if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
         closeTab(tabs_->currentIndex());
+        if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
+        // Real interactive shell EOF: the first Ctrl+D belongs to the live
+        // PTY. Even if the child exits immediately, that event may not close
+        // the pane. Only a subsequent non-repeated press is a local close.
+        newTab(1,true);
+        if(tabs_->count()!=before+1)return false;
+        auto *eof=currentViews().value(0);
+        if(!eof||!eof->sendInput("printf '%s%s\\n' MYTERM_EOF_ READY\n"))return false;
+        QElapsedTimer wait;wait.start();
+        while(!eof->visibleText().contains("MYTERM_EOF_READY")&&wait.elapsed()<2000){
+            QApplication::processEvents();eof->repaint();QThread::msleep(5);
+        }
+        if(eof->exited()||!eof->visibleText().contains("MYTERM_EOF_READY"))return false;
+        sendKey(eof,Qt::Key_D,Qt::ControlModifier);
+        if(tabs_->count()!=before+1)return false;
+        wait.restart();
+        while(!eof->exited()&&wait.elapsed()<2000){QApplication::processEvents();eof->repaint();QThread::msleep(5);}
+        if(!eof->exited()||tabs_->count()!=before+1)return false;
+        sendKey(eof,Qt::Key_D,Qt::ControlModifier,true);
+        if(tabs_->count()!=before+1)return false;
+        QKeyEvent eofRelease(QEvent::KeyRelease,Qt::Key_D,Qt::ControlModifier);
+        QApplication::sendEvent(eof,&eofRelease);
+        sendKey(eof,Qt::Key_D,Qt::ControlModifier);
         return tabs_->count()==before && tabs_->currentIndex()==original;
     }
 
@@ -3784,6 +3863,12 @@ int main(int argc, char **argv) {
     TestNotificationSink sink;
     // Keep the release gate focused on the changed frozen overview lifetime;
     // the ordinary self-test continues to cover the full historical suite.
+    if(parser.isSet(selfTest)&&qEnvironmentVariable("MYTERM_TEST_EXITED_PANE_ONLY")=="1"){
+        app.processEvents();
+        const bool ok=paneCount==1&&window.verifyExitedSession()&&window.verifyLastExitedSession();
+        if(ok)fprintf(stderr,"MyTerm real exited-pane EOF/Enter/Escape, selection, scroll and footer PASS\n");
+        return ok?0:1;
+    }
     if(parser.isSet(selfTest)&&qEnvironmentVariable("MYTERM_TEST_OVERVIEW_RETENTION_ONLY")=="1"){
         app.processEvents();
         return paneCount==1&&window.verifyFrozenOverview()?0:1;
@@ -3848,7 +3933,7 @@ int main(int argc, char **argv) {
         if(paneCount==1&&!window.verifyFontTransitionReuse()){fprintf(stderr,"MyTerm font handoff/eviction self-test failed\n");return 1;}
         if(paneCount==1&&!window.verifyActiveTitle()){fprintf(stderr,"MyTerm active title self-test failed\n");return 1;}
         if (!window.verifyAppMouse()) { fprintf(stderr,"MyTerm app mouse routing self-test failed\n"); return 1; }
-        if (!window.verifyExitedSession()) { fprintf(stderr,"MyTerm exited session retention/Enter close self-test failed\n"); return 1; }
+        if (!window.verifyExitedSession()) { fprintf(stderr,"MyTerm exited session retention/Enter/Escape/Ctrl+D close self-test failed\n"); return 1; }
         if (!window.verifyZoom()) { fprintf(stderr,"MyTerm pane zoom/restore self-test failed\n"); return 1; }
         auto *view = window.activeView();
         if(view)view->reportFont();

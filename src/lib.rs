@@ -869,6 +869,17 @@ pub unsafe extern "C" fn myterm_resize(session: *mut MytermSession, cols: u32, r
     let (Some(s), Some(size)) = (unsafe { session.as_ref() }, Size::new(cols, rows)) else {
         return 0;
     };
+    if s.shared.exited.load(Ordering::Acquire) && !s.shared.stop.load(Ordering::Acquire) {
+        // The child has been reaped and its worker released the terminal.
+        // Retained history is still a normal viewport, but no PTY can consume
+        // a queued resize; update the existing model directly with no new worker.
+        let mut terminal = mutex(&s.terminal);
+        if terminal.resize(size).is_err() { return 0; }
+        *mutex(&s.shared.size) = size;
+        drop(terminal);
+        s.shared.ready.signal();
+        return 1;
+    }
     s.shared.queue_resize(size) as c_int
 }
 #[unsafe(no_mangle)]
@@ -1051,14 +1062,24 @@ pub unsafe extern "C" fn myterm_set_cell_size(
         return 0;
     }
     let value = (width << 16) | height;
-    if s.shared.pixels.swap(value, Ordering::AcqRel) != value {
+    let old_pixels = s.shared.pixels.swap(value, Ordering::AcqRel);
+    if old_pixels != value {
         let size = *mutex(&s.shared.size);
         let mut q = mutex(&s.shared.commands);
-        if q.resize.is_none() {
-            q.resize = Some(size);
+        if q.closed {
+            drop(q);
+            if s.shared.exited.load(Ordering::Acquire) && !s.shared.stop.load(Ordering::Acquire) {
+                if mutex(&s.terminal).resize(size).is_err() {
+                    let _ = s.shared.pixels.compare_exchange(value, old_pixels, Ordering::AcqRel, Ordering::Acquire);
+                    return 0;
+                }
+                s.shared.ready.signal();
+            }
+        } else {
+            if q.resize.is_none() { q.resize = Some(size); }
+            drop(q);
+            s.shared.command.signal();
         }
-        drop(q);
-        s.shared.command.signal();
     }
     1
 }
