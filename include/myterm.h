@@ -80,6 +80,9 @@ typedef struct MytermNotice {
 int myterm_take_notification(MytermSession *, MytermNotice *);
 int myterm_fd(MytermSession *session); /* readable after model changes; not owned */
 void myterm_drain(MytermSession *session);
+/* Hidden views may park visual-only wakeups. PTY/model, exit, title,
+   clipboard and notices continue; resubscribing publishes a catch-up edge. */
+void myterm_set_render_interest(MytermSession *session, bool interested);
 /* Returns 1 when accepted, 0 if bounded queue full/stopped. */
 int myterm_input(MytermSession *, const uint8_t *bytes, size_t len);
 int myterm_resize(MytermSession *, uint32_t cols, uint32_t rows);

@@ -383,6 +383,7 @@ public:
             return;
         }
 
+        myterm_set_render_interest(session_.get(),false);
         myterm_pane_clipboard_primary(session_.get(),QApplication::clipboard()->supportsSelection());
         const int fd = myterm_fd(session_.get());
         if (fd >= 0) {
@@ -428,7 +429,7 @@ public:
         if(notifier_)notifier_->setEnabled(false);
         // Do not acquire the terminal mutex or wait for the PTY child on
         // logical retirement. The worker owns its backend and cleanup.
-        if(session_)myterm_stop(session_.get());
+        if(session_){myterm_set_render_interest(session_.get(),false);myterm_stop(session_.get());}
         snapshotDirty_=false;
         graphemes_.reset();livePreview_=false;
         std::vector<MytermCell>().swap(cells_);fontSet_.reset();
@@ -490,6 +491,7 @@ public:
     bool visualSuspended()const{return visualSuspended_;}
     void setLivePreview(bool live){
         if(livePreview_==live)return;livePreview_=live;
+        if(session_)myterm_set_render_interest(session_.get(),!retired_&&!visualSuspended_&&(isVisible()||live));
         if(!live&&session_&&!isVisible())myterm_release_render_cache(session_.get());
     }
     size_t visualCells()const{return cells_.size();}
@@ -497,6 +499,7 @@ public:
     void setVisualSuspended(bool suspended){
         if(visualSuspended_==suspended||retired_)return;
         visualSuspended_=suspended;
+        if(session_)myterm_set_render_interest(session_.get(),!suspended&&(isVisible()||livePreview_));
         if(suspended){
             finishMouseGesture();selectionScrollTimer_.stop();hideScrollThumb();
             // Keep logical selection and PTY state. Only release GUI data.
@@ -1754,6 +1757,7 @@ protected:
     void hideEvent(QHideEvent *event) override {
         finishMouseGesture();
         hideScrollThumb();QWidget::hideEvent(event);
+        if(session_)myterm_set_render_interest(session_.get(),!retired_&&!visualSuspended_&&livePreview_);
         // Hidden tabs retain only the Rust model, not a duplicate visual grid.
         std::vector<MytermCell>().swap(cells_);
         graphemes_.reset();
@@ -1767,6 +1771,7 @@ protected:
     void showEvent(QShowEvent *event) override {
         QWidget::showEvent(event);
         if(retired_||visualSuspended_)return;
+        if(session_)myterm_set_render_interest(session_.get(),true);
         updateMetrics();
         resizeModel();
         refresh();

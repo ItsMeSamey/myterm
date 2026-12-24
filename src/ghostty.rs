@@ -161,7 +161,7 @@ unsafe extern "C" fn render_hold(_: GhosttyTerminal, userdata: *mut c_void, held
     let s = unsafe { &*userdata.cast::<Shared>() };
     *mutex(&s.hold) = held.then(|| Instant::now() + HOLD_TIMEOUT);
     if !held {
-        s.ready.signal();
+        s.signal_render();
     }
 }
 // Copy borrowed notification text synchronously; strip controls and bound
@@ -580,7 +580,7 @@ impl Backend {
             };
             let _ = set(self.term, GHOSTTY_TERMINAL_OPT_MODE, &mode);
             self.dirty();
-            self.shared.ready.signal();
+            self.shared.signal_render();
         }
     }
     /// DEC alternate-scroll mode (1007) converts vertical wheel movement
@@ -1462,7 +1462,7 @@ impl Backend {
                 .checked_add(Duration::from_millis(next_ms.saturating_sub(now_ms).max(1)));
             self.dirty();
             if notify {
-                self.shared.ready.signal();
+                self.shared.signal_render();
             } else {
                 self.shared.command.signal();
             }

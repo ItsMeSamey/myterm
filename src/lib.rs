@@ -216,6 +216,7 @@ struct TitleMailbox{value:String,changed:bool}
 struct Shared {
     command: Wake,
     ready: Wake,
+    render_interest: AtomicBool,
     commands: Mutex<Commands>,
     size: Mutex<Size>,
     hold: Mutex<Option<Instant>>,
@@ -233,6 +234,7 @@ impl Shared {
         Ok(Self {
             command: Wake::new()?,
             ready: Wake::new()?,
+            render_interest: AtomicBool::new(true),
             commands: Mutex::new(Commands::default()),
             size: Mutex::new(size),
             hold: Mutex::new(None),
@@ -245,6 +247,18 @@ impl Shared {
             exited: AtomicBool::new(false),
             exit_code: AtomicU32::new(UNKNOWN_EXIT),
         })
+    }
+    // Ordinary visual updates are distinct from protocol mailboxes and
+    // child-exit readiness. Those always signal `ready` directly.
+    fn signal_render(&self) {
+        if self.render_interest.load(Ordering::Acquire) { self.ready.signal(); }
+    }
+    fn set_render_interest(&self, interested: bool) {
+        // Subscribe before publishing a catch-up edge. A concurrent write
+        // which observed the old false state is represented by this edge;
+        // any future write observes true and publishes its own readiness.
+        let was_interested = self.render_interest.swap(interested, Ordering::AcqRel);
+        if interested && !was_interested { self.ready.signal(); }
     }
     fn cell_pixels(&self) -> (u32, u32) {
         let p = self.pixels.load(Ordering::Acquire);
@@ -508,7 +522,7 @@ fn worker(
                     libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws);
                 }
                 size = next;
-                shared.ready.signal();
+                shared.signal_render();
             } else {
                 *mutex(&shared.size) = size;
             }
@@ -579,7 +593,7 @@ fn worker(
                 }
             }
             if changed {
-                shared.ready.signal();
+                shared.signal_render();
             }
             if eof {
                 result = child.try_wait().ok().flatten();
@@ -931,6 +945,12 @@ pub unsafe extern "C" fn myterm_fd(session: *mut MytermSession) -> c_int {
 pub unsafe extern "C" fn myterm_drain(session: *mut MytermSession) {
     if let Some(s) = unsafe { session.as_ref() } {
         s.shared.ready.drain();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_set_render_interest(session: *mut MytermSession, interested: bool) {
+    if let Some(s) = unsafe { session.as_ref() } {
+        s.shared.set_render_interest(interested);
     }
 }
 #[unsafe(no_mangle)]
@@ -1366,6 +1386,37 @@ mod exited_history_tests {
             term.snapshot(cells.as_mut_ptr(), cells.len(), &mut meta)
         }, cells.len());
         (cells, meta)
+    }
+
+    #[test]
+    fn parked_render_interest_preserves_independent_mailbox_and_exit_edges() {
+        let size = Size::new(80,24).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut term = ghostty::Backend::new(size,100,shared.clone()).unwrap();
+        let ready = || {
+            let mut fd=libc::pollfd{fd:shared.ready.fd(),events:libc::POLLIN,revents:0};
+            assert!(unsafe { libc::poll(&mut fd,1,0) }>=0);
+            fd.revents & libc::POLLIN != 0
+        };
+        shared.ready.drain();shared.set_render_interest(false);
+        assert!(term.write(b"parked output\r\n"));shared.signal_render();assert!(!ready());
+        term.write(b"\x1b]2;private test title\x07");assert!(ready());shared.ready.drain();
+        assert!(mutex(&shared.title).changed);
+        term.write(b"\x07");assert!(ready());shared.ready.drain();
+        assert!(!mutex(&shared.notices).pending.is_empty());
+        term.write(b"\x1b]777;notify;Fixture;Complete\x07");assert!(ready());shared.ready.drain();
+        assert!(mutex(&shared.notices).pending.iter().any(|n| n.kind==1&&n.title=="Fixture"&&n.body=="Complete"));
+        term.write(b"\x1b]52;c;dGVzdA==\x07");assert!(ready());shared.ready.drain();
+        assert!(mutex(&shared.clipboard)[0].is_some());
+        shared.signal_render();assert!(!ready());
+        shared.set_render_interest(true);assert!(ready());shared.ready.drain();
+        shared.set_render_interest(true);assert!(!ready());
+        shared.signal_render();assert!(ready());shared.ready.drain();
+        let mut cells=vec![MytermCell::default();80*24];let mut meta=MytermSnapshot::default();
+        assert_eq!(unsafe {term.snapshot(cells.as_mut_ptr(),cells.len(),&mut meta)},cells.len());
+        let text: String=cells.iter().filter_map(|cell| char::from_u32(cell.ch)).collect();
+        assert!(text.contains("parked output"));
+        shared.set_render_interest(false);publish_exit(&shared,None);assert!(ready());
     }
 
     #[test]
