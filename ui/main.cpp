@@ -321,6 +321,7 @@ public:
     uint32_t exitCode() const { return meta_.exit_code; }
     void setExitCallback(std::function<void()> cb) {exitCallback_=std::move(cb);}
     const FontSet *fontIdentity() const {return fontSet_.get();}
+    std::shared_ptr<const FontSet> fontLease() const {return fontSet_;}
     void reportFont() const {if(fontSet_)fprintf(stderr,"MyTerm font %s %dpt, grid %dx%d, DPI %d\n",QFontInfo(fontSet_->normal).family().toUtf8().constData(),fontSize_,cellWidth_,cellHeight_,logicalDpiY());}
     void setPaneId(uint32_t id){paneId_=id;}
     uint32_t paneId() const{return paneId_;}
@@ -3032,6 +3033,52 @@ public:
         }
         return activeView()==replacement&&sink.correct;
     }
+    bool verifyFontTransitionReuse(){
+        auto *first=activeView();if(!first||!first->fontIdentity()||visualSuspended_)return false;
+        const int before=tabs_->count(),original=tabs_->currentIndex(),points=first->previewFontSize();
+        std::weak_ptr<const FontSet> originalFont=first->fontLease();
+        newTab(1,true);auto *second=activeView();
+        if(!second||second==first||tabs_->count()!=before+1||first->fontIdentity()!=nullptr||
+           !second->fontIdentity()||originalFont.lock().get()!=second->fontIdentity())return false;
+        // Weak oracle does not pin the resource: only production handoff can
+        // preserve this exact object through the hide/show sequence.
+        for(int i=0;i<8;++i){
+            switchGroup(-1);
+            if(activeView()!=first||second->fontIdentity()!=nullptr||!first->fontIdentity()||
+               originalFont.lock().get()!=first->fontIdentity())return false;
+            switchGroup(1);
+            if(activeView()!=second||first->fontIdentity()!=nullptr||!second->fontIdentity()||
+               originalFont.lock().get()!=second->fontIdentity())return false;
+        }
+        const int changed=points==30?29:points+1;
+        dispatchUi(MYTERM_UI_FONT_PANE,second->paneId(),changed-points);
+        if(!second->fontIdentity()||second->fontIdentity()->normal.pointSize()!=changed||!originalFont.expired())return false;
+        std::weak_ptr<const FontSet> changedFont=second->fontLease();
+        switchGroup(-1);
+        if(activeView()!=first||!first->fontIdentity()||first->fontIdentity()->normal.pointSize()!=points||
+           !changedFont.expired()||second->fontIdentity()!=nullptr)return false;
+        // Different device metrics must not alias a live cached font. Use a
+        // synthetic paint device so the self-test never changes desktop scale.
+        {
+            QImage scaled(1,1,QImage::Format_RGB32);
+            scaled.setDotsPerMeterX(qRound(first->logicalDpiX()*2/0.0254));
+            scaled.setDotsPerMeterY(qRound(first->logicalDpiY()*2/0.0254));
+            scaled.setDevicePixelRatio(first->devicePixelRatioF()*2);
+            auto font=sharedFonts(points,&scaled);
+            if(!font||font.get()==first->fontIdentity())return false;
+        }
+        pruneFontSets();
+        switchGroup(1);if(activeView()!=second)return false;
+        closeTab(tabs_->currentIndex());
+        if(activeView()!=first||!first->fontIdentity()||tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
+        std::weak_ptr<const FontSet> lastFont=first->fontLease();
+        setVisualSuspended(true);
+        if(first->fontIdentity()!=nullptr||!lastFont.expired())return false;
+        setVisualSuspended(false);
+        if(!first->fontIdentity()||first->fontIdentity()->normal.pointSize()!=points)return false;
+        fprintf(stderr,"MyTerm same-font tab handoff identity, different point/DPI keys, suspended eviction PASS\n");
+        return true;
+    }
     bool verifyActiveTitle(){
         const auto before=tabs_->count();newTab(1,true);auto *first=activeView();if(!first)return false;
         const auto wait=[&](auto condition){QElapsedTimer t;t.start();while(t.elapsed()<1500){QCoreApplication::processEvents();if(condition())return true;QThread::msleep(5);}return false;};
@@ -3317,11 +3364,20 @@ private:
     }
     void dispatchUi(uint32_t event,uint32_t id=0,int32_t arg=0){
         Q_ASSERT(!projecting_);if(projecting_)return;
+        // The stack hides the old page before showing the new one. Keep only
+        // the active font configuration alive during that synchronous handoff
+        // so the same font/DPI can be reused instead of recalculating hundreds
+        // of glyph metrics at every Ctrl+Tab. No hidden pane owns a FontSet.
+        auto *before=activeView();
+        auto previousFont=before?before->fontLease():std::shared_ptr<const FontSet>{};
         const MytermUiAction *actions=nullptr;
         const size_t count=myterm_ui_event(model_.get(),event,id,arg,&actions);
         projecting_=true;
         for(size_t i=0;i<count;++i)project(actions[i]);
         myterm_ui_finish_event(model_.get());projecting_=false;
+        // If the newly visible configuration differs (or nothing is visible),
+        // do not let a dead weak-cache key survive this handoff.
+        if(previousFont&&previousFont.use_count()==1){previousFont.reset();pruneFontSets();}
     }
     void project(const MytermUiAction &a){
         // Widget topology is only the rendering projection of the validated
@@ -3592,6 +3648,7 @@ int main(int argc, char **argv) {
         if(paneCount==1&&(!window.verifyFrozenOverview()||!window.verifyHiddenVisualResume()||!window.verifyMenuIcons())){
             fprintf(stderr,"MyTerm frozen overview/hidden resume/native menu self-test failed\n");return 1;
         }
+        if(paneCount==1&&!window.verifyFontTransitionReuse()){fprintf(stderr,"MyTerm font handoff/eviction self-test failed\n");return 1;}
         if(paneCount==1&&!window.verifyActiveTitle()){fprintf(stderr,"MyTerm active title self-test failed\n");return 1;}
         if (!window.verifyAppMouse()) { fprintf(stderr,"MyTerm app mouse routing self-test failed\n"); return 1; }
         if (!window.verifyExitedSession()) { fprintf(stderr,"MyTerm exited session retention/Enter close self-test failed\n"); return 1; }
