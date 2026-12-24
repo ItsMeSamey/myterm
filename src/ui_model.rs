@@ -826,8 +826,12 @@ pub unsafe extern "C" fn myterm_ui_overview_entries(
 // Fixed preview geometry. Groups share a row when they fit, and wrap as
 // a block otherwise. Geometry is in scroll-content coordinates, independent
 // of count; preview pixels preserve the window aspect ratio.
-fn grouped_cards(entries: &[MytermUiEntry], width:i32, height:i32,
+fn grouped_cards(entries: &[MytermUiEntry], width:i32, height:i32, header:i32,
                  panes:&mut [MytermUiRect], groups:&mut [MytermUiRect])->i32 {
+    // Qt provides the measured section-label extent. Bound it independently
+    // of viewport shape so large system fonts cannot clip group titles or
+    // overflow the scroll-content coordinate arithmetic.
+    let header=header.clamp(1,4096);
     if panes.len() < entries.len() { return 4; }
     let w=width.max(0);
     if w<4||height<=0{panes.fill(MytermUiRect::default());groups.fill(MytermUiRect::default());return 4;}
@@ -835,35 +839,35 @@ fn grouped_cards(entries: &[MytermUiEntry], width:i32, height:i32,
     let cols=if w>=800 {5} else {4};
     let step=(w/cols).max(1);
     let card_w=(step-if step>=12{3}else{0}).max(1);
-    let ph=((i64::from((card_w-2).max(1))*i64::from(height.max(1)))/i64::from(w.max(1))).clamp(1,i64::from(i32::MAX-30)) as i32;
+    let ph=((i64::from((card_w-2).max(1))*i64::from(height.max(1)))/i64::from(w.max(1))).clamp(1,i64::from(i32::MAX-header-10)) as i32;
     let ch=ph+2;
     let mut y=0i64; let mut col=0i32; let mut i=0;
-    let clamp=|v:i64| v.min(i64::from(i32::MAX-ch-22)).max(0) as i32;
+    let clamp=|v:i64| v.min(i64::from(i32::MAX-ch-header)).max(0) as i32;
     while i<entries.len() {
         let g=entries[i].group as usize;
         if g>=groups.len() { break; }
         let n=entries[i..].partition_point(|e| e.group as usize==g);
         if n==0 { break; }
         let ncols=n.min(cols as usize) as i32;
-        if col+ncols>cols { y+=i64::from(ch)+22+8; col=0; }
+        if col+ncols>cols { y+=i64::from(ch)+i64::from(header)+8; col=0; }
         let rows=n.div_ceil(cols as usize);
-        groups[g]=MytermUiRect{x:col*step,y:clamp(y),w:ncols*step,h:(i64::from(ch)*rows as i64+22).min(i64::from(i32::MAX-clamp(y))) as i32};
+        groups[g]=MytermUiRect{x:col*step,y:clamp(y),w:ncols*step,h:(i64::from(ch)*rows as i64+i64::from(header)).min(i64::from(i32::MAX-clamp(y))) as i32};
         for (j,p) in panes[i..i+n].iter_mut().enumerate() {
-            *p=MytermUiRect{x:(col+(j%cols as usize) as i32)*step,y:clamp(y+22+i64::from(ch)*(j/cols as usize) as i64),w:card_w,h:ch};
+            *p=MytermUiRect{x:(col+(j%cols as usize) as i32)*step,y:clamp(y+i64::from(header)+i64::from(ch)*(j/cols as usize) as i64),w:card_w,h:ch};
         }
         i+=n;
-        if rows>1 { y+=i64::from(ch)*rows as i64+22+8;col=0; }
+        if rows>1 { y+=i64::from(ch)*rows as i64+i64::from(header)+8;col=0; }
         else {col+=ncols;}
     }
     cols
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_ui_group_cards(entries:*const MytermUiEntry,count:usize,
-    width:i32,height:i32,panes:*mut MytermUiRect,groups:*mut MytermUiRect,capacity:usize)->i32{
+    width:i32,height:i32,header:i32,panes:*mut MytermUiRect,groups:*mut MytermUiRect,capacity:usize)->i32{
     if entries.is_null()||panes.is_null()||groups.is_null(){return 4;}
     let input=unsafe{std::slice::from_raw_parts(entries,count)};
     if input.last().is_some_and(|e| e.group as usize>=capacity){return 4;}
-    grouped_cards(input,width,height,
+    grouped_cards(input,width,height,header,
         unsafe{std::slice::from_raw_parts_mut(panes,count)},
         unsafe{std::slice::from_raw_parts_mut(groups,capacity)})
 }
@@ -1095,10 +1099,28 @@ mod tests {
         let entries:Vec<_>=(0..64).map(|i|MytermUiEntry{pane:i+1,group:i/17,pane_index:i%17,font:12}).collect();
         let mut panes=vec![MytermUiRect::default();entries.len()];let mut groups=vec![MytermUiRect::default();4];
         for (w,h) in [(0,0),(1,1),(3,500),(5,50),(20,5),(160,100),(100,1600),(8192,100),(100,8192),(3840,2160)]{
-            grouped_cards(&entries,w,h,&mut panes,&mut groups);
+            grouped_cards(&entries,w,h,22,&mut panes,&mut groups);
             for (i,p) in panes.iter().enumerate(){
                 assert!(p.x>=0&&p.y>=0&&p.w>=0&&p.h>=0&&p.x+p.w<=w);
                 if w>=4&&h>0{assert!(p.w>0&&p.h>0);for b in &panes[..i]{assert!(p.x+p.w<=b.x||b.x+b.w<=p.x||p.y+p.h<=b.y||b.y+b.h<=p.y);}}
+            }
+        }
+    }
+    #[test]
+    fn overview_header_scales_without_changing_cards_or_overlapping_rows() {
+        let entries:Vec<_>=(0..23).map(|i|MytermUiEntry{pane:i+1,group:i/7,pane_index:i%7,font:12}).collect();
+        let mut panes=vec![MytermUiRect::default();entries.len()];let mut groups=vec![MytermUiRect::default();4];
+        for (w,h) in [(160,24),(240,60),(997,617)]{
+            grouped_cards(&entries,w,h,22,&mut panes,&mut groups);
+            let card=(panes[0].w,panes[0].h);
+            for header in [32,64,128,4096]{
+                grouped_cards(&entries,w,h,header,&mut panes,&mut groups);
+                for (i,p) in panes.iter().enumerate(){
+                    let group=groups[entries[i].group as usize];
+                    assert_eq!((p.w,p.h),card);
+                    assert!(p.x>=group.x&&p.x+p.w<=group.x+group.w&&p.y>=group.y+header&&p.y+p.h<=group.y+group.h);
+                    for b in &panes[..i]{assert!(p.x+p.w<=b.x||b.x+b.w<=p.x||p.y+p.h<=b.y||b.y+b.h<=p.y);}
+                }
             }
         }
     }
@@ -1111,7 +1133,7 @@ mod tests {
             }}
             let mut panes=vec![MytermUiRect::default();entries.len()];let mut groups=panes.clone();
             for (w,h) in [(997,617),(160,100),(1536,864)]{
-                grouped_cards(&entries,w,h,&mut panes,&mut groups);
+                grouped_cards(&entries,w,h,22,&mut panes,&mut groups);
                 for (i,p) in panes.iter().enumerate(){
                     assert_eq!((p.w,p.h),(panes[0].w,panes[0].h));
                     assert!(((p.h-2) as i64*w as i64-(p.w-2) as i64*h as i64).abs()<w as i64);

@@ -136,12 +136,13 @@ public:
         // Same flat, square, palette-driven controls as MyVow. Scope this
         // treatment to the popup, retaining native QMenu action/shortcut and
         // keyboard navigation instead of painting a second menu implementation.
+        const int iconGutter=std::max(24,style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,this)+8);
         setStyleSheet(QStringLiteral(
             "QMenu{background:palette(window);border:1px solid palette(mid);border-radius:0;padding:0;}"
-            "QMenu::item{border:0;border-radius:0;padding:4px 14px 4px 24px;background:transparent;}"
+            "QMenu::item{border:0;border-radius:0;padding:4px 14px 4px %1px;background:transparent;}"
             "QMenu::item:selected:enabled{background:palette(highlight);color:palette(highlighted-text);}"
             "QMenu::icon{padding-left:4px;}"
-            "QMenu::separator{height:1px;background:palette(mid);margin:3px 8px;}"));
+            "QMenu::separator{height:1px;background:palette(mid);margin:3px 8px;}").arg(iconGutter));
     }
 protected:
     bool event(QEvent *event)override{
@@ -2438,7 +2439,7 @@ public:
     const QList<Entry> &entries()const{return entries_;}
     int selected()const{return selected_;}
     int renderedTiles()const{return renderedTiles_;}
-    QRect cardRect(int i)const{return cards_.value(i).translated(0,toolbar-scroll_->value());}
+    QRect cardRect(int i)const{return cards_.value(i).translated(0,toolbarHeight_-scroll_->value());}
     int visibleTiles()const{auto [a,b]=visibleRange();int count=0;for(int i=a;i<b;++i)if(viewport().intersects(previewRect(i)))++count;return count;}
     QRect closeRect(int i)const{
         const auto card=cardRect(i);
@@ -2449,19 +2450,19 @@ public:
         return QRect(card.right()-extent+1,card.top(),extent,extent).intersected(card);
     }
     QRect addRect()const{
-        const int extent=std::min(width(),std::max(96,fontMetrics().horizontalAdvance(QStringLiteral("+  New tab"))+16));
-        return QRect(width()-extent,0,extent,std::min(toolbar,height()));
+        const int extent=std::min(width(),addWidth_);
+        return QRect(width()-extent,0,extent,std::min(toolbarHeight_,height()));
     }
-    QRect toolbarTitleRect()const{return QRect(0,0,addRect().left(),std::min(toolbar,height()));}
+    QRect toolbarTitleRect()const{return QRect(0,0,addRect().left(),std::min(toolbarHeight_,height()));}
     QRect groupTitleRect(int g)const{
         if(g<0||g>=groupCards_.size()||size_t(g)>=groupFirst_.size())return {};
-        const auto group=groupCards_[g].translated(0,toolbar-scroll_->value());
+        const auto group=groupCards_[g].translated(0,toolbarHeight_-scroll_->value());
         // Match the actual card edge instead of painting a continuous strip
         // across the gaps between neighboring one-pane groups.
         const int first=groupFirst_[size_t(g)];
         const int step=viewport().width()/std::max(1,columns_);
         const int gap=std::max(0,step-cards_.value(first).width());
-        return QRect(group.x(),group.y(),std::max(0,group.width()-gap),std::min(header,group.height()));
+        return QRect(group.x(),group.y(),std::max(0,group.width()-gap),std::min(headerHeight_,group.height()));
     }
     bool verifyZeroPadding()const{
         if(cards_.isEmpty()||groupCards_.isEmpty()||scroll_->width()!=scrollWidth()||
@@ -2471,17 +2472,33 @@ public:
         for(int i=0;i<entries_.size();++i){
             const auto card=cards_[i],box=groupCards_[entries_[i].group];
             if(card.size()!=size||!box.contains(card)||occupied.intersects(card))return false;
-            if(card.top()<box.top()+header||previewRect(i)!=cardRect(i).adjusted(1,1,-1,-1))return false;
+            if(card.top()<box.top()+headerHeight_||previewRect(i)!=cardRect(i).adjusted(1,1,-1,-1))return false;
             if(entries_[i].pane==0&&groupTitleRect(entries_[i].group).left()!=cardRect(i).left())return false;
             occupied+=card;
         }
         return size.width()<width()/3 && size.height()<height()/2;
     }
     void ensureVisible(int i){
-        if(i<0||i>=cards_.size())return;
-        const auto r=cards_[i];
-        if(r.top()<scroll_->value())scroll_->setValue(std::max(0,r.top()-header));
-        else if(r.bottom()>=scroll_->value()+viewportHeight())scroll_->setValue(r.bottom()-viewportHeight()+1);
+        const int page=viewportHeight();
+        if(i<0||i>=cards_.size()||page<=0)return;
+        const auto r=cards_[i];if(r.isEmpty())return;
+        // If a scaled heading and tile cannot both fit, prioritize the tile.
+        // Keeping an entire preceding heading used to scroll the selected
+        // card completely out of view at short window heights.
+        if(r.height()>=page)scroll_->setValue(r.top());
+        else if(r.top()<scroll_->value())
+            scroll_->setValue(std::max(0,r.top()-std::min(headerHeight_,page-r.height())));
+        else if(r.bottom()>=qint64(scroll_->value())+page)
+            scroll_->setValue(r.bottom()-page+1);
+    }
+    bool verifyAdaptiveChrome()const{
+        if(headerHeight_>std::max(1,viewportHeight())||toolbarHeight_>height()/2||
+            viewportHeight()!=height()-toolbarHeight_||
+            scroll_->isVisible()!=(scroll_->maximum()>0&&viewportHeight()>0&&scrollWidth()>0)||
+            addRect().height()!=toolbarHeight_)return false;
+        if(headerHeight_>=8&&QFontMetrics(groupFont_,this).height()>headerHeight_)return false;
+        if(selected_>=0&&selected_<cards_.size()&&viewportHeight()>0&&!viewport().intersects(cardRect(selected_)))return false;
+        return true;
     }
     bool isFrozen(int i)const{
         const auto e=entries_.value(i);if(!e.view)return false;
@@ -2557,7 +2574,7 @@ protected:
         const int delta=event->pixelDelta().y()?event->pixelDelta().y():event->angleDelta().y()/2;
         scroll_->setValue(int(std::clamp<int64_t>(int64_t(scroll_->value())-delta,0,scroll_->maximum())));event->accept();
     }
-    void resizeEvent(QResizeEvent*)override{std::fill(previewDirty_.begin(),previewDirty_.end(),false);layoutCards();}
+    void resizeEvent(QResizeEvent*)override{std::fill(previewDirty_.begin(),previewDirty_.end(),false);layoutCards();ensureVisible(selected_);}
     bool event(QEvent *event)override{
 #if QT_VERSION >= QT_VERSION_CHECK(6,6,0)
         if(event->type()==QEvent::DevicePixelRatioChange){fonts_.clear();update();}
@@ -2569,13 +2586,13 @@ protected:
         QPainter painter(this);auto pal=palette();
         pal.setCurrentColorGroup(!isEnabled()?QPalette::Disabled:isActiveWindow()?QPalette::Active:QPalette::Inactive);
         painter.fillRect(event->rect(),pal.window());
-        painter.fillRect(event->rect().intersected(QRect(0,0,width(),std::min(toolbar,height()))),chromeSurface(pal));
+        painter.fillRect(event->rect().intersected(QRect(0,0,width(),std::min(toolbarHeight_,height()))),chromeSurface(pal));
         painter.setRenderHint(QPainter::Antialiasing,false);renderedTiles_=0;
         const QFont normal=QApplication::font();
         QFont section=normal;section.setWeight(QFont::DemiBold);
         painter.setFont(section);
         const QRect toolbarTitle=toolbarTitleRect().adjusted(8,0,-4,0);
-        if(event->region().intersects(toolbarTitle)&&toolbarTitle.width()>0){
+        if(event->region().intersects(toolbarTitle)&&toolbarTitle.width()>0&&toolbarTitle.height()>=painter.fontMetrics().height()){
             painter.setPen(pal.windowText().color());
             painter.drawText(toolbarTitle,Qt::AlignVCenter|Qt::AlignLeft,
                 painter.fontMetrics().elidedText(QStringLiteral("Panes"),Qt::ElideRight,toolbarTitle.width()));
@@ -2585,21 +2602,32 @@ protected:
             painter.fillRect(addRect(),addHovered_?pal.highlight():QBrush(chromeSurface(pal)));
             painter.setPen(addHovered_?pal.highlightedText().color():pal.buttonText().color());
             const auto label=QStringLiteral("+  New tab");
-            painter.drawText(addRect(),Qt::AlignCenter,
-                painter.fontMetrics().horizontalAdvance(label)+8<=addRect().width()?label:QStringLiteral("+"));
+            const QRect add=addRect();
+            if(add.height()>=painter.fontMetrics().height()&&painter.fontMetrics().horizontalAdvance(label)+8<=add.width())
+                painter.drawText(add,Qt::AlignCenter,label);
+            else if(!add.isEmpty()){
+                // On a genuinely tiny window, retain an unclipped plus hit
+                // target rather than forcing a giant label into the canvas.
+                const QPoint c=add.center();
+                const int extent=std::max(0,std::min(add.width(),add.height())/3);
+                painter.drawLine(c-QPoint(extent,0),c+QPoint(extent,0));
+                painter.drawLine(c-QPoint(0,extent),c+QPoint(0,extent));
+            }
         }
         const QRegion visibleDamage=event->region().intersected(viewport());if(visibleDamage.isEmpty())return;
         painter.setClipRegion(visibleDamage,Qt::IntersectClip);
         const int offset=scroll_->value();
         const auto start=std::lower_bound(groupCards_.cbegin(),groupCards_.cend(),offset,[](const QRect&r,int y){return r.bottom()<y;});
-        for(int g=int(start-groupCards_.cbegin());g<groupCards_.size()&&groupCards_[g].top()<offset+viewportHeight();++g){
+        for(int g=int(start-groupCards_.cbegin());g<groupCards_.size()&&groupCards_[g].top()<qint64(offset)+viewportHeight();++g){
             const QRect title=groupTitleRect(g);
             if(!visibleDamage.intersects(title))continue;
             painter.fillRect(title,chromeSurface(pal));
             const auto it=entries_.cbegin()+groupFirst_[size_t(g)];
-            painter.setPen(pal.windowText().color());painter.setFont(section);
-            painter.drawText(title.adjusted(6,0,-6,0),Qt::AlignVCenter|Qt::AlignLeft,
-                painter.fontMetrics().elidedText(it->title,Qt::ElideRight,std::max(0,title.width()-12)));
+            painter.setPen(pal.windowText().color());painter.setFont(groupFont_);
+            const auto labelRect=title.adjusted(6,0,-6,0);
+            if(labelRect.width()>0&&labelRect.height()>=painter.fontMetrics().height())
+                painter.drawText(labelRect,Qt::AlignVCenter|Qt::AlignLeft,
+                painter.fontMetrics().elidedText(it->title,Qt::ElideRight,labelRect.width()));
         }
         painter.setFont(normal);
         const auto [first,last]=visibleRange();size_t peakScratch=0;
@@ -2704,13 +2732,13 @@ private:
     QRect previewRect(int i)const{return cardRect(i).adjusted(1,1,-1,-1);}
     QRegion borderRegion(int i)const{return QRegion(cardRect(i)).subtracted(previewRect(i))+closeRect(i);}
     void setSelected(int index){if(index==selected_)return;QRegion r=borderRegion(selected_);selected_=index;ensureVisible(index);r+=borderRegion(selected_);damage(r);}
-    int viewportHeight()const{return std::max(0,height()-toolbar);}
-    QRect viewport()const{return QRect(0,toolbar,std::max(0,width()-scrollWidth()),viewportHeight());}
+    int viewportHeight()const{return std::max(0,height()-toolbarHeight_);}
+    QRect viewport()const{return QRect(0,toolbarHeight_,std::max(0,width()-scrollWidth()),viewportHeight());}
     int scrollWidth()const{return std::min(OverviewScrollStyle::extent(),std::max(0,width()/6));}
     std::pair<int,int> visibleRange()const{
-        const int y=scroll_->value(),end=y+viewportHeight();
+        const int y=scroll_->value();const qint64 end=qint64(y)+viewportHeight();
         auto first=std::lower_bound(cards_.cbegin(),cards_.cend(),y,[](const QRect&r,int y){return r.bottom()<y;});
-        auto last=std::lower_bound(first,cards_.cend(),end,[](const QRect&r,int y){return r.top()<y;});
+        auto last=std::lower_bound(first,cards_.cend(),end,[](const QRect&r,qint64 y){return r.top()<y;});
         return {int(first-cards_.cbegin()),int(last-cards_.cbegin())};
     }
     int indexAt(const QPoint &p)const{
@@ -2730,19 +2758,36 @@ private:
         liveVisible_=std::move(next);
     }
     void layoutCards(){
+        // Only recompute chrome measurements on actual layout/font changes,
+        // never during paint, mouse motion or scrolling.
+        const QFont normal=QApplication::font();groupFont_=normal;groupFont_.setWeight(QFont::DemiBold);
+        const QFontMetrics normalMetrics(normal,this),sectionMetrics(groupFont_,this);
+        toolbarHeight_=std::min(std::max(28,std::clamp(normalMetrics.height(),1,4096)+8),std::max(0,height()/2));
+        headerHeight_=std::min(std::clamp(sectionMetrics.height(),18,4092)+4,std::max(1,viewportHeight()));
+        if(sectionMetrics.height()>headerHeight_){
+            // A viewport shorter than one line of the system UI font cannot
+            // display it at full scale. Fit only this heading, preserving the
+            // real terminal font and tile aspect, and never clip its glyphs.
+            const int desired=std::max(1,headerHeight_-2);
+            int px=int(std::clamp(qint64(std::max(1,QFontInfo(groupFont_).pixelSize()))*desired/std::max(1,sectionMetrics.height()),qint64(1),qint64(desired)));
+            groupFont_.setPixelSize(px);
+            while(px>1&&QFontMetrics(groupFont_,this).height()>desired)groupFont_.setPixelSize(--px);
+        }
+        addWidth_=int(std::clamp(qint64(normalMetrics.horizontalAdvance(QStringLiteral("+  New tab")))+16,qint64(96),qint64(std::numeric_limits<int>::max())));
         cards_.clear();groupCards_.clear();const auto count=size_t(entries_.size());size_t groupCount=0;
         modelGeometry_.resize(count);cardGeometry_.resize(count);
         groupFirst_.clear();
         for(size_t i=0;i<count;++i){const auto &e=entries_[qsizetype(i)];modelGeometry_[i]={e.view?e.view->paneId():0,uint32_t(e.group),uint32_t(e.pane),0};groupCount=std::max(groupCount,size_t(e.group+1));if(e.pane==0)groupFirst_.push_back(int(i));}
         groupGeometry_.resize(groupCount);
-        columns_=myterm_ui_group_cards(modelGeometry_.data(),count,viewport().width(),int(int64_t(height())*viewport().width()/std::max(1,width())),cardGeometry_.data(),groupGeometry_.data(),groupCount);
+        columns_=myterm_ui_group_cards(modelGeometry_.data(),count,viewport().width(),int(int64_t(height())*viewport().width()/std::max(1,width())),headerHeight_,cardGeometry_.data(),groupGeometry_.data(),groupCount);
         cards_.reserve(qsizetype(count));groupCards_.reserve(qsizetype(groupCount));
         int bottom=0;
         for(size_t i=0;i<count;++i){const auto &r=cardGeometry_[i];cards_.append(QRect(r.x,r.y,r.w,r.h));bottom=std::max(bottom,r.y+r.h);}
         for(size_t i=0;i<groupCount;++i){const auto &r=groupGeometry_[i];groupCards_.append(QRect(r.x,r.y,r.w,r.h));}
         trimVector(modelGeometry_);trimVector(cardGeometry_);trimVector(groupGeometry_);trimVector(groupFirst_);trimList(cards_);trimList(groupCards_);
-        scroll_->setGeometry(width()-scrollWidth(),toolbar,scrollWidth(),viewportHeight());
-        scroll_->setPageStep(viewportHeight());scroll_->setRange(0,std::max(0,bottom-viewportHeight()));scroll_->setVisible(scroll_->maximum()>0);
+        scroll_->setGeometry(width()-scrollWidth(),toolbarHeight_,scrollWidth(),viewportHeight());
+        scroll_->setPageStep(viewportHeight());scroll_->setRange(0,std::max(0,bottom-viewportHeight()));
+        scroll_->setVisible(scroll_->maximum()>0&&viewportHeight()>0&&scrollWidth()>0);
         updateLive();
     }
     std::vector<MytermUiEntry> modelGeometry_;
@@ -2754,7 +2799,9 @@ private:
     QScrollBar *scroll_;
     QList<Entry> entries_;QList<QRect> cards_,groupCards_;std::vector<MytermCell> scratch_;GraphemeViewport graphemes_;QString text_;
     std::unordered_map<uint32_t,std::unique_ptr<FrozenPreview>> frozen_;size_t frozenBytes_=0;
-    static constexpr int toolbar=28,header=22,closeSize=19;
+    static constexpr int closeSize=19;
+    int toolbarHeight_=28,headerHeight_=22,addWidth_=96;
+    QFont groupFont_;
     int selected_=0,hovered_=-1,closeHovered_=-1,columns_=1,renderedTiles_=0;bool addHovered_=false,visualSuspended_=false,chromeGeometryDirty_=false;
     QHash<int,std::shared_ptr<const FontSet>> fonts_;
     std::function<void(int)> choose_,remove_,cycle_;std::function<void()> close_,add_;std::function<void(const QRegion&)> damage_;
@@ -3118,7 +3165,24 @@ public:
                 if(QApplication::setStyle(*original)==nullptr)return false;
                 settleChrome();if(!switched)return false;
             }
-            hideOverview();settleChrome();view->repaint();
+            // Actual Qt geometry with a large system UI font. Restoring the
+            // original size/font is mandatory even when an assertion fails.
+            const QFont originalFont=QApplication::font();
+            const QSize originalSize=size();
+            QFont large=originalFont;large.setPixelSize(36);
+            QApplication::setFont(large);settleChrome();
+            bool scaled=true;
+            for(const QSize target:{QSize(240,100),QSize(160,36),originalSize}){
+                resize(target);settleChrome();overview_->ensureVisible(selected);
+                if(size()!=target||overview_->grab().isNull()||!overview_->verifyAdaptiveChrome()){
+                    scaled=false;break;
+                }
+            }
+            resize(originalSize);settleChrome();hideOverview();settleChrome();
+            const bool menuRows=scaled&&verifyMenuRowsFit();
+            QApplication::setFont(originalFont);resize(originalSize);settleChrome();
+            if(!scaled||!menuRows)return false;
+            view->repaint();
             const auto image=view->grab().toImage();
             return activeView()==view&&view->size()==terminalSize&&!image.isNull()
                 &&image.pixelColor(image.width()-1,image.height()-1)==Qt::black
@@ -3128,6 +3192,28 @@ public:
         QApplication::setPalette(saved);settleChrome();
         if(ok)fprintf(stderr,"MyTerm live palette/style chrome and pure black terminal PASS (style=%s)\n",qPrintable(initialStyle));
         return ok;
+    }
+
+    bool verifyMenuRowsFit(){
+        auto *view=activeView();if(!view)return false;
+        bool checked=false,ok=false;
+        QTimer timer;timer.setSingleShot(true);
+        connect(&timer,&QTimer::timeout,&timer,[&]{
+            auto *menu=findChild<QMenu*>(QStringLiteral("terminalContextMenu"));
+            if(!menu)return;
+            checked=true;ok=true;QRegion occupied;
+            const QFontMetrics metrics(menu->font(),menu);
+            const int icon=menu->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,menu);
+            for(auto *action:menu->actions())if(!action->isSeparator()){
+                const auto row=menu->actionGeometry(action);
+                ok=ok&&row.height()>=metrics.height()&&row.width()>=metrics.horizontalAdvance(action->text().section('\t',0,0))+icon&&!occupied.intersects(row);
+                occupied+=row;
+            }
+            menu->close();
+        });timer.start(0);
+        QContextMenuEvent event(QContextMenuEvent::Keyboard,QPoint(4,4),view->mapToGlobal(QPoint(4,4)));
+        QApplication::sendEvent(view,&event);
+        return checked&&ok;
     }
 
     bool verifyLiveMenuSurface(const QPalette &first,const QPalette &second){
@@ -3145,7 +3231,7 @@ public:
                 menu->setActiveAction(nullptr);menu->repaint();
                 const auto image=menu->grab().toImage();
                 const auto action=menu->actionGeometry(menu->actions().front());
-                if(image.isNull()||action.width()<20||action.height()<6)return {};
+                if(image.isNull()||action.width()<20||action.height()<QFontMetrics(menu->font()).height())return {};
                 // The first real action is Copy; the right end of its row is
                 // empty. Sample its opaque interior, not rounded frame edges.
                 const QPoint pos(action.right()-8,action.center().y());
