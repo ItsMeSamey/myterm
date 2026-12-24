@@ -127,7 +127,18 @@ QPalette contextMenuPalette(){
 }
 class TerminalContextMenu final:public QMenu{
 public:
-    explicit TerminalContextMenu(QWidget *parent):QMenu(parent){refreshPalette();}
+    explicit TerminalContextMenu(QWidget *parent):QMenu(parent){
+        refreshPalette();
+        // Same flat, square, palette-driven controls as MyVow. Scope this
+        // treatment to the popup, retaining native QMenu action/shortcut and
+        // keyboard navigation instead of painting a second menu implementation.
+        setStyleSheet(QStringLiteral(
+            "QMenu{background:palette(window);border:1px solid palette(mid);border-radius:0;padding:0;}"
+            "QMenu::item{border:0;border-radius:0;padding:4px 14px 4px 24px;background:transparent;}"
+            "QMenu::item:selected:enabled{background:palette(highlight);color:palette(highlighted-text);}"
+            "QMenu::icon{padding-left:4px;}"
+            "QMenu::separator{height:1px;background:palette(mid);margin:3px 8px;}"));
+    }
 protected:
     bool event(QEvent *event)override{
         const bool result=QMenu::event(event);
@@ -2321,13 +2332,13 @@ public:
         scroll_=new QScrollBar(Qt::Vertical,this);
         auto *scrollStyle=new OverviewScrollStyle;scrollStyle->setParent(scroll_);scroll_->setStyle(scrollStyle);
         scroll_->setFocusPolicy(Qt::NoFocus);
-        connect(scroll_,&QScrollBar::valueChanged,this,[this]{hovered_=-1;updateLive();if(!visualSuspended_)update();});
+        connect(scroll_,&QScrollBar::valueChanged,this,[this]{hovered_=closeHovered_=-1;updateLive();if(!visualSuspended_)update();});
     }
     void setCallbacks(std::function<void(int)> choose,std::function<void()> close,std::function<void(int)> remove,std::function<void()> add,std::function<void(int)> cycle,std::function<void(const QRegion&)> paint) {
         choose_=std::move(choose);close_=std::move(close);remove_=std::move(remove);add_=std::move(add);cycle_=std::move(cycle);damage_=std::move(paint);
     }
     void setEntries(QList<Entry> entries,int selected){
-        entries_=std::move(entries);selected_=selected;hovered_=-1;addHovered_=false;
+        entries_=std::move(entries);selected_=selected;hovered_=closeHovered_=-1;addHovered_=false;
         previewDirty_.assign(size_t(entries_.size()),false);
         index_.clear();for(int i=0;i<entries_.size();++i)if(entries_[i].view)index_.insert(entries_[i].view->paneId(),i);
         for(auto it=frozen_.begin();it!=frozen_.end();){
@@ -2352,11 +2363,20 @@ public:
         if(extent<7)return {};
         return QRect(card.right()-extent+1,card.top(),extent,extent).intersected(card);
     }
-    QRect addRect()const{return QRect(std::max(0,width()-96),0,std::min(96,width()),std::min(toolbar,height()));}
+    QRect addRect()const{
+        const int extent=std::min(width(),std::max(96,fontMetrics().horizontalAdvance(QStringLiteral("+  New tab"))+16));
+        return QRect(width()-extent,0,extent,std::min(toolbar,height()));
+    }
+    QRect toolbarTitleRect()const{return QRect(0,0,addRect().left(),std::min(toolbar,height()));}
     QRect groupTitleRect(int g)const{
-        if(g<0||g>=groupCards_.size())return {};
+        if(g<0||g>=groupCards_.size()||size_t(g)>=groupFirst_.size())return {};
         const auto group=groupCards_[g].translated(0,toolbar-scroll_->value());
-        return QRect(group.x(),group.y(),group.width(),std::min(header,group.height()));
+        // Match the actual card edge instead of painting a continuous strip
+        // across the gaps between neighboring one-pane groups.
+        const int first=groupFirst_[size_t(g)];
+        const int step=viewport().width()/std::max(1,columns_);
+        const int gap=std::max(0,step-cards_.value(first).width());
+        return QRect(group.x(),group.y(),std::max(0,group.width()-gap),std::min(header,group.height()));
     }
     bool verifyZeroPadding()const{
         if(cards_.isEmpty()||groupCards_.isEmpty()||scroll_->width()!=scrollWidth()||
@@ -2367,6 +2387,7 @@ public:
             const auto card=cards_[i],box=groupCards_[entries_[i].group];
             if(card.size()!=size||!box.contains(card)||occupied.intersects(card))return false;
             if(card.top()<box.top()+header||previewRect(i)!=cardRect(i).adjusted(1,1,-1,-1))return false;
+            if(entries_[i].pane==0&&groupTitleRect(entries_[i].group).left()!=cardRect(i).left())return false;
             occupied+=card;
         }
         return size.width()<width()/3 && size.height()<height()/2;
@@ -2465,11 +2486,22 @@ protected:
         painter.fillRect(event->rect(),pal.window());
         painter.fillRect(event->rect().intersected(QRect(0,0,width(),std::min(toolbar,height()))),chromeSurface(pal));
         painter.setRenderHint(QPainter::Antialiasing,false);renderedTiles_=0;
-        painter.setFont(QApplication::font());
+        const QFont normal=QApplication::font();
+        QFont section=normal;section.setWeight(QFont::DemiBold);
+        painter.setFont(section);
+        const QRect toolbarTitle=toolbarTitleRect().adjusted(8,0,-4,0);
+        if(event->region().intersects(toolbarTitle)&&toolbarTitle.width()>0){
+            painter.setPen(pal.windowText().color());
+            painter.drawText(toolbarTitle,Qt::AlignVCenter|Qt::AlignLeft,
+                painter.fontMetrics().elidedText(QStringLiteral("Panes"),Qt::ElideRight,toolbarTitle.width()));
+        }
+        painter.setFont(normal);
         if(event->region().intersects(addRect())){
             painter.fillRect(addRect(),addHovered_?pal.highlight():QBrush(chromeSurface(pal)));
             painter.setPen(addHovered_?pal.highlightedText().color():pal.buttonText().color());
-            painter.drawText(addRect(),Qt::AlignCenter,addRect().width()>=70?QStringLiteral("+  New tab"):QStringLiteral("+"));
+            const auto label=QStringLiteral("+  New tab");
+            painter.drawText(addRect(),Qt::AlignCenter,
+                painter.fontMetrics().horizontalAdvance(label)+8<=addRect().width()?label:QStringLiteral("+"));
         }
         const QRegion visibleDamage=event->region().intersected(viewport());if(visibleDamage.isEmpty())return;
         painter.setClipRegion(visibleDamage,Qt::IntersectClip);
@@ -2480,10 +2512,11 @@ protected:
             if(!visibleDamage.intersects(title))continue;
             painter.fillRect(title,chromeSurface(pal));
             const auto it=entries_.cbegin()+groupFirst_[size_t(g)];
-            painter.setPen(pal.windowText().color());
-            painter.drawText(title.adjusted(2,0,-2,0),Qt::AlignVCenter|Qt::AlignLeft,
-                painter.fontMetrics().elidedText(it->title,Qt::ElideRight,std::max(0,title.width()-4)));
+            painter.setPen(pal.windowText().color());painter.setFont(section);
+            painter.drawText(title.adjusted(6,0,-6,0),Qt::AlignVCenter|Qt::AlignLeft,
+                painter.fontMetrics().elidedText(it->title,Qt::ElideRight,std::max(0,title.width()-12)));
         }
+        painter.setFont(normal);
         const auto [first,last]=visibleRange();size_t peakScratch=0;
         for(int i=first;i<last;++i){
             const QRect card=cardRect(i);
@@ -2516,8 +2549,9 @@ protected:
             }
             if(visibleDamage.intersects(content))peakScratch=std::max(peakScratch,scratch_.size());
             if(visibleDamage.intersects(close)){
-                painter.fillRect(close,hovered?pal.highlight():QBrush(chromeSurface(pal)));
-                painter.setPen(hovered?pal.highlightedText().color():pal.buttonText().color());
+                const bool closeHot=i==closeHovered_;
+                painter.fillRect(close,closeHot?pal.highlight():QBrush(chromeSurface(pal)));
+                painter.setPen(closeHot?pal.highlightedText().color():pal.buttonText().color());
                 const int inset=std::max(2,close.width()/4);
                 painter.drawLine(close.topLeft()+QPoint(inset,inset),close.bottomRight()-QPoint(inset,inset));
                 painter.drawLine(close.topRight()+QPoint(-inset,inset),close.bottomLeft()+QPoint(inset,-inset));
@@ -2532,9 +2566,15 @@ protected:
         if(addHover!=addHovered_){addHovered_=addHover;changed+=addRect();}
         const int next=indexAt(point);
         if(next!=hovered_){const int before=hovered_;hovered_=next;changed+=borderRegion(before);changed+=borderRegion(next);}
+        const int closeNext=next>=0&&closeRect(next).contains(point)?next:-1;
+        if(closeNext!=closeHovered_){
+            if(closeHovered_>=0)changed+=closeRect(closeHovered_);
+            closeHovered_=closeNext;
+            if(closeHovered_>=0)changed+=closeRect(closeHovered_);
+        }
         damage(changed);
     }
-    void leaveEvent(QEvent *event)override {const int old=hovered_;hovered_=-1;QRegion changed=borderRegion(old);if(addHovered_){addHovered_=false;changed+=addRect();}damage(changed);QWidget::leaveEvent(event);}
+    void leaveEvent(QEvent *event)override {const int old=hovered_;hovered_=closeHovered_=-1;QRegion changed=borderRegion(old);if(addHovered_){addHovered_=false;changed+=addRect();}damage(changed);QWidget::leaveEvent(event);}
     void mousePressEvent(QMouseEvent *event)override {
         const QPoint point=event->position().toPoint();
         const bool left=event->button()==Qt::LeftButton,middle=event->button()==Qt::MiddleButton;
@@ -2630,7 +2670,7 @@ private:
     QList<Entry> entries_;QList<QRect> cards_,groupCards_;std::vector<MytermCell> scratch_;GraphemeViewport graphemes_;QString text_;
     std::unordered_map<uint32_t,std::unique_ptr<FrozenPreview>> frozen_;size_t frozenBytes_=0;
     static constexpr int toolbar=28,header=22,closeSize=19;
-    int selected_=0,hovered_=-1,columns_=1,renderedTiles_=0;bool addHovered_=false,visualSuspended_=false,chromeGeometryDirty_=false;
+    int selected_=0,hovered_=-1,closeHovered_=-1,columns_=1,renderedTiles_=0;bool addHovered_=false,visualSuspended_=false,chromeGeometryDirty_=false;
     QHash<int,std::shared_ptr<const FontSet>> fonts_;
     std::function<void(int)> choose_,remove_,cycle_;std::function<void()> close_,add_;std::function<void(const QRegion&)> damage_;
 };
@@ -3022,6 +3062,15 @@ public:
                 const auto expected=chromeSurface(p,menu->isActiveWindow()?QPalette::Active:QPalette::Inactive);
                 const auto distance=std::abs(pixel.red()-expected.red())+std::abs(pixel.green()-expected.green())+std::abs(pixel.blue()-expected.blue());
                 if(distance>48){fprintf(stderr,"Context menu surface mismatch: expected %s, got %s\n",qPrintable(expected.name()),qPrintable(pixel.name()));return {};}
+                // Exercise the actual menu's highlighted row: flat square
+                // fill from edge to edge, no separate outline or rounded inset.
+                menu->setActiveAction(menu->actions().front());menu->repaint();
+                const auto highlighted=menu->grab().toImage();
+                if(highlighted.isNull())return {};
+                const auto selected=menu->palette().color(menu->isActiveWindow()?QPalette::Active:QPalette::Inactive,QPalette::Highlight);
+                const auto edge=highlighted.pixelColor(qBound(0,qRound((action.left()+1)*dpr),highlighted.width()-1),qBound(0,qRound((action.top()+1)*dpr),highlighted.height()-1));
+                const auto mismatch=std::abs(edge.red()-selected.red())+std::abs(edge.green()-selected.green())+std::abs(edge.blue()-selected.blue());
+                if(mismatch>48){fprintf(stderr,"Context menu flat row mismatch: expected %s, got %s\n",qPrintable(selected.name()),qPrintable(edge.name()));return {};}
                 return pixel;
             };
             const auto a=measure(first),b=measure(second);
@@ -3150,6 +3199,21 @@ public:
         auto find=[&](TerminalView *v){for(int i=0;i<overview_->entries().size();++i)if(overview_->entries()[i].view==v)return i;return -1;};
         toggleOverview();
         if(surface_->currentWidget()!=overview_||!overview_->verifyZeroPadding())return false;
+        // Hovering a card must not make its separate close hit target hot.
+        // The existing damage check confirms this does not require preview renders.
+        const auto originalIndex=find(originalView);
+        if(originalIndex<0)return false;
+        overview_->ensureVisible(originalIndex);
+        const auto close=overview_->closeRect(originalIndex);
+        if(!close.isEmpty()){
+            auto move=[&](QPoint p){QMouseEvent e(QEvent::MouseMove,p,overview_->mapToGlobal(p),Qt::NoButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(overview_,&e);};
+            auto sample=[&](){const auto image=overview_->grab().toImage();const qreal dpr=image.devicePixelRatio();return image.pixelColor(qRound((close.left()+1)*dpr),qRound((close.top()+1)*dpr));};
+            move(overview_->cardRect(originalIndex).center());
+            const auto idle=sample();
+            move(close.center());
+            const auto hot=sample();
+            if(idle==hot)return false;
+        }
         click(overview_->addRect().center(),Qt::LeftButton);
         if(surface_->currentWidget()!=tabs_||tabs_->count()!=before+1||totalViews()!=total+1)return false;
         auto *added=activeView();
