@@ -2514,7 +2514,7 @@ public:
         if(args.size()!=8 || args[0].toString()!="MyTerm" ||
            args[5].toStringList()!=QStringList{"default","Open terminal"})correct=false;
         else if(received==0 && (args[3].toString()!="MyTerm" || args[4].toString()!="fixture-one"))correct=false;
-        else if(received==1 && (args[3].toString()!="Codex" || args[4].toString()!="fixture-two"))correct=false;
+        else if(received==1 && (args[3].toString()!="Codex <done> & ready" || args[4].toString()!="fixture-two"))correct=false;
         else if(received==2 && args[3].toString()!="fixture-three")correct=false;
         else if(received==3 && (args[3].toString()!="hidden origin" || args[4].toString()!="task done"))correct=false;
         else if(received==4 && (args[3].toString()!="old origin" || args[4].toString()!="close me"))correct=false;
@@ -3614,7 +3614,7 @@ int main(int argc, char **argv) {
         if(!bus.registerService("org.freedesktop.Notifications") || !bus.registerVirtualObject("/org/freedesktop/Notifications",&sink))return 2;
         auto *view=window.activeView();if(!view||!view->ready())return 1;
         QTimer::singleShot(80,view,[view] {
-            view->sendInput("printf '\\033]9;fixture-one\\007\\033]777;notify;Codex;fixture-two\\007\\033]99;;fixture-three\\007\\033]9;4;1;50\\007\\007'\n");
+            view->sendInput("printf '\\033]9;fixture-one\\007\\033]777;notify;Codex <done> & ready;fixture-two\\007\\033]99;;fixture-three\\007\\033]9;4;1;50\\007\\007'\n");
         });
         QTimer::singleShot(700,&window,[&sink,&window] {
             if(sink.correct && sink.received==3 && Window::verifyNotificationReceiptBounds() && window.verifyNotificationActions(sink)){

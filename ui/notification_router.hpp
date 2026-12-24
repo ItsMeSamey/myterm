@@ -73,7 +73,9 @@ public:
         if(!pane||pending_>=64)return;
         auto msg=QDBusMessage::createMethodCall(service(),path(),service(),"Notify");
         msg.setArguments({QString("MyTerm"),QVariant::fromValue(quint32(0)),QString("myterm"),
-            title.toHtmlEscaped(),body.toHtmlEscaped(),QStringList{"default","Open terminal"},
+            // The freedesktop summary is plain UTF-8, not body markup.
+            // Escaping it leaks literal entities into titles (e.g. A &amp; B).
+            title,body.toHtmlEscaped(),QStringList{"default","Open terminal"},
             QVariantMap{{"desktop-entry",QString("myterm")}},int(-1)});
         const auto epoch=generation_;++pending_;
         auto *watch=new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(msg,5000),this);
