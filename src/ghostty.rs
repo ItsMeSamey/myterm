@@ -605,6 +605,20 @@ impl Backend {
         // A saturated PTY queue may drop the whole gesture as with wheel reports.
         self.shared.enqueue(&bytes[..count * 3], 0);
     }
+    pub(super) fn bracketed_paste(&self) -> bool {
+        self.mode(2004)
+    }
+    pub(super) fn focus_report(&self, gained: bool) {
+        if self.mode(1004) {
+            // Protocol responses retain the reserved queue even if an
+            // ordinary clipboard/key input has filled the normal budget.
+            self.shared.enqueue(if gained { b"\x1b[I" } else { b"\x1b[O" }, RESPONSE_LIMIT);
+        }
+    }
+    pub(super) fn display_offset(&self) -> u64 {
+        term_get::<GhosttyTerminalScrollbar>(self.term, GHOSTTY_TERMINAL_DATA_SCROLLBAR)
+            .map_or(0, |s| s.total.saturating_sub(s.len).saturating_sub(s.offset))
+    }
     pub fn scroll(&mut self, lines: Option<i32>) {
         let mut behavior: GhosttyTerminalScrollViewport = unsafe { std::mem::zeroed() };
         match lines {

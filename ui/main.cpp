@@ -1409,10 +1409,9 @@ public:
         if(text.size()>maxPasteBytes){QApplication::beep();return;}
         const auto utf8=text.toUtf8();
         if(utf8.isEmpty())return;
-        auto bytes=myterm_pane_prepare_paste(reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()),meta_.mode);
-        if(bytes.len)sendInput(QByteArray::fromRawData(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len)));
-        else QApplication::beep();
-        myterm_ui_bytes_free(bytes);
+        const int rc=myterm_pane_paste(paneUi_.get(),session_.get(),reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()));
+        if(!rc)QApplication::beep();
+        else if(rc==2)refresh();
     }
 
     void changeFont(int steps) { if(fontCallback_)fontCallback_(steps);else setFontPoints(fontSize_ + steps); }
@@ -1677,7 +1676,7 @@ protected:
         syncPending();
         QWidget::focusInEvent(event);
         if(focusCallback_)focusCallback_();
-        if (meta_.mode & MYTERM_FOCUS_REPORT) sendInput("\x1b[I", false);
+        myterm_pane_focus_report(session_.get(),1);
         schedulePaint();
     }
 
@@ -1686,7 +1685,7 @@ protected:
         syncPending();
         if(scrollDragging_)hideScrollThumb();finishMouseGesture();
         myterm_pane_release_keys(paneUi_.get(),session_.get());
-        if (meta_.mode & MYTERM_FOCUS_REPORT) sendInput("\x1b[O", false);
+        myterm_pane_focus_report(session_.get(),0);
         QWidget::focusOutEvent(event);
         schedulePaint();
     }

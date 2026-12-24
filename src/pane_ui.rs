@@ -909,14 +909,26 @@ pub unsafe extern "C" fn myterm_pane_copy(
         Err(status) => status,
     }
 }
+// Xterm and the pinned Ghostty input encoder replace these potentially
+// command-injecting or terminal-driver control bytes with spaces in both
+// paste modes. Leave printable UTF-8, tabs and intended line breaks intact.
+fn paste_char(b: u8) -> u8 {
+    match b {
+        0x00 | 0x08 | 0x05 | 0x04 | 0x1b | 0x7f | 0x03 | 0x1c |
+        0x15 | 0x1a | 0x11 | 0x13 | 0x17 | 0x16 | 0x12 | 0x0f => b' ',
+        _ => b,
+    }
+}
 fn paste_bytes(text: &[u8], bracketed: bool) -> Option<Vec<u8>> {
-    if text.is_empty() || text.len() > 65536 {
+    let capacity = text.len().checked_add(if bracketed { 12 } else { 0 })?;
+    if text.is_empty() || capacity > crate::INPUT_LIMIT {
         return None;
     }
-    let mut bytes = Vec::with_capacity((text.len() + if bracketed { 12 } else { 0 }).min(65537));
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).ok()?;
     if bracketed {
         bytes.extend_from_slice(b"\x1b[200~");
-        bytes.extend(text.iter().copied().filter(|&b| b != 0x1b));
+        bytes.extend(text.iter().copied().map(paste_char));
         bytes.extend_from_slice(b"\x1b[201~");
     } else {
         let mut i = 0;
@@ -925,27 +937,51 @@ fn paste_bytes(text: &[u8], bracketed: bool) -> Option<Vec<u8>> {
                 bytes.push(b'\r');
                 i += 2;
             } else {
-                bytes.push(if text[i] == b'\n' { b'\r' } else { text[i] });
+                bytes.push(if text[i] == b'\n' { b'\r' } else { paste_char(text[i]) });
                 i += 1;
             }
         }
     }
-    (bytes.len() <= 65536).then_some(bytes)
+    Some(bytes)
 }
+// Qt must not select paste framing using a render snapshot. Reading the
+// clipboard may block while the PTY switches modes (or exits), so decide
+// and atomically enqueue all bytes under the same live terminal lock.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn myterm_pane_prepare_paste(
+pub unsafe extern "C" fn myterm_pane_paste(
+    p: *mut MytermPaneUi,
+    session: *mut MytermSession,
     text: *const u8,
     len: usize,
-    mode: u32,
-) -> MytermOwnedBytes {
-    if text.is_null() || len > 65536 {
-        return MytermOwnedBytes::default();
+) -> i32 {
+    let (Some(p), Some(s)) = (unsafe { p.as_mut() }, unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    if text.is_null() || len == 0 || len > crate::INPUT_LIMIT {
+        return 0;
     }
-    paste_bytes(
-        unsafe { std::slice::from_raw_parts(text, len) },
-        mode & (1 << 2) != 0,
-    )
-    .map_or_else(MytermOwnedBytes::default, MytermOwnedBytes::from_vec)
+    let mut t = mutex(&s.terminal);
+    let Some(bytes) = paste_bytes(unsafe { std::slice::from_raw_parts(text, len) }, t.bracketed_paste()) else {
+        return 0;
+    };
+    if !s.shared.enqueue(&bytes, 0) {
+        return 0;
+    }
+    if t.display_offset() != 0 {
+        t.scroll(None);
+        p.dragging = false;
+        p.pending_select = None;
+        t.selection_apply(SelectOp::Clear);
+        2
+    } else {
+        1
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_pane_focus_report(session: *mut MytermSession, gained: u32) {
+    if let Some(s) = unsafe { session.as_ref() } {
+        mutex(&s.terminal).focus_report(gained != 0);
+    }
 }
 // 0=rejected, 1=accepted, 2=accepted and viewport scrolled to live bottom.
 #[unsafe(no_mangle)]
@@ -1518,6 +1554,55 @@ mod tests {
             3
         );
         assert_eq!(delta, 3);
+    }
+    #[test]
+    fn paste_and_focus_reports_use_live_terminal_modes_and_queue_limits() {
+        use crate::{Shared, Size, ghostty::Backend};
+        use std::sync::{Arc, Mutex};
+        let size = Size::new(80, 24).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut session = MytermSession {
+            terminal: Arc::new(Mutex::new(Backend::new(size, 1000, shared.clone()).unwrap())),
+            shared: shared.clone(),
+            worker: None,
+            shell_pid: 0,
+        };
+        let mut pane = MytermPaneUi::default();
+        let text = b"a\r\nb\n\x1b[201~\x03\x00\t\xc3\xa9";
+        let drain = || -> Vec<u8> { mutex(&shared.commands).input.drain(..).collect() };
+        // The GUI has no mode input any more: each action gets current mode
+        // directly, even if no viewport snapshot has ever been taken.
+        mutex(&session.terminal).write(b"\x1b[?2004h\x1b[?1004h");
+        assert_eq!(unsafe { myterm_pane_paste(&mut pane, &mut session, text.as_ptr(), text.len()) }, 1);
+        unsafe { myterm_pane_focus_report(&mut session, 1); }
+        assert_eq!(drain(), b"\x1b[200~a\r\nb\n [201~  \t\xc3\xa9\x1b[201~\x1b[I");
+        mutex(&session.terminal).write(b"\x1b[?2004l");
+        assert_eq!(unsafe { myterm_pane_paste(&mut pane, &mut session, text.as_ptr(), text.len()) }, 1);
+        unsafe { myterm_pane_focus_report(&mut session, 0); }
+        assert_eq!(drain(), b"a\rb\r [201~  \t\xc3\xa9\x1b[O");
+        // Full input queue must reject the entire paste, never send partial
+        // framing. Focus responses can still use their reserved bytes.
+        assert!(shared.enqueue(&vec![b'x'; crate::INPUT_LIMIT], 0));
+        mutex(&session.terminal).write(b"\x1b[?2004h");
+        assert_eq!(unsafe { myterm_pane_paste(&mut pane, &mut session, text.as_ptr(), text.len()) }, 0);
+        unsafe { myterm_pane_focus_report(&mut session, 1); }
+        let queued = drain();
+        assert_eq!(queued.len(), crate::INPUT_LIMIT + 3);
+        assert!(queued[..crate::INPUT_LIMIT].iter().all(|&b| b == b'x'));
+        assert_eq!(&queued[crate::INPUT_LIMIT..], b"\x1b[I");
+        mutex(&session.terminal).write(b"\x1b[?1004l");
+        unsafe { myterm_pane_focus_report(&mut session, 0); }
+        assert!(drain().is_empty());
+        // Frame overhead is included in the bounded caller budget.
+        let limit = vec![b'z'; crate::INPUT_LIMIT - 12];
+        assert_eq!(unsafe { myterm_pane_paste(&mut pane, &mut session, limit.as_ptr(), limit.len()) }, 1);
+        assert_eq!(drain().len(), crate::INPUT_LIMIT);
+        let oversized = vec![b'z'; crate::INPUT_LIMIT - 11];
+        assert_eq!(unsafe { myterm_pane_paste(&mut pane, &mut session, oversized.as_ptr(), oversized.len()) }, 0);
+        assert!(drain().is_empty());
+        shared.exited.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(unsafe { myterm_pane_paste(&mut pane, &mut session, text.as_ptr(), text.len()) }, 0);
+        assert!(drain().is_empty());
     }
     #[test]
     fn clipboard_and_fallback_are_exact() {
