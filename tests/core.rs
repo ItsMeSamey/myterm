@@ -121,11 +121,6 @@ fn actual_pty_color_modes_resize_scroll_response_and_exit() {
 fn idle_and_interrupt_job_and_reap() {
     let s = Session::new(80, 25, 32);
     s.ready();
-    s.input(b"sleep 10\n");
-    thread::sleep(Duration::from_millis(100));
-    s.input(&[3]);
-    s.input(b"printf '\\111\\116\\124\\122\\n'\n");
-    s.wait("ctrl-c foreground job", |m, v| text(m, v).contains("INTR"));
     s.input(b"trap '' HUP; printf 'PID%uEND\\n' \"$$\"\n");
     let (m, v) = s.wait("shell pid", |m, v| {
         text(m, v).contains("PID") && text(m, v).contains("END")
@@ -140,6 +135,27 @@ fn idle_and_interrupt_job_and_reap() {
         .unwrap()
         .parse()
         .unwrap();
+    // A line sent immediately after VINTR can be flushed by the tty while
+    // the foreground child is still handling SIGINT. Wait for actual job
+    // ownership, not an assumed sleep duration, before interrupt and prompt.
+    let foreground = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.split_whitespace().nth(5)?.parse::<libc::pid_t>().ok()
+    };
+    let wait_foreground = |shell: bool| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if foreground().is_some_and(|fg| fg > 0 && (fg == pid) == shell) { break; }
+            assert!(Instant::now() < deadline, "foreground process group did not change");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    s.input(b"sleep 10\n");
+    wait_foreground(false);
+    s.input(&[3]);
+    wait_foreground(true);
+    s.input(b"printf '\\111\\116\\124\\122\\n'\n");
+    s.wait("ctrl-c foreground job", |m, v| text(m, v).contains("INTR"));
     thread::sleep(Duration::from_millis(100));
     unsafe { myterm_drain(s.0) };
     let mut fd = libc::pollfd {
