@@ -1351,7 +1351,7 @@ impl Backend {
         })
     }
     fn kitty_image_bytes(&self)->Option<u64>{
-        out::<u64>(|v|unsafe{ghostty_terminal_kitty_image_bytes(self.term,v)})
+        out::<u64>(|v|unsafe{ghostty_terminal_kitty_image_bytes(self.term,v.cast())})
     }
     fn account_images(&mut self, force: bool) {
         let generation = self.storage_generation();
