@@ -29,7 +29,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
@@ -424,6 +424,56 @@ fn publish_exit(shared: &Shared, status: Option<ExitStatus>) {
     shared.ready.signal();
 }
 
+// Finish an already scheduled cold-history pass on the original PTY
+// worker, *after* the shell was reaped and its exit became observable.
+// This is best-effort bounded maintenance, not another idle worker. A
+// retained visible pane keeps its own Arc; closing it promptly cancels
+// the remaining work, including during the worker's bounded retries.
+fn compact_retained_history(
+    shared: &Shared,
+    terminal: Weak<Mutex<ghostty::Backend>>,
+) {
+    const MAX_SLICES: usize = 256;
+    const MAX_TIME: Duration = Duration::from_millis(250);
+    let deadline = Instant::now() + MAX_TIME;
+    let mut contention = 0;
+    for _ in 0..MAX_SLICES {
+        if shared.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return;
+        }
+        let Some(terminal) = terminal.upgrade() else {
+            return;
+        };
+        let pending = match terminal.try_lock() {
+            Ok(mut term) => {
+                if shared.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                contention = 0;
+                Some(term.finish_history_step())
+            }
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(_)) => return,
+        };
+        // A compressed cold page cannot change the visible selection or
+        // pixels. Do not dirty the viewport or wake Qt for this work.
+        drop(terminal);
+        match pending {
+            Some(false) => return,
+            Some(true) => thread::yield_now(),
+            None => {
+                // Let an in-flight UI render/resize/copy finish without
+                // competing for its lock indefinitely. No idle polling.
+                contention += 1;
+                if contention >= 4 {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
 fn worker(
     mut master: File,
     mut child: Child,
@@ -584,17 +634,27 @@ fn worker(
     }
     shared.close_commands();
     mutex(&terminal).release_hold();
-    // On a retired pane, release the worker's potentially large terminal
-    // history/images before the child shutdown grace period (or an unusually
-    // long kernel wait). The visible session, if any, still has its own Arc.
+    // Do not hold large history/images through child shutdown or an
+    // unusually long kernel wait. Only a still-retained pane can upgrade
+    // this weak reference during the final one-shot maintenance pass.
+    let retained = Arc::downgrade(&terminal);
     drop(terminal);
     if shared.stop.load(Ordering::Acquire) {
         *mutex(&shared.clipboard) = [None, None];
     }
     if result.is_none() {
         result = shutdown_child(child, master);
+    } else {
+        // Natural exit has already been reaped; release all PTY/child
+        // handles before publishing and doing any optional compaction.
+        drop(master);
+        drop(child);
     }
+    drop(pidfd);
     publish_exit(&shared, result);
+    if !shared.stop.load(Ordering::Acquire) {
+        compact_retained_history(&shared, retained);
+    }
 }
 
 thread_local! {
@@ -870,9 +930,10 @@ pub unsafe extern "C" fn myterm_resize(session: *mut MytermSession, cols: u32, r
         return 0;
     };
     if s.shared.exited.load(Ordering::Acquire) && !s.shared.stop.load(Ordering::Acquire) {
-        // The child has been reaped and its worker released the terminal.
-        // Retained history is still a normal viewport, but no PTY can consume
-        // a queued resize; update the existing model directly with no new worker.
+        // The child has been reaped and no PTY can consume a queued resize.
+        // Retained history is still a normal viewport; update the existing
+        // model directly (the optional final compaction uses the same lock
+        // for one bounded page at a time).
         let mut terminal = mutex(&s.terminal);
         if terminal.resize(size).is_err() { return 0; }
         *mutex(&s.shared.size) = size;
@@ -1250,5 +1311,113 @@ mod command_queue_tests {
         assert!(commands.input.is_empty());
         assert_eq!(commands.input.capacity(), 0);
         assert!(commands.resize.is_none());
+    }
+}
+
+#[cfg(test)]
+mod exited_history_tests {
+    use super::*;
+    use crate::history_selection::SelectOp;
+
+    fn synthetic_history() -> (Arc<Shared>, Arc<Mutex<ghostty::Backend>>) {
+        let size = Size::new(80, 24).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut term = ghostty::Backend::new(size, 10000, shared.clone()).unwrap();
+        // Populate before starting any PTY worker, so the normal 300ms
+        // deadline cannot be serviced even on a heavily loaded test host.
+        for n in 0..3000 {
+            term.write(format!("history {n:04} 漢 é\r\n").as_bytes());
+        }
+        (shared, Arc::new(Mutex::new(term)))
+    }
+
+    fn snapshot(term: &mut ghostty::Backend) -> (Vec<MytermCell>, MytermSnapshot) {
+        let size = term.viewport_size();
+        let mut cells = vec![MytermCell::default(); (size.cols * size.rows) as usize];
+        let mut meta = MytermSnapshot::default();
+        assert_eq!(unsafe {
+            term.snapshot(cells.as_mut_ptr(), cells.len(), &mut meta)
+        }, cells.len());
+        (cells, meta)
+    }
+
+    #[test]
+    fn natural_exit_finishes_pending_cold_history_and_retains_selection() {
+        let (shared, terminal) = synthetic_history();
+        let (top, before) = {
+            let mut b = mutex(&terminal);
+            b.scroll_fraction(0, 1);
+            assert!(b.selection_apply(SelectOp::Start(0, 0)));
+            assert!(b.selection_apply(SelectOp::Extend(6, false)));
+            assert_eq!(b.selection_copy().unwrap(), b"history");
+            let (top, meta) = snapshot(&mut b);
+            assert!(meta.history_size >= 2900);
+            b.scroll(None);
+            let before = b.memory().unwrap();
+            assert_eq!(before.compressed_pages, 0);
+            (top, before)
+        };
+        // An actual PTY child that immediately exits, with no interactive
+        // shell, command, startup file, user terminal or user data.
+        let size = Size::new(80, 24).unwrap();
+        let (master, child) = spawn_pty(size, Some(PathBuf::from("/")), Some("/bin/false".into())).unwrap();
+        let s = shared.clone();
+        let t = terminal.clone();
+        let handle = thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+            worker(master, child, s, t, size);
+        }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if !handle.is_finished() {
+            shared.stop.store(true, Ordering::Release);
+            shared.command.signal();
+            panic!("Exited PTY worker did not finish its bounded maintenance");
+        }
+        handle.join().unwrap();
+        assert!(shared.exited.load(Ordering::Acquire));
+        assert_eq!(shared.exit_code.load(Ordering::Acquire), 1);
+        let mut b = mutex(&terminal);
+        let after = b.memory().unwrap();
+        if after.compression_supported != 0 {
+            // The fixture has many cold pages and no foreground render
+            // contention; the abandoned-deadline implementation leaves
+            // nearly all of them resident.
+            assert!(after.compressed_pages > before.compressed_pages + 3);
+            assert!(after.resident_bytes < before.resident_bytes);
+        }
+        b.scroll_fraction(0, 1);
+        let (again, meta) = snapshot(&mut b);
+        assert_eq!(meta.exited, 1);
+        assert!(meta.history_size >= 2900);
+        assert_eq!(again, top);
+        assert_eq!(b.selection_copy().unwrap(), b"history");
+        b.resize(Size::new(100, 30).unwrap()).unwrap();
+        assert_eq!(b.selection_copy().unwrap(), b"history");
+    }
+
+    #[test]
+    fn final_history_skips_busy_or_retired_panes() {
+        let (shared, terminal) = synthetic_history();
+        shared.close_commands();
+        publish_exit(&shared, None);
+        shared.ready.drain();
+        let weak = Arc::downgrade(&terminal);
+        // Holding the same lock would deadlock an unconditional lock.
+        // Bounded try_lock retries give up without any viewport mutation.
+        let b = mutex(&terminal);
+        let before = b.memory().unwrap();
+        compact_retained_history(&shared, weak.clone());
+        assert_eq!(b.memory().unwrap().resident_bytes, before.resident_bytes);
+        drop(b);
+        shared.stop.store(true, Ordering::Release);
+        compact_retained_history(&shared, weak.clone());
+        assert_eq!(mutex(&terminal).memory().unwrap().resident_bytes, before.resident_bytes);
+        drop(terminal);
+        assert!(weak.upgrade().is_none());
+        compact_retained_history(&shared, weak);
+        let mut fd = libc::pollfd { fd: shared.ready.fd(), events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
     }
 }

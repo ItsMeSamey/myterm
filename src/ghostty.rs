@@ -1313,6 +1313,32 @@ impl Backend {
             }
         }
     }
+    // One native incremental step attempts at most one cold page. Never
+    // run FULL compression under the shared viewport lock.
+    fn compression_step(&mut self, now: Instant) -> bool {
+        self.compression_due = None;
+        let mut result = GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED;
+        if unsafe {
+            ghostty_terminal_compress(
+                self.term,
+                GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL,
+                &mut result,
+            )
+        } == GHOSTTY_SUCCESS
+            && result == GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING
+        {
+            self.compression_due = Some(now + Duration::from_millis(10));
+            true
+        } else {
+            false
+        }
+    }
+    // The existing PTY worker is leaving permanently; an outstanding
+    // compression deadline will otherwise never fire. Ignore the idle
+    // delay for this final pass, but keep the same bounded native step.
+    pub(super) fn finish_history_step(&mut self) -> bool {
+        self.compression_due.is_some() && self.compression_step(Instant::now())
+    }
     pub fn run_timeouts(&mut self) {
         let now = Instant::now();
         let release = mutex(&self.shared.hold).is_some_and(|t| t <= now);
@@ -1320,19 +1346,7 @@ impl Backend {
             self.release_hold();
         }
         if self.compression_due.is_some_and(|t| t <= now) {
-            self.compression_due = None;
-            let mut result = GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED;
-            if unsafe {
-                ghostty_terminal_compress(
-                    self.term,
-                    GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL,
-                    &mut result,
-                )
-            } == GHOSTTY_SUCCESS
-                && result == GHOSTTY_TERMINAL_COMPRESSION_RESULT_PENDING
-            {
-                self.compression_due = Some(now + Duration::from_millis(10));
-            }
+            self.compression_step(now);
         }
         if self.animation_due.is_some_and(|t| t <= now) {
             self.tick_animation(true);
