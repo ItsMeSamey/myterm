@@ -3782,6 +3782,12 @@ int main(int argc, char **argv) {
     if(!window.activeView()){qCritical("Cannot allocate the requested initial pane topology");return 2;}
     window.show();
     TestNotificationSink sink;
+    // Keep the release gate focused on the changed frozen overview lifetime;
+    // the ordinary self-test continues to cover the full historical suite.
+    if(parser.isSet(selfTest)&&qEnvironmentVariable("MYTERM_TEST_OVERVIEW_RETENTION_ONLY")=="1"){
+        app.processEvents();
+        return paneCount==1&&window.verifyFrozenOverview()?0:1;
+    }
     if(retireTesting){
         return window.verifyNonblockingRetire()?0:1;
     }
