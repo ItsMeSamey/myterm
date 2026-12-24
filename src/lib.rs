@@ -162,6 +162,7 @@ impl Wake {
 struct Commands {
     input: VecDeque<u8>,
     resize: Option<Size>,
+    closed: bool,
 }
 struct Notice {
     kind: u32, // 1 explicit OSC, 2 BEL (only surfaced for Codex)
@@ -256,18 +257,41 @@ impl Shared {
             return true;
         }
         let mut queue = mutex(&self.commands);
-        if bytes.len() > INPUT_LIMIT + extra - queue.input.len().min(INPUT_LIMIT + extra) {
+        let limit = INPUT_LIMIT + extra;
+        if queue.closed || bytes.len() > limit - queue.input.len().min(limit) {
             return false;
         }
-        // Reserve exact bounded capacity rather than a geometric paste high-water.
-        if queue.input.capacity() < queue.input.len() + bytes.len() {
-            let additional = bytes.len().max(1024usize.saturating_sub(queue.input.len()));
-            queue.input.reserve_exact(additional);
+        // Amortize small writes while the PTY is backpressured. Grow only
+        // within the caller's bounded input/response budget, and reject
+        // allocation failure without aborting the terminal process.
+        let required = queue.input.len() + bytes.len();
+        if queue.input.capacity() < required {
+            let target = required.max(queue.input.capacity().saturating_mul(2))
+                .max(1024).min(limit);
+            let additional = target - queue.input.len();
+            if queue.input.try_reserve_exact(additional).is_err() {
+                return false;
+            }
         }
         queue.input.extend(bytes.iter().copied());
         drop(queue);
         self.command.signal();
         true
+    }
+    fn queue_resize(&self, size: Size) -> bool {
+        let mut queue = mutex(&self.commands);
+        if queue.closed || self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        queue.resize = Some(size);
+        drop(queue);
+        self.command.signal();
+        true
+    }
+    fn close_commands(&self) {
+        // Publish closure under the admission lock before releasing storage;
+        // callers racing process exit cannot refill the abandoned queue.
+        *mutex(&self.commands) = Commands { closed: true, ..Commands::default() };
     }
 }
 
@@ -558,13 +582,13 @@ fn worker(
             }
         }
     }
+    shared.close_commands();
     mutex(&terminal).release_hold();
     // On a retired pane, release the worker's potentially large terminal
     // history/images before the child shutdown grace period (or an unusually
     // long kernel wait). The visible session, if any, still has its own Arc.
     drop(terminal);
     if shared.stop.load(Ordering::Acquire) {
-        *mutex(&shared.commands) = Commands::default();
         *mutex(&shared.clipboard) = [None, None];
     }
     if result.is_none() {
@@ -845,12 +869,7 @@ pub unsafe extern "C" fn myterm_resize(session: *mut MytermSession, cols: u32, r
     let (Some(s), Some(size)) = (unsafe { session.as_ref() }, Size::new(cols, rows)) else {
         return 0;
     };
-    if s.shared.exited.load(Ordering::Acquire) {
-        return 0;
-    }
-    mutex(&s.shared.commands).resize = Some(size);
-    s.shared.command.signal();
-    1
+    s.shared.queue_resize(size) as c_int
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_scroll(session: *mut MytermSession, lines: i32) {
@@ -1166,3 +1185,49 @@ mod ui_model;
 mod history_selection;
 mod pane_ui;
 mod native_key;
+
+#[cfg(test)]
+mod command_queue_tests {
+    use super::*;
+
+    #[test]
+    fn backpressure_growth_is_bounded_amortized_and_ordered() {
+        let shared = Shared::new(Size::new(80, 24).unwrap()).unwrap();
+        let mut growths = 0;
+        let mut capacity = 0;
+        for i in 0..INPUT_LIMIT {
+            assert!(shared.enqueue(&[(i % 251) as u8], 0));
+            let next = mutex(&shared.commands).input.capacity();
+            if next != capacity {
+                growths += 1;
+                capacity = next;
+            }
+        }
+        assert!(growths <= 7);
+        assert_eq!(capacity, INPUT_LIMIT);
+        assert!(!shared.enqueue(b"x", 0));
+        assert!(shared.enqueue(b"response", RESPONSE_LIMIT));
+        let commands = mutex(&shared.commands);
+        assert!(commands.input.capacity() <= INPUT_LIMIT + RESPONSE_LIMIT);
+        assert!(commands.input.iter().take(INPUT_LIMIT).copied().eq((0..INPUT_LIMIT).map(|i| (i % 251) as u8)));
+        assert!(commands.input.iter().skip(INPUT_LIMIT).copied().eq(b"response".iter().copied()));
+    }
+
+    #[test]
+    fn closed_worker_releases_pending_commands_before_exit_publication() {
+        let size = Size::new(80, 24).unwrap();
+        let shared = Shared::new(size).unwrap();
+        assert!(shared.enqueue(&vec![b'x'; INPUT_LIMIT], 0));
+        assert!(shared.queue_resize(size));
+        shared.close_commands();
+        // Exit status is deliberately still unpublished while child cleanup runs.
+        assert!(!shared.exited.load(Ordering::Acquire));
+        assert!(!shared.enqueue(b"late paste", 0));
+        assert!(!shared.enqueue(b"late response", RESPONSE_LIMIT));
+        assert!(!shared.queue_resize(size));
+        let commands = mutex(&shared.commands);
+        assert!(commands.input.is_empty());
+        assert_eq!(commands.input.capacity(), 0);
+        assert!(commands.resize.is_none());
+    }
+}
