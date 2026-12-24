@@ -116,6 +116,7 @@ pub struct MytermPaneUi {
     last_mouse: (f64, f64),
     last_double: Option<(Instant, f64, f64)>,
     wheel_app: bool,
+    wheel_zoom: bool,
     wheel_precise: bool,
     wheel_angle: (i32, i32),
     wheel_pixel: (i32, i32),
@@ -135,6 +136,7 @@ impl Default for MytermPaneUi {
             last_mouse: (0., 0.),
             last_double: None,
             wheel_app: false,
+            wheel_zoom: false,
             wheel_precise: false,
             wheel_angle: (0, 0),
             wheel_pixel: (0, 0),
@@ -318,10 +320,8 @@ impl MytermPaneUi {
             MOUSE_WHEEL => {
                 let app = self.local_buttons == 0
                     && (self.app_buttons != 0 || reports_mouse(e.mode, e.exited, e.mods));
-                if !app && e.mods & CTRL != 0 && !override_selection(e.mods) {
-                    plan.zoom = e.angle_y.signum();
-                    plan.handled = 1;
-                } else {
+                let zoom = !app && e.mods & CTRL != 0 && !override_selection(e.mods);
+                {
                     // Qt Wayland supplies both angle and pixel deltas for
                     // continuous axes *and physical wheels*. The source flag
                     // distinguishes them; application mouse reporting keeps
@@ -332,12 +332,13 @@ impl MytermPaneUi {
                         (e.wheel_flags & WHEEL_PIXEL_SOURCE != 0 && (has_pixels || self.wheel_precise))
                             || (!has_angles && has_pixels)
                     );
-                    if app != self.wheel_app || precise != self.wheel_precise
+                    if app != self.wheel_app || zoom != self.wheel_zoom || precise != self.wheel_precise
                         || (!app && e.wheel_flags & WHEEL_GESTURE_BEGIN != 0)
                     {
                         self.wheel_angle = (0, 0);
                         self.wheel_pixel = (0, 0);
                         self.wheel_app = app;
+                        self.wheel_zoom = zoom;
                         self.wheel_precise = precise;
                     }
                     let steps;
@@ -354,7 +355,11 @@ impl MytermPaneUi {
                         steps = (self.wheel_angle.0 / 120, self.wheel_angle.1 / 120);
                         self.wheel_angle = (self.wheel_angle.0 % 120, self.wheel_angle.1 % 120);
                     }
-                    if app {
+                    if zoom {
+                        // One point per complete detent (or cell-height on a
+                        // continuous device), not one per fractional event.
+                        plan.zoom = steps.1.clamp(-24,24);
+                    } else if app {
                         for (n, pos, neg) in [(steps.1, 4, 5), (steps.0, 6, 7)] {
                             for _ in 0..n.unsigned_abs().min(32) {
                                 self.report(
@@ -410,6 +415,11 @@ impl MytermPaneUi {
                 self.app_buttons = 0;
                 self.local_buttons = 0;
                 self.active_button = 0;
+                self.wheel_angle = (0,0);
+                self.wheel_pixel = (0,0);
+                self.wheel_app = false;
+                self.wheel_zoom = false;
+                self.wheel_precise = false;
                 self.dragging = false;
                 if self.pending_select.take().is_some(){op=SelectOp::CancelArm;}
             }
@@ -1300,6 +1310,27 @@ mod tests {
             (pane.local_buttons, pane.app_buttons, plan.reports),
             (0, 0, 1)
         );
+    }
+    #[test]
+    fn zoom_accumulates_detents_without_leaking_across_gesture_modes() {
+        let mut p=MytermPaneUi::default();
+        let mut reports=[MaybeUninit::<MytermPaneMouseReport>::uninit();64];
+        let mut e=MytermPaneMouseEvent{kind:MOUSE_WHEEL,mods:CTRL,cols:80,rows:24,cell_w:9,cell_h:20,angle_y:30,..Default::default()};
+        for _ in 0..3{assert_eq!(p.mouse(&e,false,&mut reports).0.zoom,0);}
+        assert_eq!(p.mouse(&e,false,&mut reports).0.zoom,1);
+        e.angle_y=-240;assert_eq!(p.mouse(&e,false,&mut reports).0.zoom,-2);
+        e.angle_y=90;assert_eq!(p.mouse(&e,false,&mut reports).0.zoom,0);
+        // Scrolling and app reporting must not consume leftover zoom fractions.
+        e.mods=0;e.angle_y=30;assert_eq!(p.mouse(&e,false,&mut reports).0.scroll,0);
+        e.mods=CTRL;e.angle_y=90;assert_eq!(p.mouse(&e,false,&mut reports).0.zoom,0);
+        e.mode=TRACKING;e.angle_y=30;let plan=p.mouse(&e,false,&mut reports).0;assert_eq!((plan.zoom,plan.reports),(0,0));
+        e.angle_y=90;assert_eq!(p.mouse(&e,false,&mut reports).0.reports,1);
+        e.mode=0;e.angle_y=0;e.pixel_y=11;e.wheel_flags=WHEEL_PIXEL_SOURCE|WHEEL_GESTURE_BEGIN;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.zoom,0);
+        e.wheel_flags=WHEEL_PIXEL_SOURCE;e.pixel_y=9;assert_eq!(p.mouse(&e,false,&mut reports).0.zoom,1);
+        e.pixel_y=19;assert_eq!(p.mouse(&e,false,&mut reports).0.zoom,0);
+        e.kind=MOUSE_FINISH;p.mouse(&e,false,&mut reports);
+        e.kind=MOUSE_WHEEL;e.pixel_y=1;assert_eq!(p.mouse(&e,false,&mut reports).0.zoom,0);
     }
     #[test]
     fn continuous_pixels_and_physical_detents_keep_separate_accumulators() {
