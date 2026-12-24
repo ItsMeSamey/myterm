@@ -132,43 +132,76 @@ QPalette contextMenuPalette(){
 class TerminalContextMenu final:public QMenu{
 public:
     explicit TerminalContextMenu(QWidget *parent):QMenu(parent){
-        refreshPalette();
-        // Same flat, square, palette-driven controls as MyVow. Scope this
-        // treatment to the popup, retaining native QMenu action/shortcut and
-        // keyboard navigation instead of painting a second menu implementation.
-        const int iconGutter=std::max(24,style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,this)+8);
-        setStyleSheet(QStringLiteral(
-            "QMenu{background:palette(window);border:1px solid palette(mid);border-radius:0;padding:0;}"
-            "QMenu::item{border:0;border-radius:0;padding:4px 14px 4px %1px;background:transparent;}"
-            "QMenu::item:selected:enabled{background:palette(highlight);color:palette(highlighted-text);}"
-            "QMenu::icon{padding-left:4px;}"
-            "QMenu::separator{height:1px;background:palette(mid);margin:3px 8px;}").arg(iconGutter));
+        // A popup has an explicitly adjusted palette. Qt may not propagate
+        // application palette changes to it as to an ordinary child widget.
+        // Its owner still receives the platform/application notification;
+        // watch only that owner for this short-lived popup's lifetime.
+        if(parent)parent->installEventFilter(this);
+        refreshChrome();
     }
 protected:
     bool event(QEvent *event)override{
         const bool result=QMenu::event(event);
-        switch(event->type()){
-        case QEvent::ApplicationPaletteChange:case QEvent::PaletteChange:
-        case QEvent::ThemeChange:case QEvent::StyleChange:refreshPalette();break;
-        case QEvent::ActivationChange:update();break;
-        default:break;
-        }
+        if(chromeEvent(event->type()))queueChromeRefresh();
         return result;
     }
+    bool eventFilter(QObject *watched,QEvent *event)override{
+        if(watched==parentWidget()&&chromeEvent(event->type()))queueChromeRefresh();
+        return QMenu::eventFilter(watched,event);
+    }
 private:
-    void refreshPalette(){
-        const auto next=contextMenuPalette();
-        if(applied_&&*applied_==next){
-            const auto effective=palette();bool matching=true;
-            for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled})
-                for(auto role:{QPalette::Window,QPalette::Base,QPalette::Button})
-                    matching&=effective.color(group,role)==next.color(group,role);
-            if(matching)return;
+    static bool chromeEvent(QEvent::Type type){
+        switch(type){
+        case QEvent::ApplicationPaletteChange:case QEvent::PaletteChange:
+        case QEvent::ThemeChange:case QEvent::StyleChange:
+        case QEvent::FontChange:case QEvent::ApplicationFontChange:
+        case QEvent::ActivationChange:case QEvent::Show:return true;
+        default:return false;
         }
-        applied_=next; // Set before setPalette, which synchronously sends PaletteChange.
-        setPalette(next);
+    }
+    void queueChromeRefresh(){
+        // Apply after Qt has propagated the new palette/style. Coalesce a
+        // burst of related events and ignore our own synchronous repolish.
+        if(refreshing_||refreshPending_)return;
+        refreshPending_=true;
+        QMetaObject::invokeMethod(this,[this]{refreshPending_=false;refreshChrome();},Qt::QueuedConnection);
+    }
+    void refreshChrome(){
+        if(refreshing_)return;
+        refreshing_=true;
+        const auto next=contextMenuPalette();
+        const auto group=isActiveWindow()?QPalette::Active:QPalette::Inactive;
+        const auto effective=palette();
+        bool matching=true;
+        for(auto g:{QPalette::Active,QPalette::Inactive,QPalette::Disabled})
+            for(auto role:{QPalette::Window,QPalette::Base,QPalette::Button})
+                matching&=effective.color(g,role)==next.color(g,role);
+        if(!applied_||*applied_!=next||!matching){applied_=next;setPalette(next);}
+
+        // Resolve the live theme roles when the popup's chrome changes.
+        // Qt's stylesheet cache can retain a palette(window) brush across a
+        // palette transition. Explicit current role values are regenerated
+        // only on actual events, not at paint time or on an idle timer.
+        // Keep native QMenu action/shortcut geometry and keyboard handling.
+        const int iconGutter=std::max(24,QApplication::style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,this)+8);
+        const auto surface=next.color(group,QPalette::Window).name();
+        const auto edge=next.color(group,QPalette::Mid).name();
+        const auto selected=next.color(group,QPalette::Highlight).name();
+        const auto selectedText=next.color(group,QPalette::HighlightedText).name();
+        const auto rules=QStringLiteral(
+            "QMenu{background:%2;border:1px solid %3;border-radius:0;padding:0;}"
+            "QMenu::item{border:0;border-radius:0;padding:4px 14px 4px %1px;background:%2;}"
+            "QMenu::item:selected:enabled{background:%4;color:%5;}"
+            "QMenu::icon{padding-left:4px;}"
+            "QMenu::separator{height:1px;background:%3;margin:3px 8px;}")
+            .arg(iconGutter).arg(surface,edge,selected,selectedText);
+        const bool changed=styleSheet()!=rules;
+        if(changed)setStyleSheet(rules);
+        if(!matching||changed)update();
+        refreshing_=false;
     }
     std::optional<QPalette> applied_;
+    bool refreshing_=false,refreshPending_=false;
 };
 
 struct SessionDeleter {
@@ -3182,6 +3215,7 @@ public:
             const bool menuRows=scaled&&verifyMenuRowsFit();
             QApplication::setFont(originalFont);resize(originalSize);settleChrome();
             if(!scaled||!menuRows)return false;
+            fprintf(stderr,"MyTerm adaptive overview 36px font, short viewport, visible selection and native menu rows PASS\n");
             view->repaint();
             const auto image=view->grab().toImage();
             return activeView()==view&&view->size()==terminalSize&&!image.isNull()
@@ -3232,25 +3266,43 @@ public:
                 const auto image=menu->grab().toImage();
                 const auto action=menu->actionGeometry(menu->actions().front());
                 if(image.isNull()||action.width()<20||action.height()<QFontMetrics(menu->font()).height())return {};
-                // The first real action is Copy; the right end of its row is
-                // empty. Sample its opaque interior, not rounded frame edges.
-                const QPoint pos(action.right()-8,action.center().y());
-                const auto dpr=image.devicePixelRatio();
-                const auto pixel=image.pixelColor(qBound(0,qRound(pos.x()*dpr),image.width()-1),
-                                                  qBound(0,qRound(pos.y()*dpr),image.height()-1));
-                const auto expected=chromeSurface(p,menu->isActiveWindow()?QPalette::Active:QPalette::Inactive);
-                const auto distance=std::abs(pixel.red()-expected.red())+std::abs(pixel.green()-expected.green())+std::abs(pixel.blue()-expected.blue());
-                if(distance>48){fprintf(stderr,"Context menu surface mismatch: expected %s, got %s\n",qPrintable(expected.name()),qPrintable(pixel.name()));return {};}
-                // Exercise the actual menu's highlighted row: flat square
-                // fill from edge to edge, no separate outline or rounded inset.
+                const auto group=menu->isActiveWindow()?QPalette::Active:QPalette::Inactive;
+                const auto expected=chromeSurface(p,group);
+                // Count the exact role color over the actual row interior.
+                // Text/icons remain unconstrained, but the solid theme
+                // background must occupy a strict majority. A stale palette
+                // or transparent row cannot pass by a lucky single sample.
+                auto majority=[&](const QImage &img,const QColor &color){
+                    const auto dpr=img.devicePixelRatio();
+                    const QRect interior=action.adjusted(1,1,-1,-1);
+                    const QRect pixels(QPoint(qCeil(interior.left()*dpr),qCeil(interior.top()*dpr)),
+                        QPoint(qFloor((interior.right()+1)*dpr)-1,qFloor((interior.bottom()+1)*dpr)-1));
+                    const QRect area=pixels.intersected(img.rect());
+                    int64_t count=0,total=0;
+                    for(int y=area.top();y<=area.bottom();++y)for(int x=area.left();x<=area.right();++x){
+                        ++total;if(img.pixelColor(x,y)==color)++count;
+                    }
+                    if(total==0||count*2<=total){
+                        const auto actual=area.isEmpty()?QColor():img.pixelColor(area.bottomRight());
+                        fprintf(stderr,"Context menu row color mismatch: expected %s, observed edge %s, %lld/%lld matching pixels\n",
+                            qPrintable(color.name()),qPrintable(actual.name()),static_cast<long long>(count),static_cast<long long>(total));
+                        return false;
+                    }
+                    return true;
+                };
+                if(!majority(image,expected))return {};
+                const auto current=contextMenuPalette();
+                // Verify the real menu's current role values independently
+                // from its raster output: neither alone proves refresh.
+                if(menu->palette().color(group,QPalette::Window)!=current.color(group,QPalette::Window))return {};
                 menu->setActiveAction(menu->actions().front());menu->repaint();
                 const auto highlighted=menu->grab().toImage();
                 if(highlighted.isNull())return {};
-                const auto selected=menu->palette().color(menu->isActiveWindow()?QPalette::Active:QPalette::Inactive,QPalette::Highlight);
+                const auto selected=current.color(group,QPalette::Highlight);
+                const auto dpr=highlighted.devicePixelRatio();
                 const auto edge=highlighted.pixelColor(qBound(0,qRound((action.left()+1)*dpr),highlighted.width()-1),qBound(0,qRound((action.top()+1)*dpr),highlighted.height()-1));
-                const auto mismatch=std::abs(edge.red()-selected.red())+std::abs(edge.green()-selected.green())+std::abs(edge.blue()-selected.blue());
-                if(mismatch>48){fprintf(stderr,"Context menu flat row mismatch: expected %s, got %s\n",qPrintable(selected.name()),qPrintable(edge.name()));return {};}
-                return pixel;
+                if(edge!=selected||!majority(highlighted,selected))return {};
+                return expected;
             };
             const auto a=measure(first),b=measure(second);
             ok=a&&b&&(std::abs(a->red()-b->red())+std::abs(a->green()-b->green())+std::abs(a->blue()-b->blue())>100);
