@@ -108,22 +108,41 @@ QColor chromeSurface(const QPalette &palette,QPalette::ColorGroup group){
 QColor chromeSurface(const QPalette &palette){return chromeSurface(palette,palette.currentColorGroup());}
 QPalette contextMenuPalette(){
     auto palette=QApplication::palette("QMenu");
+    const auto base=QApplication::palette();
     for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}){
-        const auto surface=chromeSurface(palette,group);
+        const auto surface=chromeSurface(base,group);
         for(auto role:{QPalette::Window,QPalette::Base,QPalette::Button})palette.setColor(group,role,surface);
     }
     return palette;
 }
 class TerminalContextMenu final:public QMenu{
 public:
-    explicit TerminalContextMenu(QWidget *parent):QMenu(parent){setPalette(contextMenuPalette());}
+    explicit TerminalContextMenu(QWidget *parent):QMenu(parent){refreshPalette();}
 protected:
     bool event(QEvent *event)override{
         const bool result=QMenu::event(event);
-        if(event->type()==QEvent::ApplicationPaletteChange||event->type()==QEvent::StyleChange)
-            setPalette(contextMenuPalette());
+        switch(event->type()){
+        case QEvent::ApplicationPaletteChange:case QEvent::PaletteChange:
+        case QEvent::ThemeChange:case QEvent::StyleChange:refreshPalette();break;
+        case QEvent::ActivationChange:update();break;
+        default:break;
+        }
         return result;
     }
+private:
+    void refreshPalette(){
+        const auto next=contextMenuPalette();
+        if(applied_&&*applied_==next){
+            const auto effective=palette();bool matching=true;
+            for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled})
+                for(auto role:{QPalette::Window,QPalette::Base,QPalette::Button})
+                    matching&=effective.color(group,role)==next.color(group,role);
+            if(matching)return;
+        }
+        applied_=next; // Set before setPalette, which synchronously sends PaletteChange.
+        setPalette(next);
+    }
+    std::optional<QPalette> applied_;
 };
 
 struct SessionDeleter {
@@ -2372,7 +2391,9 @@ protected:
     }
     void paintEvent(QPaintEvent *event)override {
         if(visualSuspended_)return;
-        QPainter painter(this);const auto pal=palette();painter.fillRect(event->rect(),pal.window());
+        QPainter painter(this);auto pal=palette();
+        pal.setCurrentColorGroup(!isEnabled()?QPalette::Disabled:isActiveWindow()?QPalette::Active:QPalette::Inactive);
+        painter.fillRect(event->rect(),pal.window());
         painter.fillRect(event->rect().intersected(QRect(0,0,width(),std::min(toolbar,height()))),chromeSurface(pal));
         painter.setRenderHint(QPainter::Antialiasing,false);renderedTiles_=0;
         painter.setFont(QApplication::font());
@@ -2833,6 +2854,7 @@ public:
             auto p=saved;p.setColor(QPalette::Window,window);p.setColor(QPalette::Button,button);
             p.setColor(QPalette::Highlight,highlight);p.setColor(QPalette::WindowText,QColor(240,241,242));
             p.setColor(QPalette::ButtonText,QColor(250,251,252));p.setColor(QPalette::HighlightedText,QColor(17,18,19));
+            p.setColor(QPalette::Inactive,QPalette::Window,window.darker(108));
             return p;
         };
         auto sample=[](const QImage &image,QPoint p){
@@ -2859,9 +2881,10 @@ public:
                 if(image.isNull()||chromeRefreshPending_)return false;
                 const auto title=overview_->groupTitleRect(overview_->entries()[selected].group);
                 const bool titleVisible=overview_->rect().contains(title.bottomRight())&&title.top()>=overview_->addRect().bottom()+1;
-                return sample(image,QPoint(1,1))==chromeSurface(p)
-                    &&(!titleVisible||sample(image,title.bottomRight())==chromeSurface(p))
-                    && sample(image,overview_->addRect().topLeft()+QPoint(2,2))==chromeSurface(p)
+                const auto raised=chromeSurface(p,overview_->isActiveWindow()?QPalette::Active:QPalette::Inactive);
+                return sample(image,QPoint(1,1))==raised
+                    &&(!titleVisible||sample(image,title.bottomRight())==raised)
+                    && sample(image,overview_->addRect().topLeft()+QPoint(2,2))==raised
                     && sample(image,overview_->cardRect(selected).topLeft())==p.color(QPalette::Highlight)
                     && overview_->cardRect(selected)==card&&activeView()==view;
             };
@@ -2882,12 +2905,49 @@ public:
             hideOverview();settleChrome();view->repaint();
             const auto image=view->grab().toImage();
             return activeView()==view&&view->size()==terminalSize&&!image.isNull()
-                &&image.pixelColor(image.width()-1,image.height()-1)==Qt::black;
+                &&image.pixelColor(image.width()-1,image.height()-1)==Qt::black
+                &&verifyLiveMenuSurface(first,second);
         }();
         if(surface_->currentWidget()==overview_)hideOverview();
         QApplication::setPalette(saved);settleChrome();
         if(ok)fprintf(stderr,"MyTerm live palette/style chrome and pure black terminal PASS (style=%s)\n",qPrintable(initialStyle));
         return ok;
+    }
+
+    bool verifyLiveMenuSurface(const QPalette &first,const QPalette &second){
+        auto *view=activeView();if(!view)return false;
+        bool checked=false,ok=false;
+        QTimer timer;timer.setSingleShot(true);
+        connect(&timer,&QTimer::timeout,&timer,[&]{
+            auto *menu=findChild<QMenu*>(QStringLiteral("terminalContextMenu"));
+            if(!menu)return;
+            checked=true;
+            auto measure=[&](const QPalette &p)->std::optional<QColor>{
+                QApplication::setPalette(p);
+                QCoreApplication::processEvents();
+                if(!menu->isVisible()||menu->actions().isEmpty())return {};
+                menu->setActiveAction(nullptr);menu->repaint();
+                const auto image=menu->grab().toImage();
+                const auto action=menu->actionGeometry(menu->actions().front());
+                if(image.isNull()||action.width()<20||action.height()<6)return {};
+                // The first real action is Copy; the right end of its row is
+                // empty. Sample its opaque interior, not rounded frame edges.
+                const QPoint pos(action.right()-8,action.center().y());
+                const auto dpr=image.devicePixelRatio();
+                const auto pixel=image.pixelColor(qBound(0,qRound(pos.x()*dpr),image.width()-1),
+                                                  qBound(0,qRound(pos.y()*dpr),image.height()-1));
+                const auto expected=chromeSurface(p,menu->isActiveWindow()?QPalette::Active:QPalette::Inactive);
+                const auto distance=std::abs(pixel.red()-expected.red())+std::abs(pixel.green()-expected.green())+std::abs(pixel.blue()-expected.blue());
+                if(distance>48){fprintf(stderr,"Context menu surface mismatch: expected %s, got %s\n",qPrintable(expected.name()),qPrintable(pixel.name()));return {};}
+                return pixel;
+            };
+            const auto a=measure(first),b=measure(second);
+            ok=a&&b&&(std::abs(a->red()-b->red())+std::abs(a->green()-b->green())+std::abs(a->blue()-b->blue())>100);
+            menu->close();
+        });timer.start(0);
+        QContextMenuEvent event(QContextMenuEvent::Keyboard,QPoint(4,4),view->mapToGlobal(QPoint(4,4)));
+        QApplication::sendEvent(view,&event);
+        return checked&&ok;
     }
 
     bool verifyConfiguredIconTheme(){
@@ -3287,6 +3347,10 @@ protected:
         if(type==QEvent::PaletteChange||type==QEvent::ApplicationPaletteChange||type==QEvent::StyleChange||
            type==QEvent::ThemeChange||type==QEvent::FontChange||type==QEvent::ApplicationFontChange)
             deferChromeRefresh(type!=QEvent::PaletteChange&&type!=QEvent::ApplicationPaletteChange);
+        // QWidget palette roles may differ when the surrounding window loses
+        // focus, even when no palette-change notification is emitted. Repaint
+        // the overview chrome without rebuilding fonts, icons or geometry.
+        if(type==QEvent::ActivationChange&&overview_)overview_->refreshChrome(false);
         if(type==QEvent::WindowStateChange){
             if(isMinimized())setVisualSuspended(true);
             else if(isVisible()&&windowHandle()&&windowHandle()->isExposed())setVisualSuspended(false);
