@@ -1303,12 +1303,16 @@ impl Backend {
             self.activity = activity;
             let rows =
                 term_get::<usize>(self.term, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS).unwrap_or(0);
+            let previous = self.compression_due;
             if rows > 0 && self.compression_due.is_none() {
                 self.compression_due = Some(Instant::now() + Duration::from_millis(300));
             } else if rows == 0 {
                 self.compression_due = None;
             }
-            if self.compression_due.is_some() {
+            // The worker already waits for an admitted deadline. Wake it only
+            // when the deadline changes, including cancellation, not for each
+            // PTY read or viewport access while that deadline is pending.
+            if self.compression_due != previous {
                 self.shared.command.signal();
             }
         }
@@ -2130,6 +2134,43 @@ mod tests {
         // Subsequent ordinary valid transfer still succeeds.
         b.write(b"\x1b_Ga=T,t=d,f=32,s=1,v=1,i=14,q=2;AAD//w==\x1b\\");
         assert_eq!(b.memory().unwrap().image_bytes,4);
+    }
+    #[test]
+    fn compression_deadline_wakes_only_on_transition() {
+        let mut b = backend();
+        let pending = |b: &Backend| {
+            let mut fd = libc::pollfd {
+                fd: b.shared.command.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+            assert!(ready >= 0);
+            fd.revents & libc::POLLIN != 0
+        };
+        b.shared.command.drain();
+        for _ in 0..100 {
+            b.write(b"scrollback row\r\n");
+            if b.compression_due.is_some() {
+                break;
+            }
+        }
+        let deadline = b.compression_due.expect("history schedules compression");
+        assert!(pending(&b), "first deadline must wake the worker");
+        b.shared.command.drain();
+        let activity = b.activity;
+        for _ in 0..100 {
+            b.write(b"scrollback row\r\n");
+            assert_eq!(b.compression_due, Some(deadline));
+            assert!(!pending(&b), "unchanged deadline must not wake worker");
+        }
+        assert_ne!(b.activity, activity, "exercise actual history mutation");
+        b.write(b"\x1b[3J");
+        assert!(b.compression_due.is_none(), "empty history cancels deadline");
+        assert!(pending(&b), "cancellation must update worker timeout");
+        b.shared.command.drain();
+        b.write(b"x");
+        assert!(!pending(&b), "without history no new deadline");
     }
     #[test]
     fn memory_and_hidden_render_cache() {
