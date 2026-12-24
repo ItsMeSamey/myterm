@@ -106,6 +106,16 @@ QColor chromeSurface(const QPalette &palette,QPalette::ColorGroup group){
                   blend(background.blue(),foreground.blue()));
 }
 QColor chromeSurface(const QPalette &palette){return chromeSurface(palette,palette.currentColorGroup());}
+// QToolTip uses its own inactive palette; some native themes leave its
+// fallback pale-yellow colors untouched even when the desktop is dark.
+void refreshTooltipPalette(const QPalette &native){
+    auto next=QToolTip::palette();
+    for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}){
+        next.setColor(group,QPalette::ToolTipBase,chromeSurface(native,group));
+        next.setColor(group,QPalette::ToolTipText,native.color(group,QPalette::WindowText));
+    }
+    if(next!=QToolTip::palette())QToolTip::setPalette(next);
+}
 QPalette contextMenuPalette(){
     auto palette=QApplication::palette("QMenu");
     const auto base=QApplication::palette();
@@ -2946,6 +2956,10 @@ public:
             if(card.isEmpty()||!overview_->rect().contains(card.topLeft()))return false;
             auto check=[&](const QPalette &p){
                 QApplication::setPalette(p);settleChrome();
+                const auto tooltip=QToolTip::palette();
+                for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled})
+                    if(tooltip.color(group,QPalette::ToolTipBase)!=chromeSurface(p,group)||
+                       tooltip.color(group,QPalette::ToolTipText)!=p.color(group,QPalette::WindowText))return false;
                 overview_->repaint();const auto image=overview_->grab().toImage();
                 if(image.isNull()||chromeRefreshPending_)return false;
                 const auto title=overview_->groupTitleRect(overview_->entries()[selected].group);
@@ -3507,6 +3521,7 @@ private:
         QTimer::singleShot(0,this,[this]{
             chromeRefreshPending_=false;
             const bool geometry=std::exchange(chromeGeometryPending_,false);
+            refreshTooltipPalette(QApplication::palette());
             refreshChromeIcons();
             if(overview_)overview_->refreshChrome(geometry);
         });
@@ -3797,6 +3812,7 @@ int main(int argc, char **argv) {
         if(hadTheme)qputenv("QT_QPA_PLATFORMTHEME",originalTheme);else qunsetenv("QT_QPA_PLATFORMTHEME");
         if(hadStyle)qputenv("QT_STYLE_OVERRIDE",originalStyle);else qunsetenv("QT_STYLE_OVERRIDE");
     }
+    refreshTooltipPalette(app.palette());
     QCoreApplication::setApplicationName(QStringLiteral("myterm"));
 #ifdef MYTERM_BUILD_VERSION
     QCoreApplication::setApplicationVersion(QStringLiteral(MYTERM_BUILD_VERSION));
