@@ -311,6 +311,22 @@ impl Shared {
         self.command.signal();
         true
     }
+    fn close_input_clear(&self)->bool{
+        // Close admission must not wait on the PTY worker or inspect input
+        // bytes. A pending, contended, poisoned or closing queue cannot
+        // establish that the shell is idle.
+        self.commands.try_lock().is_ok_and(|q|!q.closed&&q.input.is_empty())
+    }
+    fn close_risk_with(&self, snapshot:impl FnOnce()->u32)->u32{
+        let retired=||self.exited.load(Ordering::Acquire)||self.stop.load(Ordering::Acquire);
+        if retired(){return close_guard::SAFE;}
+        if !self.close_input_clear(){return if retired(){close_guard::SAFE}else{close_guard::UNKNOWN};}
+        let mut risk=snapshot();
+        if risk==close_guard::SAFE&&!self.close_input_clear(){risk=close_guard::UNKNOWN;}
+        // Already-delivered kernel PTY input can start a job after this
+        // observation; no process freeze or extra descriptor is retained.
+        if retired(){close_guard::SAFE}else{risk}
+    }
     fn close_commands(&self) {
         // Publish closure under the admission lock before releasing storage;
         // callers racing process exit cannot refill the abandoned queue.
@@ -823,9 +839,7 @@ impl MytermSession {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_close_risk(s: *const MytermSession) -> u32 {
     let Some(s) = (unsafe { s.as_ref() }) else { return close_guard::UNKNOWN; };
-    if s.shared.exited.load(Ordering::Acquire)||s.shared.stop.load(Ordering::Acquire){return close_guard::SAFE;}
-    let risk=s.close_identity.as_ref().map_or(close_guard::UNKNOWN,close_guard::Identity::risk);
-    if s.shared.exited.load(Ordering::Acquire)||s.shared.stop.load(Ordering::Acquire){close_guard::SAFE}else{risk}
+    s.shared.close_risk_with(||s.close_identity.as_ref().map_or(close_guard::UNKNOWN,close_guard::Identity::risk))
 }
 // The terminal reports only an owned root child, never arbitrary app PID or
 // cached PGID. The compositor authenticates us and checks live tty/foreground
@@ -1358,6 +1372,27 @@ mod native_key;
 #[cfg(test)]
 mod command_queue_tests {
     use super::*;
+
+    #[test]
+    fn close_risk_protects_pending_or_contended_input_before_and_after_snapshot(){
+        let shared=Shared::new(Size::new(80,24).unwrap()).unwrap();
+        assert_eq!(shared.close_risk_with(||close_guard::SAFE),close_guard::SAFE);
+        assert!(shared.enqueue(b"synthetic",0));
+        assert_eq!(shared.close_risk_with(||panic!("pending input must fail closed before /proc")),close_guard::UNKNOWN);
+        mutex(&shared.commands).input.clear();
+        {
+            let _held=mutex(&shared.commands);
+            assert_eq!(shared.close_risk_with(||panic!("contended queue must not block")),close_guard::UNKNOWN);
+        }
+        assert_eq!(shared.close_risk_with(||{
+            assert!(shared.enqueue(b"race",0));
+            close_guard::SAFE
+        }),close_guard::UNKNOWN);
+        assert!(!mutex(&shared.commands).input.is_empty());
+        shared.exited.store(true,Ordering::Release);
+        let _held=mutex(&shared.commands);
+        assert_eq!(shared.close_risk_with(||panic!("exited pane should close immediately")),close_guard::SAFE);
+    }
 
     #[test]
     fn backpressure_growth_is_bounded_amortized_and_ordered() {
