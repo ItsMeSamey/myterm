@@ -65,6 +65,10 @@ void myterm_free(MytermSession *session); /* asynchronously retires PTY worker *
 /* Only after destroying every session on process shutdown; bounded wait. */
 int myterm_wait_workers(uint32_t timeout_ms);
 size_t myterm_cwd(MytermSession *, uint8_t *out, size_t capacity);
+enum { MYTERM_CLOSE_SAFE=0, MYTERM_CLOSE_RUNNING=1, MYTERM_CLOSE_UNKNOWN=2 };
+/* Explicit close-only, nonmutating process-state snapshot. Unknown requires
+   confirmation. Exited or already-retiring pane returns SAFE. */
+uint32_t myterm_close_risk(const MytermSession *);
 uint32_t myterm_foreground_codex(MytermSession *);
 /* Optional compositor active-pane lease. Returns nonblocking owned socket
    on success; caller waits for ACK and MUST shutdown/close on pane change,

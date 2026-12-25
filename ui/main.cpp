@@ -14,6 +14,10 @@
 #include <QClipboard>
 #include <QCommandLineParser>
 #include <QContextMenuEvent>
+#include <QCloseEvent>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QScopedValueRollback>
 #include <QFocusEvent>
 #include <QFontDatabase>
 #include <QFontMetrics>
@@ -437,6 +441,7 @@ public:
         if(contextMenu_)contextMenu_->close();
     }
     bool retired() const{return retired_;}
+    uint32_t closeRisk() const{return retired_||!session_?MYTERM_CLOSE_SAFE:myterm_close_risk(session_.get());}
     uint32_t clipboardShell() const{return retired_?0:myterm_clipboard_shell(session_.get());}
     int openClipboardLease() const{return retired_?-1:myterm_publish_clipboard_pane(session_.get());}
     void setClipboardRetiredCallback(std::function<void()> cb){clipboardRetired_=std::move(cb);}
@@ -2913,9 +2918,10 @@ public:
             [this]{newTab(1,true);},[this](int delta){dispatchUi(MYTERM_UI_OVERVIEW_CYCLE,0,delta);},
             [this](const QRegion &r){queueDamage(overview_,r);});
         newTabAction_ = shortcut(QStringLiteral("New tab"), QKeySequence(QStringLiteral("Ctrl+Shift+T")), [this] { newTab(1, true); });
-        shortcut("Close tab", QKeySequence("Ctrl+Shift+Q"), [this] {closeTab(tabs_->currentIndex());});
+        shortcut("Close tab", QKeySequence("Ctrl+Shift+Q"), [this] {closeTab(tabs_->currentIndex());})->setAutoRepeat(false);
         shortcut("New OS window", QKeySequence("Ctrl+Shift+N"), [this] { QProcess::startDetached(QCoreApplication::applicationFilePath(), {}); });
         closeAction_ = shortcut(QStringLiteral("Close pane / tab"), QKeySequence(QStringLiteral("Ctrl+Shift+W")), [this] { closePane(); });
+        closeAction_->setAutoRepeat(false);
         hSplitAction_ = shortcut(QStringLiteral("Split horizontally"), QKeySequence(QStringLiteral("Ctrl+Shift+Return")), [this] { split(Qt::Horizontal); });
         vSplitAction_ = shortcut(QStringLiteral("Split vertically"), QKeySequence(QStringLiteral("Ctrl+Alt+Return")), [this] { split(Qt::Vertical); });
         shortcut(QStringLiteral("Next tab"), QKeySequence(QStringLiteral("Ctrl+PageDown")), [this] {
@@ -2951,6 +2957,17 @@ public:
         return paneWidget(uiState().pane);
     }
     void updateActiveTitle(){const auto *view=activeView();const QString title=view&&!view->terminalTitle().isEmpty()?view->terminalTitle():QStringLiteral("MyTerm");if(windowTitle()!=title)setWindowTitle(title);}
+
+    static bool waitCloseRisk(TerminalView *view,uint32_t risk){
+        if(!view)return false;
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<2000){
+            QCoreApplication::processEvents();
+            if(view->closeRisk()==risk)return true;
+            QThread::msleep(5);
+        }
+        return false;
+    }
 
     bool verifyKittyBindings(bool dispatchKeyEvents) {
         auto *original = activeView(); if(!original) return false;
@@ -2995,6 +3012,7 @@ public:
             key(activeView(),Qt::Key_Tab,Qt::ControlModifier);
         } else { switchGroup(-1);switchGroup(1); }
         if(tabs_->currentIndex()!=index+1) return false;
+        if(!waitCloseRisk(added,MYTERM_CLOSE_SAFE))return false;
         key(added,Qt::Key_Q,mod);
         return tabs_->count()==before && tabs_->currentIndex()==index;
     }
@@ -3063,6 +3081,7 @@ public:
         choosePreview(frozenIndex);
         if(surface_->currentWidget()!=tabs_||overview_->frozenCells()!=0||activeView()!=inactive||
             !waitText(inactive,u"FROZEN_HIDDEN"))return false;
+        if(!waitCloseRisk(inactive,MYTERM_CLOSE_SAFE)||!waitCloseRisk(active,MYTERM_CLOSE_SAFE))return false;
         closePane(inactive);if(active&&!active->retired())closePane(active);
         dispatchUi(MYTERM_UI_SELECT_GROUP,originalGroup);
         fprintf(stderr,"Overview compact groups live/frozen PTY, Kitty placeholder, cache release PASS (retained=%zu bytes)\n",retained);
@@ -3482,6 +3501,7 @@ public:
         dispatchUi(MYTERM_UI_SELECT_GROUP,myterm_ui_group_id(model_.get(),uint32_t(original)),0); originalView->setFocus();
         toggleOverview();
         int i=find(splitView);if(i<0)return false;
+        if(!waitCloseRisk(splitView,MYTERM_CLOSE_SAFE)||!waitCloseRisk(added,MYTERM_CLOSE_SAFE))return false;
         overview_->ensureVisible(i);click(overview_->cardRect(i).center(),Qt::MiddleButton);
         if(surface_->currentWidget()!=overview_||totalViews()!=total+1||find(splitView)>=0||find(originalView)<0||find(added)<0||!overview_->verifyZeroPadding())return false;
         i=find(added);overview_->ensureVisible(i);click(overview_->closeRect(i).center(),Qt::LeftButton);
@@ -3567,6 +3587,7 @@ public:
         if(!origin->sendInput("printf '\\033]777;notify;old origin;close me\\007'\n")
            ||!wait([&]{return sink.received==before+2;}))return false;
         QCoreApplication::processEvents();
+        if(!waitCloseRisk(origin,MYTERM_CLOSE_SAFE))return false;
         closePane(origin);
         if(activeView()!=other)return false;
         newTab(1,true);auto *replacement=activeView();
@@ -3612,7 +3633,7 @@ public:
             if(!font||font.get()==first->fontIdentity())return false;
         }
         pruneFontSets();
-        switchGroup(1);if(activeView()!=second)return false;
+        switchGroup(1);if(activeView()!=second||!waitCloseRisk(second,MYTERM_CLOSE_SAFE))return false;
         closeTab(tabs_->currentIndex());
         if(activeView()!=first||!first->fontIdentity()||tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
         std::weak_ptr<const FontSet> lastFont=first->fontLease();
@@ -3630,8 +3651,10 @@ public:
         newTab(1,true);auto *second=activeView();if(!second||second==first)return false;
         if(!second->sendInput("printf '\\033]2;MyTerm title two\\007'\n")||!wait([&]{return windowTitle()=="MyTerm title two";}))return false;
         if(!first->sendInput("printf '\\033]2;MyTerm title hidden\\007'\n")||!wait([&]{return first->terminalTitle()=="MyTerm title hidden";})||windowTitle()!="MyTerm title two")return false;
+        if(!waitCloseRisk(second,MYTERM_CLOSE_SAFE))return false;
         closeTab(tabs_->currentIndex());if(activeView()!=first||windowTitle()!="MyTerm title hidden")return false;
         if(!first->sendInput("printf '\\033c'\n")||!wait([&]{return windowTitle()=="MyTerm";}))return false;
+        if(!waitCloseRisk(first,MYTERM_CLOSE_SAFE))return false;
         closeTab(tabs_->currentIndex());return tabs_->count()==before;
     }
     bool verifyAppMouse() {
@@ -3640,6 +3663,7 @@ public:
         if(tabs_->count()!=before+1)return false;
         auto *view=currentViews().value(0);
         const bool ok=view && view->verifyAppMouseRouting();
+        if(!waitCloseRisk(view,MYTERM_CLOSE_SAFE))return false;
         closeTab(tabs_->currentIndex());
         return ok && tabs_->count()==before && tabs_->currentIndex()==original;
     }
@@ -3674,8 +3698,17 @@ public:
         // Both shells have ignored HUP and entered a live loop; a synchronous
         // destructor would wait the 150ms grace twice. Force deferred deletion
         // here, exactly as the Qt event loop would on returning from close.
-        QElapsedTimer close;close.start();
+        QElapsedTimer close;bool confirmed=false;
+        QTimer response;response.setSingleShot(true);
+        connect(&response,&QTimer::timeout,&response,[&]{
+            if(auto *box=findChild<QMessageBox*>(QStringLiteral("mytermRunningClose"))){
+                if(auto *button=box->findChild<QPushButton*>(QStringLiteral("mytermConfirmClose"))){
+                    confirmed=true;close.start();button->click();
+                }else box->reject();
+            }
+        });response.start(0);
         closeTab(tabs_->currentIndex());
+        if(!confirmed)return false;
         QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
         const auto elapsed=close.elapsed();
         if(tabs_->count()!=before||activeView()!=original||retired[0]||retired[1])return false;
@@ -3692,6 +3725,86 @@ public:
             return true;
         },2000))return false;
         fprintf(stderr,"MyTerm real two-pane retirement PASS (GUI close %lldms, both shells reaped)\n",static_cast<long long>(elapsed));
+        return true;
+    }
+
+    bool verifyCloseConfirmation(){
+        if(qEnvironmentVariable("MYTERM_PRIVATE_CLOSE_TEST")!="1"||
+           qEnvironmentVariable("HOME")!="/fixture/home"||QFileInfo::exists("/home/a"))return false;
+        const int before=tabs_->count();
+        const unsigned total=totalViews();
+        auto respond=[](Window &owner,bool expected,bool accept,auto action){
+            bool shown=false,correct=false;
+            QTimer timer;timer.setSingleShot(true);
+            QObject::connect(&timer,&QTimer::timeout,&timer,[&]{
+                auto *box=owner.findChild<QMessageBox*>(QStringLiteral("mytermRunningClose"));
+                if(!box){
+                    if(auto *other=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))other->reject();
+                    return;
+                }
+                shown=true;
+                auto *cancel=box->button(QMessageBox::Cancel);
+                auto *yes=box->findChild<QPushButton*>(QStringLiteral("mytermConfirmClose"));
+                correct=cancel&&yes&&box->defaultButton()==cancel&&box->escapeButton()==cancel;
+                if(correct){if(accept)yes->click();else cancel->click();}
+                else box->reject();
+            });
+            timer.start(0);action();
+            return shown==expected&&(!shown||correct);
+        };
+        auto busy=[&](TerminalView *view,const QByteArray &command){
+            return waitCloseRisk(view,MYTERM_CLOSE_SAFE)&&view->sendInput(command)&&waitCloseRisk(view,MYTERM_CLOSE_RUNNING);
+        };
+        auto idleClose=[&]{
+            newTab(1,true);auto *view=activeView();
+            return waitCloseRisk(view,MYTERM_CLOSE_SAFE)&&respond(*this,false,false,[&]{closeTab(tabs_->currentIndex());})&&tabs_->count()==before;
+        };
+        if(!idleClose())return false;
+
+        newTab(1,true);QPointer<TerminalView> view=activeView();
+        if(!view||!busy(view,"sleep 30\n"))return false;
+        const auto id=view->paneId();
+        if(!respond(*this,true,false,[&]{closeAction_->trigger();})||!view||view->retired()||activeView()!=view||view->closeRisk()!=MYTERM_CLOSE_RUNNING)return false;
+        if(!view->sendInput(QByteArray(1,char(3)))||!waitCloseRisk(view,MYTERM_CLOSE_SAFE)||!busy(view,"sleep 30 &\n"))return false;
+        // Middle click and X both address the captured overview pane, not
+        // whatever currently has keyboard focus. Cancel preserves the job.
+        toggleOverview();
+        auto index=[&]{for(int i=0;i<overview_->entries().size();++i)if(overview_->entries()[i].view==view)return i;return -1;};
+        auto click=[&](QPoint point,Qt::MouseButton button){
+            QMouseEvent e(QEvent::MouseButtonPress,point,overview_->mapToGlobal(point),button,button,Qt::NoModifier);
+            QApplication::sendEvent(overview_,&e);
+        };
+        int i=index();if(i<0)return false;overview_->ensureVisible(i);
+        if(!respond(*this,true,false,[&]{click(overview_->cardRect(i).center(),Qt::MiddleButton);})||index()<0||!uiState().overview||view->retired())return false;
+        i=index();overview_->ensureVisible(i);
+        if(!respond(*this,true,false,[&]{click(overview_->closeRect(i).center(),Qt::LeftButton);})||index()<0||!uiState().overview||view->closeRisk()!=MYTERM_CLOSE_RUNNING)return false;
+        hideOverview();
+        if(!view->sendInput("kill $!; wait $! 2>/dev/null\n")||!waitCloseRisk(view,MYTERM_CLOSE_SAFE))return false;
+        if(!respond(*this,false,false,[&]{closeAction_->trigger();})||livePane(id)||totalViews()!=total)return false;
+
+        // One group confirmation protects all panes, with actual Cancel
+        // leaving both foreground jobs untouched and Accept retiring them.
+        newTab(2,true);auto group=currentViews();
+        if(group.size()!=2)return false;
+        for(auto *pane:group)if(!busy(pane,"sleep 30\n"))return false;
+        QAction *tabClose=nullptr;
+        for(auto *action:actions())if(action->shortcut()==QKeySequence("Ctrl+Shift+Q"))tabClose=action;
+        if(!tabClose||!respond(*this,true,false,[&]{tabClose->trigger();})||currentViews()!=group)return false;
+        for(auto *pane:group)if(pane->retired()||pane->closeRisk()!=MYTERM_CLOSE_RUNNING)return false;
+        if(!respond(*this,true,true,[&]{tabClose->trigger();})||tabs_->count()!=before||totalViews()!=total)return false;
+        fprintf(stderr,"MYTERM_CLOSE_CONFIRM_PANE_OVERVIEW_TAB_PASS\n");
+
+        // A real separate window's closeEvent has the same aggregate
+        // prompt, including the window-manager close route.
+        Window separate(QByteArray("/"),QByteArray("/bin/sh"),32,2,false,QSize(640,400),uiState().font);
+        separate.show();auto panes=separate.currentViews();
+        if(panes.size()!=2)return false;
+        for(auto *pane:panes)if(!busy(pane,"sleep 30\n"))return false;
+        bool closed=false;
+        if(!respond(separate,true,false,[&]{closed=separate.close();})||closed||!separate.isVisible()||separate.totalViews()!=2)return false;
+        for(auto *pane:panes)if(pane->retired()||pane->closeRisk()!=MYTERM_CLOSE_RUNNING)return false;
+        if(!respond(separate,true,true,[&]{closed=separate.close();})||!closed||separate.isVisible())return false;
+        fprintf(stderr,"MYTERM_CLOSE_CONFIRM_WINDOW_AGGREGATE_PASS\n");
         return true;
     }
 
@@ -3718,6 +3831,7 @@ public:
         if(views.size()!=2 || !finishTestShell(views[1]))return false;
         sendKey(views[1],Qt::Key_Escape);
         if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
+        if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
         closeTab(tabs_->currentIndex());
         if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
         // Real interactive shell EOF: the first Ctrl+D belongs to the live
@@ -3787,6 +3901,15 @@ public:
     }
 
 protected:
+    void closeEvent(QCloseEvent *event)override{
+        // The reducer already retired every pane before its final window
+        // close. Do not prompt a second time after an admitted pane/group.
+        if(projecting_&&uiState().panes==0){QMainWindow::closeEvent(event);return;}
+        if(projecting_||confirmingClose_){event->ignore();return;}
+        const auto ids=allPaneIds();
+        if(ids.size()!=uiState().panes||!confirmClose(ids,CloseScope::Window)||ids!=allPaneIds()){event->ignore();return;}
+        QMainWindow::closeEvent(event);
+    }
     void showEvent(QShowEvent *event) override {
         QMainWindow::showEvent(event);
         if(windowHandle()){
@@ -4082,8 +4205,66 @@ private:
     void switchGroup(int offset){dispatchUi(MYTERM_UI_SWITCH_GROUP,0,offset);}
     void cyclePane(int offset){dispatchUi(MYTERM_UI_CYCLE_PANE,0,offset);}
     void split(Qt::Orientation value){dispatchUi(MYTERM_UI_SPLIT,0,value==Qt::Vertical?2:1);}
-    void closeTab(int index){if(index>=0){const auto id=myterm_ui_group_id(model_.get(),uint32_t(index));if(id)dispatchUi(MYTERM_UI_CLOSE_GROUP,id);}}
-    void closePane(TerminalView *requested=nullptr){dispatchUi(MYTERM_UI_CLOSE_PANE,requested?requested->paneId():0);}
+    enum class CloseScope{Pane,Tab,Window};
+    std::vector<uint32_t> groupPaneIds(uint32_t group)const{
+        if(!group)return {};
+        const auto count=myterm_ui_group_panes(model_.get(),group,nullptr,0);
+        std::vector<uint32_t> ids(count);
+        if(count)myterm_ui_group_panes(model_.get(),group,ids.data(),ids.size());
+        return ids;
+    }
+    std::vector<uint32_t> allPaneIds()const{
+        const auto state=uiState();std::vector<uint32_t> ids;ids.reserve(state.panes);
+        for(uint32_t i=0;i<state.groups;++i){
+            const auto group=groupPaneIds(myterm_ui_group_id(model_.get(),i));
+            ids.insert(ids.end(),group.begin(),group.end());
+        }
+        return ids;
+    }
+    bool confirmClose(const std::vector<uint32_t> &ids,CloseScope scope){
+        if(confirmingClose_)return false;
+        uint32_t risk=MYTERM_CLOSE_SAFE;
+        for(uint32_t id:ids){
+            auto *view=paneWidget(id);
+            if(!view)return false;
+            const auto current=view->closeRisk();
+            if(current==MYTERM_CLOSE_RUNNING){risk=current;break;}
+            if(current!=MYTERM_CLOSE_SAFE)risk=MYTERM_CLOSE_UNKNOWN;
+        }
+        if(risk==MYTERM_CLOSE_SAFE)return true;
+        QScopedValueRollback<bool> guard(confirmingClose_,true);
+        const QString label=scope==CloseScope::Pane?tr("Close Pane"):
+            scope==CloseScope::Tab?tr("Close Tab"):tr("Close Window");
+        QMessageBox box(QMessageBox::Warning,label+QStringLiteral("?"),
+            risk==MYTERM_CLOSE_RUNNING?
+                tr("Commands are still running. Closing this terminal may interrupt them."):
+                tr("MyTerm cannot determine whether commands are still running. Closing this terminal may interrupt them."),
+            QMessageBox::NoButton,this);
+        box.setObjectName(QStringLiteral("mytermRunningClose"));
+        box.setTextFormat(Qt::PlainText);
+        auto *cancel=box.addButton(QMessageBox::Cancel);
+        auto *accept=box.addButton(label,QMessageBox::DestructiveRole);
+        accept->setObjectName(QStringLiteral("mytermConfirmClose"));
+        box.setDefaultButton(cancel);box.setEscapeButton(cancel);
+        box.exec();
+        return box.clickedButton()==accept;
+    }
+    void closeTab(int index){
+        if(index<0||confirmingClose_)return;
+        const auto id=myterm_ui_group_id(model_.get(),uint32_t(index));
+        const auto ids=groupPaneIds(id);
+        if(!ids.empty()&&confirmClose(ids,CloseScope::Tab)&&ids==groupPaneIds(id))
+            dispatchUi(MYTERM_UI_CLOSE_GROUP,id);
+    }
+    void closePane(TerminalView *requested=nullptr){
+        if(confirmingClose_)return;
+        // Freeze the actual target before entering a modal loop. A
+        // notification/focus change cannot redirect an accepted close.
+        const auto state=uiState();
+        const uint32_t id=requested?requested->paneId():(state.overview?state.overview_selected:state.pane);
+        if(!livePane(id))return;
+        if(confirmClose({id},CloseScope::Pane)&&livePane(id))dispatchUi(MYTERM_UI_CLOSE_PANE,id);
+    }
     void changeAllFonts(int step){dispatchUi(MYTERM_UI_FONT_ALL,0,step);}
     unsigned totalViews()const{return uiState().panes;}
     void restoreAllPanes(){dispatchUi(MYTERM_UI_UNZOOM);}
@@ -4149,7 +4330,7 @@ private:
     Overview *overview_=nullptr;
     std::unique_ptr<MytermUiModel,UiDeleter> model_;
     QHash<uint32_t,QPointer<QWidget>> widgets_,groupRoots_;
-    bool projecting_=false;
+    bool projecting_=false,confirmingClose_=false;
     QAction *newTabAction_ = nullptr, *closeAction_ = nullptr,
             *hSplitAction_ = nullptr, *vSplitAction_ = nullptr, *zoomAction_ = nullptr;
     QByteArray cwd_, shell_;
@@ -4214,9 +4395,10 @@ int main(int argc, char **argv) {
     QCommandLineOption themeTest("theme-test","Verify real live platform palette and style changes using a private application fixture");
     QCommandLineOption notificationTest("self-test-notifications","Verify actual D-Bus delivery on an expressly private test bus");
     QCommandLineOption retireTest("retire-test","Verify nonblocking pane-group retirement and PTY reaping (private fixture)");
+    QCommandLineOption closeTest("close-confirmation-test","Verify native close confirmations on owned synthetic PTYs (private fixture)");
     QCommandLineOption protocolTest("protocol-test","Run deterministic VT and image protocol assertions without a display");
     QCommandLineOption emitTest("emit-test","Display a color/Unicode/Kitty PNG gallery in the current terminal");
-    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest, themeTest, retireTest});
+    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest, themeTest, retireTest, closeTest});
     parser.process(app);
     bool ok = false;
     uint lines = parser.value(history).toUInt(&ok);
@@ -4242,7 +4424,9 @@ int main(int argc, char **argv) {
     const bool damageTesting=parser.isSet(damageTest);
     const bool themeTesting=parser.isSet(themeTest);
     const bool retireTesting=parser.isSet(retireTest);
-    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting || themeTesting || retireTesting;
+    const bool closeTesting=parser.isSet(closeTest);
+    if(closeTesting&&(qEnvironmentVariable("MYTERM_PRIVATE_CLOSE_TEST")!="1"||qEnvironmentVariable("HOME")!="/fixture/home"||QFileInfo::exists("/home/a")))return 2;
+    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting || themeTesting || retireTesting || closeTesting;
     // Declared before Window so Qt destroys all widgets/sessions first (also
     // on early return). Only process exit, not a pane close or event, waits
     // for the existing PTY workers to finish their bounded shutdown grace.
@@ -4267,6 +4451,9 @@ int main(int argc, char **argv) {
     }
     if(retireTesting){
         return window.verifyNonblockingRetire()?0:1;
+    }
+    if(closeTesting){
+        return paneCount==1&&window.verifyCloseConfirmation()?0:1;
     }
     if(themeTesting){
         const auto requested=qEnvironmentVariable("QT_STYLE_OVERRIDE");

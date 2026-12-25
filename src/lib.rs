@@ -1,6 +1,7 @@
 //! Small Linux PTY/event-loop frontend around libghostty-vt's renderer-independent grid.
 //! Qt sees only the current viewport and owns its own reusable paint buffer.
 mod clipboard_authority;
+mod close_guard;
 mod ghostty;
 mod grapheme_view;
 pub use grapheme_view::MytermGraphemes;
@@ -342,6 +343,7 @@ pub struct MytermSession {
     worker: Option<JoinHandle<()>>,
     shell_pid: u32,
     clipboard_pty_verified: bool,
+    close_identity: Option<close_guard::Identity>,
 }
 
 fn spawn_pty(size: Size, cwd: Option<PathBuf>, shell: Option<String>) -> io::Result<(File, Child)> {
@@ -733,14 +735,14 @@ impl MytermSession {
         )?));
         // Keep child in a guarded slot until the worker is successfully spawned.
         let resources = Arc::new(Mutex::new(Some(spawn_pty(size, cwd, shell)?)));
-        let (shell_pid, clipboard_pty_verified) = {
+        let (shell_pid, clipboard_pty_verified, close_identity) = {
             let r = mutex(&resources);
             let (master, child) = r.as_ref().unwrap();
             // spawn() returns after pre_exec setsid/TIOCSCTTY succeeded.
             // Check actual kernel foreground group on our owned PTY before
             // transferring the sole master FD to the PTY worker. No extra FD
             // or periodic /proc polling; WM validates foreground jobs live.
-            (child.id(), unsafe { libc::tcgetpgrp(master.as_raw_fd()) } > 0)
+            (child.id(), unsafe { libc::tcgetpgrp(master.as_raw_fd()) } > 0, close_guard::Identity::capture(child.id()))
         };
         let worker_resources = resources.clone();
         let s = shared.clone();
@@ -761,6 +763,7 @@ impl MytermSession {
                 worker: Some(handle),
                 shell_pid,
                 clipboard_pty_verified,
+                close_identity,
             }),
             Err(error) => {
                 if let Some((master, child)) = mutex(&resources).take() {
@@ -814,6 +817,15 @@ impl MytermSession {
         let (_, session, fg) = process_groups(self.shell_pid)?;
         (session == self.shell_pid && fg != 0).then_some(fg)
     }
+}
+/// Snapshot close-time risk for an owned PTY session. No process writes,
+/// arguments, signals, extra PTY handles, or background polling.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_close_risk(s: *const MytermSession) -> u32 {
+    let Some(s) = (unsafe { s.as_ref() }) else { return close_guard::UNKNOWN; };
+    if s.shared.exited.load(Ordering::Acquire)||s.shared.stop.load(Ordering::Acquire){return close_guard::SAFE;}
+    let risk=s.close_identity.as_ref().map_or(close_guard::UNKNOWN,close_guard::Identity::risk);
+    if s.shared.exited.load(Ordering::Acquire)||s.shared.stop.load(Ordering::Acquire){close_guard::SAFE}else{risk}
 }
 // The terminal reports only an owned root child, never arbitrary app PID or
 // cached PGID. The compositor authenticates us and checks live tty/foreground
@@ -1546,7 +1558,7 @@ mod exited_history_tests {
         // it may not decode/hold the pane after logical retirement.
         let session = MytermSession {
             shared: shared.clone(), terminal: terminal.clone(), worker: None,
-            shell_pid: 0, clipboard_pty_verified: false,
+            shell_pid: 0, clipboard_pty_verified: false, close_identity: None,
         };
         {
             let mut b = mutex(&terminal);
