@@ -1594,8 +1594,8 @@ protected:
         // after frame dispatch deferred a contended snapshot. Do not turn
         // that BUSY receipt back into a blocking input synchronization:
         // paint the previous complete viewport until the unlock edge.
-        if(snapshotDirty_)refresh(true,true);
         if (!fontSet_) updateMetrics();
+        if(snapshotDirty_)refresh(true,true);
         QPainter painter(this);
         paintContents(painter,event->region());
         if(scrollThumbVisible_&&meta_.history_size){
