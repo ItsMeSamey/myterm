@@ -367,6 +367,34 @@ std::shared_ptr<const FontSet> sharedFonts(int points, const QPaintDevice *devic
 }
 
 
+// Exceptional post-reap resize failure: publish the actual complete grid
+// and exit status, never overlay the footer on text. A later real readiness
+// edge permits one additional attempt, not a timer or perpetual retry.
+struct ExitFooterRetry {
+    bool pending=false,ready=false;
+    constexpr void readiness(){if(pending)ready=true;}
+    constexpr bool admitted()const{return pending&&ready;}
+    constexpr void clear(){pending=false;ready=false;}
+    constexpr void complete(bool firstExit,bool retried,bool exact){
+        if(firstExit){pending=!exact;ready=false;}
+        else if(retried||exact)clear();
+    }
+};
+static_assert([]{
+    ExitFooterRetry p;
+    p.complete(true,false,false); // synthetic resize failure
+    if(p.admitted())return false; // no retry from the same receipt
+    p.readiness();
+    if(!p.admitted())return false;
+    p.complete(false,true,false); // second failure consumes the one retry
+    p.readiness();
+    if(p.admitted())return false;
+    p.complete(true,false,false); // independent first-exit admission
+    p.complete(false,false,true); // changed geometry already succeeded
+    p.readiness();
+    return !p.admitted();
+}());
+
 class TerminalView final : public QWidget {
     struct PaintWork { size_t bgCells=0, fgCells=0, grayPixels=0; };
 public:
@@ -411,7 +439,7 @@ public:
                     renderExitReported_=true;
                     armReleasedWorkerCacheRetry();
                 }
-                snapshotDirty_=true;
+                snapshotDirty_=true;exitFooterRetry_.readiness();
                 if(visualSuspended_)return;
                 if(isVisible()){
                     if(refreshCallback_)refreshCallback_();
@@ -1790,7 +1818,7 @@ protected:
         // Hidden tabs retain only the Rust model, not a duplicate visual grid.
         std::vector<MytermCell>().swap(cells_);
         graphemes_.reset();
-        meta_ = {};
+        meta_ = {};exitFooterRetry_.clear();
         if(!retired_&&!visualSuspended_)clearSelection();
         fontSet_.reset();
         pruneFontSets();
@@ -2118,10 +2146,11 @@ private:
         const auto previousImage=imageRevision_;
         const int exitCols=std::clamp((width()-2*margin)/cellWidth_,2,maxCols);
         const int exitRows=std::clamp((height()-2*margin-exitFooterHeight(true))/cellHeight_,1,maxRows);
+        const bool footerRetry=nonblocking&&previous.exited&&exitFooterRetry_.admitted();
         const auto snapshot=[&](bool force){
             if(nonblocking)return myterm_try_snapshot_update_graphemes(session_.get(),cells_.data(),cells_.size(),&current,
                 force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&graphics,&graphemes_.store,
-                previous.exited,exitCols,exitRows);
+                footerRetry?0:previous.exited,exitCols,exitRows);
             return myterm_snapshot_update_graphemes(session_.get(),cells_.data(),cells_.size(),&current,
                 force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&graphics,&graphemes_.store);
         };
@@ -2152,11 +2181,17 @@ private:
         }
         if(!required || required!=size_t(current.cols)*current.rows)return;
         snapshotDirty_=false;
-        if(nonblocking&&current.exited&&!previous.exited){
-            // The core admitted the real footer geometry before consuming
-            // damage, under the same lock as the completed snapshot.
-            requestedCols_=int(current.cols);requestedRows_=int(current.rows);
-            selectionScrollTimer_.stop();
+        if(current.exited){
+            const bool firstExit=!previous.exited;
+            const bool exact=current.cols==uint32_t(exitCols)&&current.rows==uint32_t(exitRows);
+            exitFooterRetry_.complete(firstExit,footerRetry,exact);
+            if(nonblocking&&(firstExit||footerRetry)){
+                // A successful reflow admitted real footer geometry in the
+                // same snapshot. On failure retain the actual old dimensions
+                // so a later real widget resize can still admit the target.
+                requestedCols_=int(current.cols);requestedRows_=int(current.rows);
+                selectionScrollTimer_.stop();
+            }
         }
         const bool geometry=current.cols!=previous.cols||current.rows!=previous.rows;
         const bool moved=current.display_offset!=previous.display_offset;
@@ -2429,6 +2464,7 @@ private:
     int sentCellWidth_ = 0, sentCellHeight_ = 0;
     bool snapshotDirty_=false,snapshotQueued_=false,imageRecoveryQueued_=false,visualSuspended_=false,livePreview_=false;
     uint64_t imageRevision_=0,releaseToken_=0,releaseRetryToken_=0;
+    ExitFooterRetry exitFooterRetry_;
 };
 
 // MyWM's optional clipboard authority is a lease tied to the control

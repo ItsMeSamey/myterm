@@ -1291,6 +1291,10 @@ unsafe fn snapshot_update_graphemes_locked(
     }
     needed
 }
+fn exit_snapshot_capacity(current:Size,target:Size,resize:bool)->usize{
+    let current=(current.cols*current.rows) as usize;
+    if resize {current.max((target.cols*target.rows) as usize)}else{current}
+}
 /// Frame-dispatch snapshot only. BUSY and insufficient capacity leave all
 /// outputs, dirty spans, selection projection and grapheme ownership alone.
 /// A post-reap footer resize is admitted in the SAME terminal-lock scope.
@@ -1313,18 +1317,22 @@ pub unsafe extern "C" fn myterm_try_snapshot_update_graphemes(
     };
     s.shared.snapshot_waiting.store(false,Ordering::SeqCst);
     let exited=s.shared.exited.load(Ordering::Acquire);
-    let resize=exited&&previous_exited==0&&!s.shared.stop.load(Ordering::Acquire);
-    let size=if resize {exit_size}else{b.viewport_size()};
-    let needed=(size.cols*size.rows) as usize;
+    let old_size=b.viewport_size();
+    let resize=exited&&previous_exited==0&&!s.shared.stop.load(Ordering::Acquire)
+        &&old_size!=exit_size;
+    // Reserve for either truthful result before attempting reflow. If the
+    // native resize fails, snapshot the old actual geometry and exit status
+    // together (the GUI won't overlay the footer on those cells). Do not
+    // make another failed reflow merely to resolve a capacity query.
+    let needed=exit_snapshot_capacity(old_size,exit_size,resize);
     if cells.is_null()||capacity<needed{return needed;}
+    // Reflow itself is still synchronous once the lock has been acquired;
+    // the nonblocking guarantee concerns waiting on the worker's lock.
     let mut force=false;
-    if resize&&b.resize(size).is_ok(){
-        *mutex(&s.shared.size)=size;
+    if resize&&b.resize(exit_size).is_ok(){
+        *mutex(&s.shared.size)=exit_size;
         force=true;
     }
-    let size=b.viewport_size();
-    let needed=(size.cols*size.rows) as usize;
-    if capacity<needed{return needed;}
     let result=unsafe{snapshot_update_graphemes_locked(&mut b,cells,capacity,meta,
         if force{0}else{previous_cols},if force{0}else{previous_rows},
         damage,spans,if force{0}else{previous_image},image,store)};
@@ -1530,6 +1538,18 @@ mod command_queue_tests {
     use super::*;
 
     #[test]
+    fn exit_snapshot_capacity_covers_failed_and_successful_reflow() {
+        let current=Size::new(8,4).unwrap();
+        let shrink=Size::new(8,3).unwrap();
+        let grow=Size::new(12,5).unwrap();
+        // No actual OOM: prove that both possible complete output geometries
+        // fit before a resize attempt, including a failed shrinking reflow.
+        assert_eq!(exit_snapshot_capacity(current,shrink,true),32);
+        assert_eq!(exit_snapshot_capacity(current,grow,true),60);
+        assert_eq!(exit_snapshot_capacity(current,grow,false),32);
+    }
+
+    #[test]
     fn visible_snapshot_busy_preserves_outputs_and_unlock_readmits_exact_frame() {
         let size=Size::new(8,4).unwrap();
         let shared=Arc::new(Shared::new(size).unwrap());
@@ -1602,7 +1622,7 @@ mod command_queue_tests {
         let old_meta=(meta.cols,meta.rows,meta.exited);
         let mut tiny=vec![MytermCell::default();1];
         assert_eq!(snap(&mut tiny,&mut meta,&mut damage,&mut spans,&mut graphics,
-            &mut store,(8,4,0),(8,3)),24);
+            &mut store,(8,4,0),(8,3)),32);
         assert_eq!((meta.cols,meta.rows,meta.exited),old_meta);
         assert_eq!(mutex(&session.terminal).viewport_size().rows,4);
         assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
