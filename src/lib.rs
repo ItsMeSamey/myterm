@@ -1591,8 +1591,13 @@ mod command_queue_tests {
         let mut held=mutex(&session.terminal);
         held.write(b"\x1b[HNEW");
         shared.ready.drain();
-        assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
-            &mut store,(8,4,0),(8,3)),usize::MAX);
+        // Frame dispatch and an independently admitted paint may each
+        // attempt this same dirty viewport before the background unlock.
+        // Both defer, with one readiness receipt and no output mutation.
+        for _ in 0..2 {
+            assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
+                &mut store,(8,4,0),(8,3)),usize::MAX);
+        }
         assert_eq!(cells,old);
         assert_eq!((meta.cols,meta.rows,meta.generation,meta.cursor_col,meta.exited),old_meta);
         assert_eq!(store,old_store);assert_eq!(damage,old_damage);
@@ -1608,7 +1613,10 @@ mod command_queue_tests {
             fd.revents&libc::POLLIN!=0
         };
         assert!(!ready());drop(held);drop(wake);assert!(ready());
-        shared.ready.drain();drop(SnapshotUnlockWake(&shared));assert!(!ready());
+        let mut receipts=0u64;
+        assert_eq!(unsafe{libc::read(shared.ready.fd(),(&mut receipts as *mut u64).cast(),8)},8);
+        assert_eq!(receipts,1,"contended frame and paint coalesce");
+        drop(SnapshotUnlockWake(&shared));assert!(!ready());
         assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
             &mut store,(8,4,0),(8,3)),32);
         assert_eq!(cells[0].ch,'N' as u32);

@@ -1590,7 +1590,11 @@ public:
 protected:
     void paintEvent(QPaintEvent *event) override {
         if(retired_||visualSuspended_)return;
-        syncPending();
+        // An unrelated expose/cursor/selection damage can reach paint even
+        // after frame dispatch deferred a contended snapshot. Do not turn
+        // that BUSY receipt back into a blocking input synchronization:
+        // paint the previous complete viewport until the unlock edge.
+        if(snapshotDirty_)refresh(true,true);
         if (!fontSet_) updateMetrics();
         QPainter painter(this);
         paintContents(painter,event->region());
