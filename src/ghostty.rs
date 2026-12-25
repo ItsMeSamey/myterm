@@ -1312,7 +1312,11 @@ impl Backend {
             // The worker already waits for an admitted deadline. Wake it only
             // when the deadline changes, including cancellation, not for each
             // PTY read or viewport access while that deadline is pending.
-            if self.compression_due != previous {
+            if self.shared.exited.load(Ordering::Acquire) {
+                if let Some(due) = self.compression_due {
+                    super::retained_history::schedule(&self.shared, due);
+                }
+            } else if self.compression_due != previous {
                 self.shared.command.signal();
             }
         }
@@ -1342,6 +1346,17 @@ impl Backend {
     // delay for this final pass, but keep the same bounded native step.
     pub(super) fn finish_history_step(&mut self) -> bool {
         self.compression_due.is_some() && self.compression_step(Instant::now())
+    }
+    pub(super) fn retained_compression_deadline(&self) -> Option<Instant> {
+        self.compression_due
+    }
+    // The shared retired-pane worker services only history, never animation
+    // or render-hold events. It performs at most one native page step.
+    pub(super) fn service_retained_compression(&mut self, now: Instant) -> Option<Instant> {
+        if self.compression_due.is_some_and(|due| due <= now) {
+            self.compression_step(now);
+        }
+        self.compression_due
     }
     pub fn run_timeouts(&mut self) {
         let now = Instant::now();

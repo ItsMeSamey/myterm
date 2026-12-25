@@ -14,6 +14,7 @@ pub use grapheme_view::MytermGraphemes;
 mod ghostty_ffi;
 mod ghostty_png;
 mod protocol_test;
+mod retained_history;
 pub use ghostty::{MytermImage, MytermMemory};
 use std::ffi::c_void;
 use std::os::unix::process::ExitStatusExt;
@@ -30,7 +31,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
@@ -228,6 +229,10 @@ struct Shared {
     stop: AtomicBool,
     exited: AtomicBool,
     exit_code: AtomicU32,
+    // Set once at PTY exit before publishing exited. The queue cannot keep
+    // an abandoned pane alive between compression steps.
+    retained_terminal: OnceLock<Weak<Mutex<ghostty::Backend>>>,
+    retained_maintenance: AtomicBool,
 }
 impl Shared {
     fn new(size: Size) -> io::Result<Self> {
@@ -246,6 +251,8 @@ impl Shared {
             stop: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             exit_code: AtomicU32::new(UNKNOWN_EXIT),
+            retained_terminal: OnceLock::new(),
+            retained_maintenance: AtomicBool::new(false),
         })
     }
     // Ordinary visual updates are distinct from protocol mailboxes and
@@ -667,9 +674,29 @@ fn worker(
         drop(child);
     }
     drop(pidfd);
+    // Reserve ownership before publishing exit: activity during the bounded
+    // final PTY pass must coalesce behind it, not start a second worker.
+    let _ = shared.retained_terminal.set(retained.clone());
+    shared.retained_maintenance.store(true, Ordering::Release);
     publish_exit(&shared, result);
     if !shared.stop.load(Ordering::Acquire) {
-        compact_retained_history(&shared, retained);
+        compact_retained_history(&shared, retained.clone());
+    }
+    if shared.stop.load(Ordering::Acquire) {
+        shared.retained_maintenance.store(false, Ordering::Release);
+        return;
+    }
+    if let Some(terminal) = retained.upgrade() {
+        let backend = mutex(&terminal);
+        // Serialize the handoff with all later activity admission. A
+        // deadline left behind by the bounded pass, or a concurrent UI
+        // resize/scroll, must not be lost when the PTY worker returns.
+        shared.retained_maintenance.store(false, Ordering::Release);
+        if let Some(due) = backend.retained_compression_deadline() {
+            retained_history::schedule(&shared, due);
+        }
+    } else {
+        shared.retained_maintenance.store(false, Ordering::Release);
     }
 }
 
@@ -748,6 +775,7 @@ impl MytermSession {
     fn request_stop(&self) {
         if !self.shared.stop.swap(true, Ordering::AcqRel) {
             self.shared.command.signal();
+            retained_history::cancel(&self.shared);
         }
     }
 }
@@ -1485,6 +1513,67 @@ mod exited_history_tests {
         assert_eq!(b.selection_copy().unwrap(), b"history");
         b.resize(Size::new(100, 30).unwrap()).unwrap();
         assert_eq!(b.selection_copy().unwrap(), b"history");
+        b.scroll(None);
+        // PTY worker has joined. Reflow restored/rebuilt cold pages, and
+        // subsequent viewport activity must admit fresh compression without
+        // any remaining PTY event consumer.
+        let inflated = b.memory().unwrap();
+        assert!(b.retained_compression_deadline().is_some());
+        assert!(shared.retained_maintenance.load(Ordering::Acquire));
+        shared.ready.drain();
+        drop(b);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let b = mutex(&terminal);
+            if b.retained_compression_deadline().is_none()
+                && !shared.retained_maintenance.load(Ordering::Acquire)
+            {
+                let recompressed = b.memory().unwrap();
+                if inflated.compression_supported != 0 {
+                    assert!(recompressed.compressed_pages > inflated.compressed_pages + 3);
+                    assert!(recompressed.resident_bytes < inflated.resident_bytes);
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "retained exited history did not settle");
+            drop(b);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut fd = libc::pollfd { fd: shared.ready.fd(), events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0, "maintenance must not wake Qt");
+
+        // History selection remains exact after the later maintenance.
+        // Close the retained pane while a new compression job is pending;
+        // it may not decode/hold the pane after logical retirement.
+        let session = MytermSession {
+            shared: shared.clone(), terminal: terminal.clone(), worker: None,
+            shell_pid: 0, clipboard_pty_verified: false,
+        };
+        {
+            let mut b = mutex(&terminal);
+            b.scroll_fraction(0, 1);
+            assert_eq!(b.selection_copy().unwrap(), b"history");
+            b.resize(Size::new(80, 24).unwrap()).unwrap();
+            b.scroll(None);
+            assert!(b.retained_compression_deadline().is_some());
+            assert!(shared.retained_maintenance.load(Ordering::Acquire));
+            let closing = b.memory().unwrap();
+            session.request_stop();
+            assert!(!shared.retained_maintenance.load(Ordering::Acquire));
+            drop(b);
+            thread::sleep(Duration::from_millis(350));
+            let closed = mutex(&terminal).memory().unwrap();
+            assert_eq!(closed.resident_bytes, closing.resident_bytes);
+            assert_eq!(closed.compressed_pages, closing.compressed_pages);
+        }
+        let weak = Arc::downgrade(&terminal);
+        drop(session);
+        drop(terminal);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while weak.upgrade().is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(weak.upgrade().is_none(), "closed pane retained by maintenance");
     }
 
     #[test]
