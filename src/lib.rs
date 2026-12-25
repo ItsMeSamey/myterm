@@ -736,7 +736,11 @@ fn worker(
         return;
     }
     if let Some(terminal) = retained.upgrade() {
-        let backend = mutex(&terminal);
+        let mut backend = mutex(&terminal);
+        // Consume only the current pending cache-release epoch; visual
+        // admission/snapshot can have cancelled an older request.
+        let release = shared.pending_render_release();
+        if shared.consume_render_release(release) { backend.release_render(); }
         // Serialize the handoff with all later activity admission. A
         // deadline left behind by the bounded pass, or a concurrent UI
         // resize/scroll, must not be lost when the PTY worker returns.
@@ -881,6 +885,14 @@ pub unsafe extern "C" fn myterm_clipboard_shell(s: *const MytermSession) -> u32 
     if !s.clipboard_pty_verified || s.shared.exited.load(Ordering::Acquire) ||
         s.shared.stop.load(Ordering::Acquire) { return 0; }
     s.shell_pid
+}
+
+/// PTY worker has completed its active loop and published the final exit.
+/// Unlike clipboard authority, this does not depend on tty verification or
+/// a stop request. Retained-history maintenance can still be in progress.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_worker_exited(s: *const MytermSession) -> bool {
+    unsafe { s.as_ref() }.is_some_and(|s| s.shared.exited.load(Ordering::Acquire))
 }
 
 #[unsafe(no_mangle)]
@@ -1307,6 +1319,8 @@ fn try_render_release(shared: &Shared, terminal: &Mutex<ghostty::Backend>, token
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_retry_render_cache_release(session: *mut MytermSession, token: u64) -> bool {
     let Some(s) = (unsafe { session.as_ref() }) else { return true; };
+    if token == 0 || s.shared.pending_render_release() != token { return true; }
+    if !s.shared.exited.load(Ordering::Acquire) { return false; }
     try_render_release(&s.shared, &s.terminal, token)
 }
 #[unsafe(no_mangle)]
@@ -1429,6 +1443,45 @@ mod native_key;
 #[cfg(test)]
 mod command_queue_tests {
     use super::*;
+
+    #[test]
+    fn render_release_exit_fallback_is_independent_of_clipboard_authority() {
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let session=MytermSession {
+            terminal:Arc::new(Mutex::new(ghostty::Backend::new(size,100,shared.clone()).unwrap())),
+            shared:shared.clone(), worker:None, shell_pid:123,
+            clipboard_pty_verified:false, close_identity:None,
+        };
+        let ptr=(&session as *const MytermSession).cast_mut();
+        unsafe {
+            assert_eq!(myterm_clipboard_shell(ptr),0);
+            assert!(!myterm_worker_exited(ptr));
+            let held=mutex(&session.terminal);
+            let token=myterm_release_render_cache(ptr);
+            assert_ne!(token,0);
+            assert!(!myterm_retry_render_cache_release(ptr,token));
+            shared.stop.store(true,Ordering::Release);
+            assert!(!myterm_worker_exited(ptr));
+            shared.stop.store(false,Ordering::Release);
+            drop(held);
+            // A live, unverified session's release remains the PTY worker's
+            // responsibility even when the model lock is not contended.
+            assert!(!myterm_retry_render_cache_release(ptr,token));
+            assert_eq!(shared.pending_render_release(),token);
+            publish_exit(&shared,None);
+            assert!(myterm_worker_exited(ptr));
+            shared.set_render_interest(true);
+            assert!(myterm_retry_render_cache_release(ptr,token));
+            let held=mutex(&session.terminal);
+            let fresh=myterm_release_render_cache(ptr);
+            assert_ne!(fresh,0);
+            assert!(!myterm_retry_render_cache_release(ptr,fresh));
+            drop(held);
+            assert!(myterm_retry_render_cache_release(ptr,fresh));
+            assert_eq!(shared.pending_render_release(),0);
+        }
+    }
 
     #[test]
     fn close_risk_protects_pending_or_contended_input_before_and_after_snapshot(){

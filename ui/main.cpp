@@ -404,6 +404,11 @@ public:
                 if(!clipboardRetirementReported_&&!clipboardShell()){
                     clipboardRetirementReported_=true;
                     if(clipboardRetired_)clipboardRetired_();
+                }
+                // Clipboard authority may be unavailable while a worker is
+                // live. Only the separately published exit admits fallback.
+                if(!renderExitReported_&&myterm_worker_exited(session_.get())){
+                    renderExitReported_=true;
                     armReleasedWorkerCacheRetry();
                 }
                 snapshotDirty_=true;
@@ -496,7 +501,7 @@ public:
         armReleasedWorkerCacheRetry();
     }
     void armReleasedWorkerCacheRetry(int remaining=12){
-        if(!releaseToken_||releaseRetryToken_==releaseToken_||retired_||!session_||clipboardShell()||remaining<=0)return;
+        if(!releaseToken_||releaseRetryToken_==releaseToken_||retired_||!session_||!myterm_worker_exited(session_.get())||remaining<=0)return;
         if(isVisible()&&!visualSuspended_)return;
         const auto token=releaseToken_;
         releaseRetryToken_=token;
@@ -2374,7 +2379,7 @@ private:
     QSocketNotifier *notifier_ = nullptr;
     QPointer<QMenu> contextMenu_;
     std::function<void()> clipboardRetired_;
-    bool clipboardRetirementReported_=false;
+    bool clipboardRetirementReported_=false,renderExitReported_=false;
     bool retired_=false;
     QString error_;
     std::shared_ptr<const FontSet> fontSet_;
