@@ -493,7 +493,7 @@ fn publish_exit(shared: &Shared, status: Option<ExitStatus>) {
 struct SnapshotUnlockWake<'a>(&'a Shared);
 impl Drop for SnapshotUnlockWake<'_> {
     fn drop(&mut self) {
-        if self.0.snapshot_waiting.swap(false, Ordering::AcqRel) {
+        if self.0.snapshot_waiting.swap(false, Ordering::SeqCst) {
             self.0.signal_render();
         }
     }
@@ -533,8 +533,8 @@ fn compact_retained_history(
             Err(TryLockError::WouldBlock) => None,
             Err(TryLockError::Poisoned(_)) => return,
         };
-        // A compressed cold page cannot change the visible selection or
-        // pixels. Do not dirty the viewport or wake Qt for this work.
+        // Cold compression itself cannot change visible pixels. Wake Qt
+        // only to retry an already armed snapshot request.
         drop(terminal);
         match pending {
             Some(false) => return,
@@ -1305,13 +1305,13 @@ pub unsafe extern "C" fn myterm_try_snapshot_update_graphemes(
     let Some(exit_size)=Size::new(exit_cols,exit_rows)else{return 0;};
     // Set before attempting the lock: an unlock between the store and
     // try_lock either supplies readiness or lets this snapshot succeed.
-    s.shared.snapshot_waiting.store(true,Ordering::Release);
+    s.shared.snapshot_waiting.store(true,Ordering::SeqCst);
     let mut b=match s.terminal.try_lock(){
         Ok(b)=>b,
         Err(TryLockError::WouldBlock)=>return usize::MAX,
         Err(TryLockError::Poisoned(e))=>e.into_inner(),
     };
-    s.shared.snapshot_waiting.store(false,Ordering::Release);
+    s.shared.snapshot_waiting.store(false,Ordering::SeqCst);
     let exited=s.shared.exited.load(Ordering::Acquire);
     let resize=exited&&previous_exited==0&&!s.shared.stop.load(Ordering::Acquire);
     let size=if resize {exit_size}else{b.viewport_size()};
@@ -1554,7 +1554,7 @@ mod command_queue_tests {
                 graphics,store,prev.2,exit.0,exit.1)
         };
         // Real native grapheme store, not a sentinel invalid pointer.
-        mutex(&session.terminal).write("A\u{301}\u{302}\u{303}\u{304} B".as_bytes());
+        mutex(&session.terminal).write("a\u{301}\u{327}\u{308}|".as_bytes());
         assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
             &mut store,(0,0,0),(8,3)),32);
         let old=cells.clone();
