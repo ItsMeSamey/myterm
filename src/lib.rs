@@ -1498,13 +1498,12 @@ mod exited_history_tests {
         assert_eq!(shared.exit_code.load(Ordering::Acquire), 1);
         let mut b = mutex(&terminal);
         let after = b.memory().unwrap();
-        if after.compression_supported != 0 {
-            // The fixture has many cold pages and no foreground render
-            // contention; the abandoned-deadline implementation leaves
-            // nearly all of them resident.
-            assert!(after.compressed_pages > before.compressed_pages + 3);
-            assert!(after.resident_bytes < before.resident_bytes);
-        }
+        assert_eq!(after.compression_supported, 1, "pinned native compression required");
+        // The fixture has many cold pages and no foreground render
+        // contention; the abandoned-deadline implementation leaves
+        // nearly all of them resident.
+        assert!(after.compressed_pages > before.compressed_pages + 3);
+        assert!(after.resident_bytes < before.resident_bytes);
         b.scroll_fraction(0, 1);
         let (again, meta) = snapshot(&mut b);
         assert_eq!(meta.exited, 1);
@@ -1529,10 +1528,10 @@ mod exited_history_tests {
                 && !shared.retained_maintenance.load(Ordering::Acquire)
             {
                 let recompressed = b.memory().unwrap();
-                if inflated.compression_supported != 0 {
-                    assert!(recompressed.compressed_pages > inflated.compressed_pages + 3);
-                    assert!(recompressed.resident_bytes < inflated.resident_bytes);
-                }
+                assert_eq!(inflated.compression_supported, 1);
+                assert_eq!(recompressed.compression_supported, 1);
+                assert!(recompressed.compressed_pages > inflated.compressed_pages + 3);
+                assert!(recompressed.resident_bytes < inflated.resident_bytes);
                 break;
             }
             assert!(Instant::now() < deadline, "retained exited history did not settle");
