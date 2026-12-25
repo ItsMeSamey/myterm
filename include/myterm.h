@@ -306,6 +306,10 @@ size_t myterm_snapshot_update_image_damage(MytermSession*,MytermCell*,size_t,Myt
  * own store; never share it with the live incremental cell buffer. */
 size_t myterm_snapshot_graphemes(MytermSession*,MytermCell*,size_t,MytermSnapshot*,MytermGraphemes**);
 size_t myterm_snapshot_update_graphemes(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t,uint32_t,uint64_t*,MytermDamageSpan*,uint64_t,MytermImageDamage*,MytermGraphemes**);
+/* Frame-only nonblocking snapshot: SIZE_MAX means busy; a returned count
+ * larger than capacity is a size query. Neither mutates any output. On the
+ * first exited frame, exit_cols/rows admit footer geometry atomically. */
+size_t myterm_try_snapshot_update_graphemes(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t,uint32_t,uint64_t*,MytermDamageSpan*,uint64_t,MytermImageDamage*,MytermGraphemes**,uint32_t previous_exited,uint32_t exit_cols,uint32_t exit_rows);
 const uint32_t *myterm_graphemes_suffix(const MytermGraphemes*,size_t index,size_t *len);
 void myterm_graphemes_free(MytermGraphemes*);
 size_t myterm_graphemes_bytes(const MytermGraphemes*);

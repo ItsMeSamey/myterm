@@ -1,6 +1,6 @@
 //! Event-driven, best-effort cold-history maintenance for retained exited panes.
 //! A single lazy process-wide worker owns no terminal between bounded steps.
-use super::{ghostty, mutex, Shared};
+use super::{ghostty, mutex, Shared, SnapshotUnlockWake};
 use std::{
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
@@ -99,6 +99,7 @@ impl Queue {
             };
             // Never hold the queue lock while acquiring a terminal. Waiting
             // here uses no CPU and does not block the UI on a timer thread.
+            let _snapshot_wake = SnapshotUnlockWake(&shared);
             let mut backend = mutex(&terminal);
             if shared.stop.load(Ordering::Acquire) {
                 shared.retained_maintenance.store(false, Ordering::Release);

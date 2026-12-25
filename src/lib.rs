@@ -219,6 +219,7 @@ struct Shared {
     command: Wake,
     ready: Wake,
     render_interest: AtomicBool,
+    snapshot_waiting: AtomicBool,
     render_release: AtomicU64, // epoch in high bits; low bit is pending release
     commands: Mutex<Commands>,
     size: Mutex<Size>,
@@ -242,6 +243,7 @@ impl Shared {
             command: Wake::new()?,
             ready: Wake::new()?,
             render_interest: AtomicBool::new(true),
+            snapshot_waiting: AtomicBool::new(false),
             render_release: AtomicU64::new(0),
             commands: Mutex::new(Commands::default()),
             size: Mutex::new(size),
@@ -486,6 +488,17 @@ fn publish_exit(shared: &Shared, status: Option<ExitStatus>) {
     shared.ready.signal();
 }
 
+// Arm before try_lock; each background terminal owner checks after unlock.
+// The request is consumed once, never a timer or a wake on ordinary maintenance.
+struct SnapshotUnlockWake<'a>(&'a Shared);
+impl Drop for SnapshotUnlockWake<'_> {
+    fn drop(&mut self) {
+        if self.0.snapshot_waiting.swap(false, Ordering::AcqRel) {
+            self.0.signal_render();
+        }
+    }
+}
+
 // Finish an already scheduled cold-history pass on the original PTY
 // worker, *after* the shell was reaped and its exit became observable.
 // This is best-effort bounded maintenance, not another idle worker. A
@@ -512,7 +525,10 @@ fn compact_retained_history(
                     return;
                 }
                 contention = 0;
-                Some(term.finish_history_step())
+                let pending=term.finish_history_step();
+                drop(term);
+                drop(SnapshotUnlockWake(shared));
+                Some(pending)
             }
             Err(TryLockError::WouldBlock) => None,
             Err(TryLockError::Poisoned(_)) => return,
@@ -554,6 +570,7 @@ fn worker(
         }
         let release = shared.pending_render_release();
         if release != 0 {
+            let _snapshot_wake = SnapshotUnlockWake(&shared);
             let mut term = mutex(&terminal);
             if shared.consume_render_release(release) { term.release_render(); }
         }
@@ -562,6 +579,7 @@ fn worker(
             (commands.resize.take(), !commands.input.is_empty())
         };
         if let Some(next) = resize {
+            let _snapshot_wake = SnapshotUnlockWake(&shared);
             let mut term = mutex(&terminal);
             *mutex(&shared.size) = next;
             if term.resize(next).is_ok() {
@@ -578,8 +596,10 @@ fn worker(
                 *mutex(&shared.size) = size;
             }
         }
-        let timeout = mutex(&terminal)
-            .deadline()
+        let timeout = {
+            let _snapshot_wake = SnapshotUnlockWake(&shared);
+            let term=mutex(&terminal);
+            term.deadline()
             .map(|t| {
                 let ms = t
                     .saturating_duration_since(Instant::now())
@@ -587,7 +607,8 @@ fn worker(
                     .saturating_add(1);
                 ms.min(c_int::MAX as u128) as c_int
             })
-            .unwrap_or(if pidfd.is_some() { -1 } else { 100 });
+            .unwrap_or(if pidfd.is_some() { -1 } else { 100 })
+        };
         let mut fds = [
             libc::pollfd {
                 fd: master.as_raw_fd(),
@@ -629,6 +650,7 @@ fn worker(
                         break;
                     }
                     Ok(n) => {
+                        let _snapshot_wake = SnapshotUnlockWake(&shared);
                         let mut term = mutex(&terminal);
                         changed |= term.write(&read_buf[..n]);
                     }
@@ -681,7 +703,10 @@ fn worker(
                 queue.input = VecDeque::new();
             }
         }
-        mutex(&terminal).run_timeouts();
+        {
+            let _snapshot_wake = SnapshotUnlockWake(&shared);
+            mutex(&terminal).run_timeouts();
+        }
         if fds[2].revents != 0 || pidfd.is_none() || fds[0].revents & libc::POLLHUP != 0 {
             if let Ok(Some(status)) = child.try_wait() {
                 result = Some(status);
@@ -690,6 +715,7 @@ fn worker(
                 for _ in 0..16 {
                     match master.read(&mut read_buf) {
                         Ok(n) if n > 0 => {
+                            let _snapshot_wake = SnapshotUnlockWake(&shared);
                             mutex(&terminal).write(&read_buf[..n]);
                         }
                         _ => break,
@@ -701,6 +727,7 @@ fn worker(
     }
     shared.close_commands();
     {
+        let _snapshot_wake = SnapshotUnlockWake(&shared);
         let mut term = mutex(&terminal);
         term.release_hold();
         let release = shared.pending_render_release();
@@ -736,6 +763,7 @@ fn worker(
         return;
     }
     if let Some(terminal) = retained.upgrade() {
+        let _snapshot_wake = SnapshotUnlockWake(&shared);
         let mut backend = mutex(&terminal);
         // Consume only the current pending cache-release epoch; visual
         // admission/snapshot can have cancelled an older request.
@@ -1242,6 +1270,15 @@ pub unsafe extern "C" fn myterm_snapshot_update_graphemes(
 )->usize{
     let Some(s)=(unsafe{session.as_ref()})else{return 0;};
     let mut b=mutex(&s.terminal);
+    unsafe{ snapshot_update_graphemes_locked(&mut b,cells,capacity,meta,previous_cols,previous_rows,
+        damage,spans,previous_image,image,store) }
+}
+
+unsafe fn snapshot_update_graphemes_locked(
+    b:&mut ghostty::Backend,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
+    previous_cols:u32,previous_rows:u32,damage:*mut u64,spans:*mut MytermDamageSpan,
+    previous_image:u64,image:*mut MytermImageDamage,store:*mut *mut MytermGraphemes
+)->usize{
     let size=b.viewport_size();
     let force=previous_cols!=size.cols||previous_rows!=size.rows;
     let mut revision=0u64;
@@ -1253,6 +1290,54 @@ pub unsafe extern "C" fn myterm_snapshot_update_graphemes(
         unsafe{image.write(d);}
     }
     needed
+}
+/// Frame-dispatch snapshot only. BUSY and insufficient capacity leave all
+/// outputs, dirty spans, selection projection and grapheme ownership alone.
+/// A post-reap footer resize is admitted in the SAME terminal-lock scope.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_try_snapshot_update_graphemes(
+    session:*mut MytermSession,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
+    previous_cols:u32,previous_rows:u32,damage:*mut u64,spans:*mut MytermDamageSpan,
+    previous_image:u64,image:*mut MytermImageDamage,store:*mut *mut MytermGraphemes,
+    previous_exited:u32,exit_cols:u32,exit_rows:u32,
+)->usize{
+    let Some(s)=(unsafe{session.as_ref()})else{return 0;};
+    let Some(exit_size)=Size::new(exit_cols,exit_rows)else{return 0;};
+    // Set before attempting the lock: an unlock between the store and
+    // try_lock either supplies readiness or lets this snapshot succeed.
+    s.shared.snapshot_waiting.store(true,Ordering::Release);
+    let mut b=match s.terminal.try_lock(){
+        Ok(b)=>b,
+        Err(TryLockError::WouldBlock)=>return usize::MAX,
+        Err(TryLockError::Poisoned(e))=>e.into_inner(),
+    };
+    s.shared.snapshot_waiting.store(false,Ordering::Release);
+    let exited=s.shared.exited.load(Ordering::Acquire);
+    let resize=exited&&previous_exited==0&&!s.shared.stop.load(Ordering::Acquire);
+    let size=if resize {exit_size}else{b.viewport_size()};
+    let needed=(size.cols*size.rows) as usize;
+    if cells.is_null()||capacity<needed{return needed;}
+    let mut force=false;
+    if resize&&b.resize(size).is_ok(){
+        *mutex(&s.shared.size)=size;
+        force=true;
+    }
+    let size=b.viewport_size();
+    let needed=(size.cols*size.rows) as usize;
+    if capacity<needed{return needed;}
+    let result=unsafe{snapshot_update_graphemes_locked(&mut b,cells,capacity,meta,
+        if force{0}else{previous_cols},if force{0}else{previous_rows},
+        damage,spans,if force{0}else{previous_image},image,store)};
+    // publish_exit does not take the terminal lock. If it happened after
+    // this admission, retain pre-exit geometry/status for this complete
+    // frame; its independent readiness edge admits the next footer frame.
+    if !exited {
+        if let Some(m)=unsafe{meta.as_mut()}{
+            m.exited=0;
+            m.exit_code=UNKNOWN_EXIT;
+        }
+    }
+    result
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_set_cell_size(
@@ -1443,6 +1528,89 @@ mod native_key;
 #[cfg(test)]
 mod command_queue_tests {
     use super::*;
+
+    #[test]
+    fn visible_snapshot_busy_preserves_outputs_and_unlock_readmits_exact_frame() {
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let session=MytermSession {
+            terminal:Arc::new(Mutex::new(ghostty::Backend::new(size,100,shared.clone()).unwrap())),
+            shared:shared.clone(), worker:None, shell_pid:123,
+            clipboard_pty_verified:false, close_identity:None,
+        };
+        let ptr=(&session as *const MytermSession).cast_mut();
+        let mut cells=vec![MytermCell::default();32];
+        let mut meta=MytermSnapshot::default();
+        let mut damage=[0u64;4];
+        let mut spans=[MytermDamageSpan::default();256];
+        let mut graphics=MytermImageDamage::default();
+        let mut store=std::ptr::null_mut();
+        let snap=|cells:&mut Vec<MytermCell>,meta:&mut MytermSnapshot,
+                  damage:&mut [u64;4],spans:&mut [MytermDamageSpan;256],
+                  graphics:&mut MytermImageDamage,store:&mut *mut MytermGraphemes,
+                  prev:(u32,u32,u32),exit:(u32,u32)| unsafe{
+            myterm_try_snapshot_update_graphemes(ptr,cells.as_mut_ptr(),cells.len(),meta,
+                prev.0,prev.1,damage.as_mut_ptr(),spans.as_mut_ptr(),graphics.revision,
+                graphics,store,prev.2,exit.0,exit.1)
+        };
+        // Real native grapheme store, not a sentinel invalid pointer.
+        mutex(&session.terminal).write("A\u{301}\u{302}\u{303}\u{304} B".as_bytes());
+        assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
+            &mut store,(0,0,0),(8,3)),32);
+        let old=cells.clone();
+        let old_meta=(meta.cols,meta.rows,meta.generation,meta.cursor_col,meta.exited);
+        let old_store=store;
+        let mut old_len=0;
+        let old_suffix=unsafe{grapheme_view::myterm_graphemes_suffix(store,0,&mut old_len)};
+        assert!(old_len>0&&!old_suffix.is_null());
+        let old_suffix=unsafe{std::slice::from_raw_parts(old_suffix,old_len)}.to_vec();
+        let old_damage=damage;let old_spans=spans;let old_graphics=graphics;
+        // Hold the real backend mutex on this thread: a blocking regression
+        // cannot pass the bounded harness. Simulate the worker's unlock edge.
+        let wake=SnapshotUnlockWake(&shared);
+        let mut held=mutex(&session.terminal);
+        held.write(b"\x1b[HNEW");
+        shared.ready.drain();
+        assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
+            &mut store,(8,4,0),(8,3)),usize::MAX);
+        assert_eq!(cells,old);
+        assert_eq!((meta.cols,meta.rows,meta.generation,meta.cursor_col,meta.exited),old_meta);
+        assert_eq!(store,old_store);assert_eq!(damage,old_damage);
+        assert_eq!(spans,old_spans);assert_eq!(graphics,old_graphics);
+        let mut n=0;
+        let suffix=unsafe{grapheme_view::myterm_graphemes_suffix(store,0,&mut n)};
+        assert_eq!(n,old_len);
+        assert!(!suffix.is_null());
+        assert_eq!(unsafe{std::slice::from_raw_parts(suffix,n)},old_suffix);
+        let ready=||{
+            let mut fd=libc::pollfd{fd:shared.ready.fd(),events:libc::POLLIN,revents:0};
+            assert!(unsafe{libc::poll(&mut fd,1,0)}>=0);
+            fd.revents&libc::POLLIN!=0
+        };
+        assert!(!ready());drop(held);drop(wake);assert!(ready());
+        shared.ready.drain();drop(SnapshotUnlockWake(&shared));assert!(!ready());
+        assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
+            &mut store,(8,4,0),(8,3)),32);
+        assert_eq!(cells[0].ch,'N' as u32);
+        assert_ne!(meta.generation,old_meta.2);
+        assert!(!shared.snapshot_waiting.load(Ordering::Acquire));
+
+        // A capacity-only first call must not resize or consume the old
+        // viewport. Exit geometry and actual cells are committed together.
+        shared.exit_code.store(7,Ordering::Release);
+        shared.exited.store(true,Ordering::Release);
+        let old_meta=(meta.cols,meta.rows,meta.exited);
+        let mut tiny=vec![MytermCell::default();1];
+        assert_eq!(snap(&mut tiny,&mut meta,&mut damage,&mut spans,&mut graphics,
+            &mut store,(8,4,0),(8,3)),24);
+        assert_eq!((meta.cols,meta.rows,meta.exited),old_meta);
+        assert_eq!(mutex(&session.terminal).viewport_size().rows,4);
+        assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
+            &mut store,(8,4,0),(8,3)),24);
+        assert_eq!((meta.cols,meta.rows,meta.exited,meta.exit_code),(8,3,1,7));
+        assert_eq!(mutex(&shared.size).rows,3);
+        unsafe{grapheme_view::myterm_graphemes_free(store)};
+    }
 
     #[test]
     fn render_release_exit_fallback_is_independent_of_clipboard_authority() {

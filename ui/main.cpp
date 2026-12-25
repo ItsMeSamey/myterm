@@ -512,7 +512,7 @@ public:
             else armReleasedWorkerCacheRetry(remaining-1);
         });
     }
-    void refreshPending(){if(!retired_&&!visualSuspended_&&isVisible()&&snapshotDirty_)refresh();}
+    void refreshPending(){if(!retired_&&!visualSuspended_&&isVisible()&&snapshotDirty_)refresh(true,true);}
     void deferRefresh(){
         if(snapshotQueued_||visualSuspended_||retired_)return;
         snapshotQueued_=true;QTimer::singleShot(0,this,[this]{snapshotQueued_=false;refreshPending();});
@@ -2109,30 +2109,55 @@ private:
             meta_.mode=state.mode;meta_.exited=state.exited;meta_.exit_code=state.exit_code;
         }else refresh();
     }
-    void refresh(bool repaint=true) {
+    void refresh(bool repaint=true,bool nonblocking=false) {
         if (!ready() || !isVisible()||visualSuspended_) return;
-        snapshotDirty_=false;
         MytermSnapshot current{};
         std::array<uint64_t,4> rows{};std::array<MytermDamageSpan,maxRows> spans{};
         const auto previous=meta_;
         MytermImageDamage graphics{};
         const auto previousImage=imageRevision_;
-        const auto snapshot=[&](bool force){return myterm_snapshot_update_graphemes(session_.get(),cells_.data(),cells_.size(),&current,
-            force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&graphics,&graphemes_.store);};
+        const int exitCols=std::clamp((width()-2*margin)/cellWidth_,2,maxCols);
+        const int exitRows=std::clamp((height()-2*margin-exitFooterHeight(true))/cellHeight_,1,maxRows);
+        const auto snapshot=[&](bool force){
+            if(nonblocking)return myterm_try_snapshot_update_graphemes(session_.get(),cells_.data(),cells_.size(),&current,
+                force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&graphics,&graphemes_.store,
+                previous.exited,exitCols,exitRows);
+            return myterm_snapshot_update_graphemes(session_.get(),cells_.data(),cells_.size(),&current,
+                force?0:previous.cols,force?0:previous.rows,rows.data(),spans.data(),force?0:previousImage,&graphics,&graphemes_.store);
+        };
+        const auto oldSize=cells_.size();
         size_t required=snapshot(cells_.empty());
-        if(current.exited&&!previous.exited){
-            // A single post-reap resize reveals the dedicated bottom chrome.
-            // Snapshot the new real model geometry immediately; the status
-            // never paints over content or changes mouse cell coordinates.
+        if(!nonblocking&&current.exited&&!previous.exited){
+            // Explicit input synchronization retains the synchronous route.
             resizeModel(true);
             required=snapshot(true);
         }
+        if(nonblocking&&required==SIZE_MAX){snapshotDirty_=true;return;}
         if(required>static_cast<size_t>(maxCols)*maxRows)return;
         if(required>cells_.size()){
             cells_.resize(required);required=snapshot(true);
+            if(nonblocking&&(required==SIZE_MAX||required>cells_.size())){
+                // The capacity-only call wrote nothing. Keep the complete
+                // previous snapshot (including its logical vector size).
+                cells_.resize(oldSize);snapshotDirty_=true;
+                // Busy is re-admitted by the background unlock edge. A
+                // second size change needs only one coalesced next frame.
+                if(required!=SIZE_MAX){
+                    if(refreshCallback_)refreshCallback_();
+                    else deferRefresh();
+                }
+                return;
+            }
             if(required>cells_.size()){cells_.clear();graphemes_.reset();return;}
         }
         if(!required || required!=size_t(current.cols)*current.rows)return;
+        snapshotDirty_=false;
+        if(nonblocking&&current.exited&&!previous.exited){
+            // The core admitted the real footer geometry before consuming
+            // damage, under the same lock as the completed snapshot.
+            requestedCols_=int(current.cols);requestedRows_=int(current.rows);
+            selectionScrollTimer_.stop();
+        }
         const bool geometry=current.cols!=previous.cols||current.rows!=previous.rows;
         const bool moved=current.display_offset!=previous.display_offset;
         const MytermSelection nextSelection{current.selection_visible,current.selection_first,current.selection_last};
