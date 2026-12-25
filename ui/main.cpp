@@ -404,6 +404,7 @@ public:
                 if(!clipboardRetirementReported_&&!clipboardShell()){
                     clipboardRetirementReported_=true;
                     if(clipboardRetired_)clipboardRetired_();
+                    armReleasedWorkerCacheRetry();
                 }
                 snapshotDirty_=true;
                 if(visualSuspended_)return;
@@ -489,6 +490,23 @@ public:
     void setDamageCallback(std::function<void(const QRegion &)> cb) {damageCallback_=std::move(cb);}
     void setPreviewCallback(std::function<void()> cb){previewChanged_=std::move(cb);}
     void setRefreshCallback(std::function<void()> cb){refreshCallback_=std::move(cb);}
+    void requestRenderRelease(){
+        if(retired_||!session_)return;
+        releaseToken_=myterm_release_render_cache(session_.get());
+        armReleasedWorkerCacheRetry();
+    }
+    void armReleasedWorkerCacheRetry(int remaining=12){
+        if(!releaseToken_||releaseRetryToken_==releaseToken_||retired_||!session_||clipboardShell()||remaining<=0)return;
+        if(isVisible()&&!visualSuspended_)return;
+        const auto token=releaseToken_;
+        releaseRetryToken_=token;
+        QTimer::singleShot(25,this,[this,token,remaining]{
+            if(releaseRetryToken_==token)releaseRetryToken_=0;
+            if(retired_||!session_||releaseToken_!=token||(isVisible()&&!visualSuspended_))return;
+            if(myterm_retry_render_cache_release(session_.get(),token))releaseToken_=0;
+            else armReleasedWorkerCacheRetry(remaining-1);
+        });
+    }
     void refreshPending(){if(!retired_&&!visualSuspended_&&isVisible()&&snapshotDirty_)refresh();}
     void deferRefresh(){
         if(snapshotQueued_||visualSuspended_||retired_)return;
@@ -498,7 +516,7 @@ public:
     void setLivePreview(bool live){
         if(livePreview_==live)return;livePreview_=live;
         if(session_)myterm_set_render_interest(session_.get(),!retired_&&!visualSuspended_&&(isVisible()||live));
-        if(!live&&session_&&!isVisible())myterm_release_render_cache(session_.get());
+        if(!live&&session_&&!isVisible())requestRenderRelease();
     }
     size_t visualCells()const{return cells_.size();}
     bool visualHasImages()const{return meta_.has_images!=0;}
@@ -511,7 +529,7 @@ public:
             // Keep logical selection and PTY state. Only release GUI data.
             std::vector<MytermCell>().swap(cells_);graphemes_.reset();fontSet_.reset();
             pruneFontSets();imageRevision_=0;snapshotDirty_=true;
-            if(session_)myterm_release_render_cache(session_.get());
+            if(session_)requestRenderRelease();
         }else if(isVisible()){
             updateMetrics();resizeModel();refresh();schedulePaint();
         }
@@ -522,13 +540,13 @@ public:
         size_t n=myterm_snapshot_graphemes(session_.get(),scratch.data(),scratch.size(),&meta,&graphemes.store);
         if(n>size_t(maxCols)*maxRows||!n)return false;
         if(n>scratch.size()){scratch.resize(n);n=myterm_snapshot_graphemes(session_.get(),scratch.data(),scratch.size(),&meta,&graphemes.store);}
-        if(n>scratch.size()||n!=size_t(meta.cols)*meta.rows||!meta.cols||!meta.rows){if(!isVisible())myterm_release_render_cache(session_.get());return false;}
+        if(n>scratch.size()||n!=size_t(meta.cols)*meta.rows||!meta.cols||!meta.rows){if(!isVisible())requestRenderRelease();return false;}
         scratch.resize(n);
         return true;
     }
     bool freezePreview(FrozenPreview &snapshot,std::vector<MytermCell> &scratch,size_t budget){
         const bool ok=capturePreview(snapshot.meta,scratch,snapshot.graphemes);
-        if(session_&&!isVisible())myterm_release_render_cache(session_.get());
+        if(session_&&!isVisible())requestRenderRelease();
         if(!ok)return false;
         const auto cols=snapshot.meta.cols,rows=snapshot.meta.rows;
         snapshot.rowOffsets.resize(size_t(rows)+1);
@@ -558,7 +576,7 @@ public:
         if(retired_||visualSuspended_||!session_||target.isEmpty())return false;
         MytermSnapshot meta{};
         // A live preview borrows current image pixels only for this paint.
-        struct Release {MytermSession *session;bool hidden;~Release(){if(hidden)myterm_release_render_cache(session);} } release{session_.get(),!isVisible()&&!livePreview_};
+        struct Release {TerminalView *view;bool hidden;~Release(){if(hidden)view->requestRenderRelease();} } release{this,!isVisible()&&!livePreview_};
         if(!capturePreview(meta,scratch,graphemes))return false;
         return paintPreviewCells(painter,target,meta,scratch,graphemes,text,font,true);
     }
@@ -1771,7 +1789,7 @@ protected:
         if(!retired_&&!visualSuspended_)clearSelection();
         fontSet_.reset();
         pruneFontSets();
-        if (!retired_&&session_) myterm_release_render_cache(session_.get());
+        if (!retired_&&session_) requestRenderRelease();
     }
 
     void showEvent(QShowEvent *event) override {
@@ -2380,7 +2398,7 @@ private:
     int requestedCols_ = 80, requestedRows_ = 24;
     int sentCellWidth_ = 0, sentCellHeight_ = 0;
     bool snapshotDirty_=false,snapshotQueued_=false,imageRecoveryQueued_=false,visualSuspended_=false,livePreview_=false;
-    uint64_t imageRevision_=0;
+    uint64_t imageRevision_=0,releaseToken_=0,releaseRetryToken_=0;
 };
 
 // MyWM's optional clipboard authority is a lease tied to the control

@@ -664,6 +664,9 @@ impl Backend {
         self.animation_due = None;
     }
     fn update_render(&mut self) -> io::Result<()> {
+        // Any admitted visible or preview snapshot supersedes an old
+        // deferred hide. This occurs with the terminal lock held.
+        self.shared.cancel_render_release();
         if self.render.is_none() {
             self.render = Some(Render::new()?);
         }
@@ -2244,6 +2247,45 @@ mod tests {
         }
         out
     }
+    #[test]
+    fn contended_render_release_is_nonblocking_and_stale_epochs_keep_new_snapshot() {
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let terminal=std::sync::Mutex::new(Backend::new(size,100,shared.clone()).unwrap());
+        let mut cells=vec![MytermCell::default();32];
+        let mut held=mutex(&terminal);
+        held.write(b"fixture");
+        unsafe{held.snapshot(cells.as_mut_ptr(),cells.len(),ptr::null_mut());}
+        assert!(held.render.is_some()&&held.visible);
+        let stale=shared.request_render_release();
+        // Same-thread lock makes an accidental blocking implementation
+        // deadlock deterministically rather than rely on timing.
+        assert!(!super::super::try_render_release(&shared,&terminal,stale));
+        assert_eq!(shared.pending_render_release(),stale);
+        drop(held);
+        shared.set_render_interest(true);
+        let mut held=mutex(&terminal);
+        unsafe{held.snapshot(cells.as_mut_ptr(),cells.len(),ptr::null_mut());}
+        assert!(held.render.is_some()&&held.visible);
+        drop(held);
+        assert!(super::super::try_render_release(&shared,&terminal,stale));
+        assert!(mutex(&terminal).render.is_some());
+        // A fresh hidden request remains pending despite retrying the old
+        // token; the real worker admission consumes the exact current token.
+        let latest=shared.request_render_release();
+        assert_ne!(latest,stale);
+        assert!(super::super::try_render_release(&shared,&terminal,stale));
+        assert_eq!(shared.pending_render_release(),latest);
+        assert!(super::super::try_render_release(&shared,&terminal,latest));
+        let mut held=mutex(&terminal);
+        assert!(held.render.is_none()&&!held.visible);
+        let preview=shared.request_render_release();
+        unsafe{held.snapshot(cells.as_mut_ptr(),cells.len(),ptr::null_mut());}
+        drop(held);
+        assert!(super::super::try_render_release(&shared,&terminal,preview));
+        assert!(mutex(&terminal).render.is_some());
+    }
+
     #[test]
     fn png_rgba_is_actually_decoded() {
         let mut bytes = Vec::new();

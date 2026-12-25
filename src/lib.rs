@@ -33,7 +33,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -219,6 +219,7 @@ struct Shared {
     command: Wake,
     ready: Wake,
     render_interest: AtomicBool,
+    render_release: AtomicU64, // epoch in high bits; low bit is pending release
     commands: Mutex<Commands>,
     size: Mutex<Size>,
     hold: Mutex<Option<Instant>>,
@@ -241,6 +242,7 @@ impl Shared {
             command: Wake::new()?,
             ready: Wake::new()?,
             render_interest: AtomicBool::new(true),
+            render_release: AtomicU64::new(0),
             commands: Mutex::new(Commands::default()),
             size: Mutex::new(size),
             hold: Mutex::new(None),
@@ -261,7 +263,26 @@ impl Shared {
     fn signal_render(&self) {
         if self.render_interest.load(Ordering::Acquire) { self.ready.signal(); }
     }
+    fn request_render_release(&self) -> u64 {
+        let old = self.render_release.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |old| Some((old & !1).wrapping_add(2) | 1)).unwrap();
+        (old & !1).wrapping_add(2) | 1
+    }
+    fn cancel_render_release(&self) {
+        self.render_release.fetch_and(!1, Ordering::AcqRel);
+    }
+    fn pending_render_release(&self) -> u64 {
+        let token = self.render_release.load(Ordering::Acquire);
+        if token & 1 != 0 { token } else { 0 }
+    }
+    // Caller owns the terminal lock. A newer request or explicit visual
+    // admission must not be consumed by an older deferred release.
+    fn consume_render_release(&self, token: u64) -> bool {
+        token & 1 != 0 && self.render_release.compare_exchange(
+            token, token & !1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
     fn set_render_interest(&self, interested: bool) {
+        if interested { self.cancel_render_release(); }
         // Subscribe before publishing a catch-up edge. A concurrent write
         // which observed the old false state is represented by this edge;
         // any future write observes true and publishes its own readiness.
@@ -531,6 +552,11 @@ fn worker(
         if shared.stop.load(Ordering::Acquire) {
             break;
         }
+        let release = shared.pending_render_release();
+        if release != 0 {
+            let mut term = mutex(&terminal);
+            if shared.consume_render_release(release) { term.release_render(); }
+        }
         let (resize, has_input) = {
             let mut commands = mutex(&shared.commands);
             (commands.resize.take(), !commands.input.is_empty())
@@ -674,7 +700,12 @@ fn worker(
         }
     }
     shared.close_commands();
-    mutex(&terminal).release_hold();
+    {
+        let mut term = mutex(&terminal);
+        term.release_hold();
+        let release = shared.pending_render_release();
+        if shared.consume_render_release(release) { term.release_render(); }
+    }
     // Do not hold large history/images through child shutdown or an
     // unusually long kernel wait. Only a still-retained pane can upgrade
     // this weak reference during the final one-shot maintenance pass.
@@ -1246,11 +1277,37 @@ pub unsafe extern "C" fn myterm_set_cell_size(
     1
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn myterm_release_render_cache(session: *mut MytermSession) {
-    if let Some(s) = unsafe { session.as_ref() } {
-        mutex(&s.terminal).release_render();
-        s.shared.command.signal();
+pub unsafe extern "C" fn myterm_release_render_cache(session: *mut MytermSession) -> u64 {
+    let Some(s) = (unsafe { session.as_ref() }) else { return 0; };
+    let token = s.shared.request_render_release();
+    if try_render_release(&s.shared, &s.terminal, token) {
+        s.shared.command.signal(); // recompute the animation deadline
+        0
+    } else {
+        s.shared.command.signal(); // the existing PTY worker owns deferred work
+        token
     }
+}
+fn try_render_release(shared: &Shared, terminal: &Mutex<ghostty::Backend>, token: u64) -> bool {
+    if token == 0 || shared.pending_render_release() != token { return true; }
+    match terminal.try_lock() {
+        Ok(mut term) => {
+            if shared.consume_render_release(token) { term.release_render(); }
+            true
+        }
+        Err(TryLockError::WouldBlock) => false,
+        Err(TryLockError::Poisoned(_)) => {
+            shared.consume_render_release(token);
+            true
+        }
+    }
+}
+/// Retry an exact retired-worker release; stale tokens cannot touch a newer
+/// visual snapshot or request. True means this token is no longer pending.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_retry_render_cache_release(session: *mut MytermSession, token: u64) -> bool {
+    let Some(s) = (unsafe { session.as_ref() }) else { return true; };
+    try_render_release(&s.shared, &s.terminal, token)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_visit_images(

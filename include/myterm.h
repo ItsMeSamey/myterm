@@ -308,7 +308,8 @@ size_t myterm_snapshot_update_graphemes(MytermSession*,MytermCell*,size_t,Myterm
 const uint32_t *myterm_graphemes_suffix(const MytermGraphemes*,size_t index,size_t *len);
 void myterm_graphemes_free(MytermGraphemes*);
 size_t myterm_graphemes_bytes(const MytermGraphemes*);
-void myterm_release_render_cache(MytermSession*);
+uint64_t myterm_release_render_cache(MytermSession*);
+bool myterm_retry_render_cache_release(MytermSession*, uint64_t token);
 size_t myterm_visit_images(MytermSession*,uint32_t,MytermImageFn,void*);
 int myterm_visit_images_at(MytermSession*, uint32_t, uint64_t, void (*)(void*,const MytermImage*), void*);
 int myterm_memory(MytermSession*,MytermMemory*);
