@@ -397,6 +397,9 @@ static_assert([]{
 
 class TerminalView final : public QWidget {
     struct PaintWork { size_t bgCells=0, fgCells=0, grayPixels=0; };
+    // Non-null only during the explicit private native file-drop fixture.
+    struct FileDropProbe { unsigned attempts=0,copy=0; };
+    FileDropProbe *fileDropProbe_=nullptr;
 public:
     explicit TerminalView(const QByteArray &cwd, const QByteArray &shell,
                           unsigned history, unsigned fontSize, QWidget *parent = nullptr)
@@ -1467,6 +1470,7 @@ public:
     }
     bool verifyFileDrop(){
         using terminal_file_drop::payload;
+        const bool native=qEnvironmentVariable("MYTERM_NATIVE_FILE_DROP")=="1";
         // Native Qt Wayland offers keep the direct URI-list QByteArray.
         // Base QMimeData::setData normalizes URI-list into QUrl objects;
         // use a native-like raw format provider for malformed-wire tests.
@@ -1515,12 +1519,14 @@ public:
         QMimeData unicode;unicode.setUrls({QUrl::fromLocalFile(QStringLiteral("/é $()"))});
         QDropEvent unicodeDrop(point,Qt::CopyAction,&unicode,Qt::LeftButton,Qt::NoModifier);
         if(payload(unicodeDrop,maxPasteBytes)!=QStringLiteral("'/é $()'").toUtf8())return false;
-        QDragEnterEvent moveOnly(point,Qt::MoveAction,&paths,Qt::LeftButton,Qt::ShiftModifier);
-        QApplication::sendEvent(this,&moveOnly);
-        if(moveOnly.isAccepted())return false;
-        QDragEnterEvent bad(point,actions,&controls,Qt::LeftButton,Qt::ShiftModifier);
-        QApplication::sendEvent(this,&bad);
-        if(bad.isAccepted())return false;
+        if(!native){
+            QDragEnterEvent moveOnly(point,Qt::MoveAction,&paths,Qt::LeftButton,Qt::ShiftModifier);
+            QApplication::sendEvent(this,&moveOnly);
+            if(moveOnly.isAccepted())return false;
+            QDragEnterEvent bad(point,actions,&controls,Qt::LeftButton,Qt::ShiftModifier);
+            QApplication::sendEvent(this,&bad);
+            if(bad.isAccepted())return false;
+        }
         // A disposable private shell reads raw PTY bytes, not a command
         // execution. The timed extra-byte control also detects any Enter.
         const QByteArray wire="\x1b[200~"+expected+"\x1b[201~";
@@ -1528,9 +1534,9 @@ public:
         const auto command=QByteArray("stty -echo -icanon min 1 time 0; printf '\\033[?2004h%s%s\\n' DROP_ READY; h=$(dd bs=1 count=")+count+
           " status=none | od -An -v -tx1 | tr -d ' \\n'); stty min 0 time 1; x=$(dd bs=1 count=1 status=none | od -An -v -tx1 | tr -d ' \\n'); stty sane; printf '\\033[?2004l\\n%s%s:%s:%s\\n' DROP_ RESULT \"$h\" \"$x\"\n";
         if(!sendInput(command))return false;
-        auto wait=[&](const QString &marker){
+        auto wait=[&](const QString &marker,int limit=2500){
             QElapsedTimer timer;timer.start();
-            while(timer.elapsed()<2500){
+            while(timer.elapsed()<limit){
                 QApplication::processEvents();refresh();
                 if(visibleText().contains(marker))return true;
                 QThread::msleep(5);
@@ -1538,20 +1544,31 @@ public:
             return false;
         };
         if(!wait(QStringLiteral("DROP_READY")))return false;
-        QDragEnterEvent enter(point,actions,&paths,Qt::LeftButton,Qt::ShiftModifier);
-        QApplication::sendEvent(this,&enter);
-        if(!enter.isAccepted()||enter.dropAction()!=Qt::CopyAction)return false;
-        QDragMoveEvent move(point,actions,&paths,Qt::LeftButton,Qt::ShiftModifier);
-        QApplication::sendEvent(this,&move);
-        if(!move.isAccepted()||move.dropAction()!=Qt::CopyAction)return false;
-        QApplication::sendEvent(this,&proposed);
-        if(!proposed.isAccepted()||proposed.dropAction()!=Qt::CopyAction)return false;
-        if(!wait(QStringLiteral("DROP_RESULT:")+QString::fromLatin1(wire.toHex())+QStringLiteral(":")))return false;
+        FileDropProbe receipt;
+        QScopedValueRollback<FileDropProbe*> observed(fileDropProbe_,native?&receipt:nullptr);
+        if(native){
+            // A different private Wayland client now offers the exact
+            // URI-list and initiates a real seat drag into this pane.
+            // Do not inject any QDrag/DropEvent on this test branch.
+            fprintf(stderr,"MYTERM_NATIVE_FILE_DROP_READY\n");
+            fflush(stderr);
+        }else{
+            QDragEnterEvent enter(point,actions,&paths,Qt::LeftButton,Qt::ShiftModifier);
+            QApplication::sendEvent(this,&enter);
+            if(!enter.isAccepted()||enter.dropAction()!=Qt::CopyAction)return false;
+            QDragMoveEvent move(point,actions,&paths,Qt::LeftButton,Qt::ShiftModifier);
+            QApplication::sendEvent(this,&move);
+            if(!move.isAccepted()||move.dropAction()!=Qt::CopyAction)return false;
+            QApplication::sendEvent(this,&proposed);
+            if(!proposed.isAccepted()||proposed.dropAction()!=Qt::CopyAction)return false;
+        }
+        if(!wait(QStringLiteral("DROP_RESULT:")+QString::fromLatin1(wire.toHex())+QStringLiteral(":"),native?15000:2500))return false;
+        if(native&&(receipt.attempts!=1||receipt.copy!=1))return false;
         // The exact receipt must end at the colon: no hidden Enter or
         // other bytes emitted after the framed paste.
         const auto result=visibleText().split('\n').filter(QStringLiteral("DROP_RESULT:"));
         if(result.size()!=1||result.front().trimmed()!=QStringLiteral("DROP_RESULT:")+QString::fromLatin1(wire.toHex())+QStringLiteral(":"))return false;
-        fprintf(stderr,"MYTERM_FILE_PATH_DROP_PTY_PASS\n");
+        fprintf(stderr,native?"MYTERM_NATIVE_FILE_PATH_DROP_PTY_PASS\n":"MYTERM_FILE_PATH_DROP_PTY_PASS\n");
         return true;
     }
 
@@ -1705,6 +1722,7 @@ protected:
             event->possibleActions().testFlag(Qt::CopyAction));
     }
     void dropEvent(QDropEvent *event) override {
+        if(fileDropProbe_)++fileDropProbe_->attempts;
         if(!ready()||exited()){event->ignore();return;}
         const auto data=terminal_file_drop::payload(*event,maxPasteBytes);
         if(!data){event->ignore();return;}
@@ -1714,6 +1732,7 @@ protected:
         // atomically admits the input. Never append an Enter.
         const bool accepted=ready()&&!exited()&&submitPaste(*data);
         terminal_file_drop::finish(*event,accepted);
+        if(fileDropProbe_&&event->isAccepted()&&event->dropAction()==Qt::CopyAction)++fileDropProbe_->copy;
         if(!accepted)QApplication::beep();
     }
     void paintEvent(QPaintEvent *event) override {
@@ -4644,7 +4663,14 @@ int main(int argc, char **argv) {
     const bool closeTesting=parser.isSet(closeTest);
     if(closeTesting&&(qEnvironmentVariable("MYTERM_PRIVATE_CLOSE_TEST")!="1"||qEnvironmentVariable("HOME")!="/fixture/home"||QFileInfo::exists("/home/a")))return 2;
     const bool dropTesting=parser.isSet(dropTest);
-    if(dropTesting&&(qEnvironmentVariable("MYTERM_PRIVATE_DROP_TEST")!="1"||!QGuiApplication::platformName().startsWith("offscreen")))return 2;
+    if(dropTesting){
+        const bool native=qEnvironmentVariable("MYTERM_NATIVE_FILE_DROP")=="1";
+        if(qEnvironmentVariable("MYTERM_PRIVATE_DROP_TEST")!="1")return 2;
+        if(native){
+            if(!QGuiApplication::platformName().startsWith("wayland")||QFileInfo::exists("/home/a")||
+               !qEnvironmentVariableIsSet("WAYLAND_DISPLAY"))return 2;
+        }else if(!QGuiApplication::platformName().startsWith("offscreen"))return 2;
+    }
     const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting || themeTesting || retireTesting || closeTesting || dropTesting;
     // Declared before Window so Qt destroys all widgets/sessions first (also
     // on early return). Only process exit, not a pane close or event, waits
