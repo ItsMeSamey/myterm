@@ -10,6 +10,7 @@
 #include "file_drop.hpp"
 #include "codex_attachment_store.hpp"
 
+#include <string_view>
 #include <QAction>
 #include <QApplication>
 #include <QByteArray>
@@ -4612,8 +4613,16 @@ int main(int argc, char **argv) {
         fprintf(argc==2 && QByteArray(argv[1])=="--help"?stdout:stderr,"Usage: myterm-test [--visual]\nRun automatic protocol assertions, or print a live terminal gallery.\n");
         return argc==2 && QByteArray(argv[1])=="--help"?0:2;
     }
-    if (argc == 2 && QByteArray(argv[1]) == "--protocol-test") return myterm_protocol_test(0);
-    if (argc == 2 && QByteArray(argv[1]) == "--emit-test") return myterm_protocol_test(1);
+    // These modes must never fall through to GUI or shell startup, even
+    // when mixed with options that QApplication would consume.
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--protocol-test" || arg == "--emit-test") {
+            if (argc == 2) return myterm_protocol_test(arg == "--emit-test" ? 1 : 0);
+            fprintf(stderr, "Use --protocol-test or --emit-test on its own.\n");
+            return 2;
+        }
+    }
     // Leave the application style/palette to the platform theme and the
     // user's configured overrides, so Qt can apply live changes. Terminal
     // glyph/background colors are explicit Ghostty RGB values.
@@ -4661,6 +4670,11 @@ int main(int argc, char **argv) {
     QCommandLineOption emitTest("emit-test","Display a color/Unicode/Kitty PNG gallery in the current terminal");
     parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest, themeTest, retireTest, closeTest, dropTest});
     parser.process(app);
+    if (parser.isSet(protocolTest) || parser.isSet(emitTest)
+            || !parser.positionalArguments().isEmpty()) {
+        qCritical("Unexpected arguments. See myterm --help for usage.");
+        return 2;
+    }
     bool ok = false;
     uint lines = parser.value(history).toUInt(&ok);
     if (!ok || lines > 10000) {
