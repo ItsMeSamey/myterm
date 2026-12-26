@@ -204,6 +204,12 @@ impl MytermPaneUi {
     fn drag_threshold(&self,e:&MytermPaneMouseEvent)->bool{
         self.pending_select.is_some_and(|(x,y)|(e.x-x).abs()+(e.y-y).abs()>=f64::from(e.drag_distance.max(1)))
     }
+    // Qt sends a double-click in place of the second press. Its owner
+    // must agree with the other buttons and the selection lock decision.
+    fn app_owns_gesture(&self, e: &MytermPaneMouseEvent) -> bool {
+        self.local_buttons == 0
+            && (self.app_buttons != 0 || reports_mouse(e.mode, e.exited, e.mods))
+    }
     fn mouse(
         &mut self,
         e: &MytermPaneMouseEvent,
@@ -213,9 +219,8 @@ impl MytermPaneUi {
         let mut op = SelectOp::None;
         let mut plan = MytermPaneMousePlan::default();
         let kind = if e.kind == MOUSE_DOUBLE
-            && (self.app_buttons != 0
-                || e.button != LEFT
-                || reports_mouse(e.mode, e.exited, e.mods)
+            && (e.button != LEFT
+                || self.app_owns_gesture(e)
                 || e.cols == 0
                 || e.rows == 0)
         {
@@ -230,9 +235,7 @@ impl MytermPaneUi {
             MOUSE_PRESS => {
                 plan.focus = 1;
                 let button = protocol_button(e.button);
-                let app = button != 0
-                    && (self.app_buttons != 0 || reports_mouse(e.mode, e.exited, e.mods))
-                    && self.local_buttons == 0;
+                let app = button != 0 && self.app_owns_gesture(e);
                 if e.button == RIGHT {
                     self.right_owned = Some(app);
                 }
@@ -321,8 +324,7 @@ impl MytermPaneUi {
                 }
             }
             MOUSE_WHEEL => {
-                let app = self.local_buttons == 0
-                    && (self.app_buttons != 0 || reports_mouse(e.mode, e.exited, e.mods));
+                let app = self.app_owns_gesture(e);
                 let zoom = !app && e.mods & CTRL != 0 && !override_selection(e.mods);
                 {
                     // Qt Wayland supplies both angle and pixel deltas for
@@ -520,8 +522,7 @@ pub unsafe extern "C" fn myterm_pane_mouse(
     }
     // Most hover events need no terminal lock. For local selection gestures
     // use the displayed generation/geometry before mutating gesture state.
-    let app =
-        p.local_buttons == 0 && (p.app_buttons != 0 || reports_mouse(e.mode, e.exited, e.mods));
+    let app = p.app_owns_gesture(e);
     let local_selection = matches!(e.kind, MOUSE_PRESS | MOUSE_DOUBLE) && e.button == LEFT && !app
         || matches!(e.kind, MOUSE_MOVE | MOUSE_RELEASE) && (p.dragging||p.pending_select.is_some())
         || e.kind == MOUSE_WHEEL && !app
@@ -1243,6 +1244,42 @@ pub unsafe extern "C" fn myterm_overview_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chorded_double_click_keeps_first_button_owner() {
+        for app in [true, false] {
+            let mut p = MytermPaneUi::default();
+            let mut reports = [MaybeUninit::uninit(); 8];
+            let mut e = MytermPaneMouseEvent {
+                kind: MOUSE_PRESS, button: RIGHT, buttons: RIGHT, mode: TRACKING,
+                mods: if app { 0 } else { CTRL | SHIFT },
+                cols: 80, rows: 24, cell_w: 8, cell_h: 16, ..Default::default()
+            };
+            assert_eq!(p.mouse(&e, false, &mut reports).0.reports, app as u32);
+            e.kind = MOUSE_DOUBLE;
+            e.button = LEFT;
+            e.buttons |= LEFT;
+            e.mods ^= CTRL | SHIFT;
+            let (plan, op) = p.mouse(&e, false, &mut reports);
+            assert_eq!(plan.reports, app as u32);
+            assert_eq!(op, if app { SelectOp::None } else { SelectOp::Start(0, 1) });
+            assert_eq!(p.dragging, !app);
+            if app {
+                let press = unsafe { reports[0].assume_init() };
+                assert_eq!((press.action, press.button), (0, 1));
+            }
+            e.kind = MOUSE_RELEASE;
+            for button in [LEFT, RIGHT] {
+                e.button = button;
+                e.buttons &= !button;
+                assert_eq!(p.mouse(&e, false, &mut reports).0.reports, app as u32);
+                if app {
+                    let release = unsafe { reports[0].assume_init() };
+                    assert_eq!((release.action, release.button), (1, protocol_button(button)));
+                }
+            }
+            assert_eq!((p.local_buttons, p.app_buttons, p.dragging), (0, 0, false));
+        }
+    }
     #[test]
     fn mouse_press_ownership_survives_modifiers_and_wheel() {
         let mut p = MytermPaneUi::default();
