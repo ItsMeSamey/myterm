@@ -1481,6 +1481,17 @@ public:
         QDropEvent controlDrop(point,actions,&controls,Qt::LeftButton,Qt::NoModifier);
         QDropEvent remoteDrop(point,actions,&remote,Qt::LeftButton,Qt::NoModifier);
         if(payload(controlDrop,maxPasteBytes)||payload(remoteDrop,maxPasteBytes))return false;
+        for(const auto raw:{"file://user:pass@localhost:123/path","file://@localhost/path",
+                            "file://localhost:9/path","file://localhost:/path","file://remote/path",
+                            "file:///%FF","file:///a?query","file:///a#fragment","file:///bad%GG"}){
+            QMimeData malformed;malformed.setData("text/uri-list",QByteArray(raw)+"\r\n");
+            malformed.setText("file:///valid");
+            QDropEvent invalid(point,actions,&malformed,Qt::LeftButton,Qt::NoModifier);
+            if(payload(invalid,maxPasteBytes))return false;
+        }
+        QMimeData localhost;localhost.setData("text/uri-list","file://localhost/a%20b\r\n");
+        QDropEvent localHostDrop(point,actions,&localhost,Qt::LeftButton,Qt::NoModifier);
+        if(payload(localHostDrop,maxPasteBytes)!=QByteArray("'/a b'"))return false;
         QMimeData unicode;unicode.setUrls({QUrl::fromLocalFile(QStringLiteral("/é $()"))});
         QDropEvent unicodeDrop(point,Qt::CopyAction,&unicode,Qt::LeftButton,Qt::NoModifier);
         if(payload(unicodeDrop,maxPasteBytes)!=QStringLiteral("'/é $()'").toUtf8())return false;
@@ -1661,7 +1672,7 @@ protected:
         // Enter has validated the URI list; do not quote it again on
         // every pointer motion. Drop revalidates the current exact list.
         terminal_file_drop::finish(*event,ready()&&!exited()&&
-            event->mimeData()&&event->mimeData()->hasUrls()&&
+            event->mimeData()&&event->mimeData()->hasFormat(QStringLiteral("text/uri-list"))&&
             event->possibleActions().testFlag(Qt::CopyAction));
     }
     void dropEvent(QDropEvent *event) override {

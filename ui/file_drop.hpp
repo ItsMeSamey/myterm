@@ -12,22 +12,41 @@ namespace terminal_file_drop {
 // different files. No stat/open/copy of the dropped files is required.
 inline std::optional<QByteArray> payload(const QDropEvent &event,qsizetype limit){
     const auto *mime=event.mimeData();
-    if(limit<=0||!mime||!mime->hasUrls()||!event.possibleActions().testFlag(Qt::CopyAction))return {};
-    const auto urls=mime->urls();
-    if(urls.isEmpty())return {};
+    if(limit<=0||!mime||!mime->hasFormat(QStringLiteral("text/uri-list"))||
+       !event.possibleActions().testFlag(Qt::CopyAction))return {};
+    // Parse the original URI-list, not Qt's possibly filtered/normalized
+    // URL view or a text/plain fallback. Bound parse work as well as output.
+    const auto raw=mime->data(QStringLiteral("text/uri-list"));
+    if(raw.isEmpty()||raw.size()/4>limit)return {};
     QByteArray text;
     auto add=[&](QByteArrayView part){
         if(part.size()>limit-text.size())return false;
         text.append(part.data(),part.size());return true;
     };
-    for(auto url:urls){
-        if(!url.isValid()||!url.isLocalFile()||url.hasQuery()||url.hasFragment())return {};
+    for(auto line:raw.split('\n')){
+        if(line.endsWith('\r'))line.chop(1);
+        if(line.isEmpty()||line.startsWith('#'))continue;
+        const auto encoded=QString::fromUtf8(line);
+        if(encoded.toUtf8()!=line)return {};
+        for(auto ch:encoded)if(ch.isSpace()||ch.isNull()||ch.category()==QChar::Other_Control)return {};
+        QUrl url(encoded,QUrl::StrictMode);
+        if(!url.isValid()||!url.isLocalFile()||url.hasQuery()||url.hasFragment()||
+           !url.userInfo().isEmpty()||url.port()!=-1)return {};
+        // Admit only an empty raw authority or literal localhost, including
+        // refusal of empty userinfo delimiters and explicit/empty ports.
+        const auto tail=encoded.mid(encoded.indexOf(':')+1);
+        if(tail.startsWith("//")){
+            const auto authority=tail.mid(2).section('/',0,0);
+            if(!authority.isEmpty()&&authority.compare(QStringLiteral("localhost"),Qt::CaseInsensitive)!=0)return {};
+        }
         if(!url.host().isEmpty()){
             if(url.host().compare(QStringLiteral("localhost"),Qt::CaseInsensitive)!=0)return {};
             url.setHost(QString());
         }
         const auto path=url.toLocalFile();
-        if(!path.startsWith(QChar('/'))||path.size()>limit-text.size())return {};
+        const auto decoded=QByteArray::fromPercentEncoding(url.path(QUrl::FullyEncoded).toUtf8());
+        if(decoded!=path.toUtf8()||QString::fromUtf8(decoded)!=path||
+           !path.startsWith(QChar('/'))||path.size()>limit-text.size())return {};
         for(const auto ch:path){
             const auto c=ch.unicode();
             if(c<=0x1f||(c>=0x7f&&c<=0x9f)||c==0xfffd||c==0x2028||c==0x2029)return {};
@@ -45,6 +64,7 @@ inline std::optional<QByteArray> payload(const QDropEvent &event,qsizetype limit
         }
         if(!add(QByteArrayView(utf8).sliced(start))||!add("'"))return {};
     }
+    if(text.isEmpty())return {};
     return text;
 }
 inline void finish(QDropEvent &event,bool accepted){
