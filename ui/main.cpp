@@ -1467,6 +1467,24 @@ public:
     }
     bool verifyFileDrop(){
         using terminal_file_drop::payload;
+        // Native Qt Wayland offers keep the direct URI-list QByteArray.
+        // Base QMimeData::setData normalizes URI-list into QUrl objects;
+        // use a native-like raw format provider for malformed-wire tests.
+        class RawUriMime final:public QMimeData{
+            QByteArray wire_;
+        public:
+            explicit RawUriMime(QByteArray wire):wire_(std::move(wire)){}
+            QStringList formats()const override{
+                auto formats=QMimeData::formats();
+                if(!formats.contains(QStringLiteral("text/uri-list")))formats.prepend(QStringLiteral("text/uri-list"));
+                return formats;
+            }
+        protected:
+            QVariant retrieveData(const QString &format,QMetaType type)const override{
+                if(format==QStringLiteral("text/uri-list"))return wire_;
+                return QMimeData::retrieveData(format,type);
+            }
+        };
         QMimeData paths;
         paths.setUrls({QUrl::fromLocalFile(QStringLiteral("/a b")),
                        QUrl::fromLocalFile(QStringLiteral("/x'"))});
@@ -1484,14 +1502,16 @@ public:
         for(const auto raw:{"file://user:pass@localhost:123/path","file://@localhost/path",
                             "file://localhost:9/path","file://localhost:/path","file://remote/path",
                             "file:///%FF","file:///a?query","file:///a#fragment","file:///bad%GG"}){
-            QMimeData malformed;malformed.setData("text/uri-list",QByteArray(raw)+"\r\n");
+            const auto wire=QByteArray(raw)+"\r\n";
+            RawUriMime malformed(wire);
             malformed.setText("file:///valid");
             QDropEvent invalid(point,actions,&malformed,Qt::LeftButton,Qt::NoModifier);
-            if(payload(invalid,maxPasteBytes))return false;
+            if(malformed.data("text/uri-list")!=wire||payload(invalid,maxPasteBytes))return false;
         }
-        QMimeData localhost;localhost.setData("text/uri-list","file://localhost/a%20b\r\n");
+        const QByteArray localhostWire="file://localhost/a%20b\r\n";
+        RawUriMime localhost(localhostWire);
         QDropEvent localHostDrop(point,actions,&localhost,Qt::LeftButton,Qt::NoModifier);
-        if(payload(localHostDrop,maxPasteBytes)!=QByteArray("'/a b'"))return false;
+        if(localhost.data("text/uri-list")!=localhostWire||payload(localHostDrop,maxPasteBytes)!=QByteArray("'/a b'"))return false;
         QMimeData unicode;unicode.setUrls({QUrl::fromLocalFile(QStringLiteral("/é $()"))});
         QDropEvent unicodeDrop(point,Qt::CopyAction,&unicode,Qt::LeftButton,Qt::NoModifier);
         if(payload(unicodeDrop,maxPasteBytes)!=QStringLiteral("'/é $()'").toUtf8())return false;
