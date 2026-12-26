@@ -154,13 +154,57 @@ unsafe extern "C" fn query_size(
     };
     true
 }
-unsafe extern "C" fn render_hold(_: GhosttyTerminal, userdata: *mut c_void, held: bool) {
+// libghostty-vt calls render_hold synchronously, before processing any
+// bytes in a newly held frame. Its API explicitly permits RenderState.update
+// at this boundary. Checking the hold only at paint time can miss every
+// completed frame if end+begin occur in one PTY read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundaryCapture { None, Captured, Failed }
+#[derive(Clone, Copy)]
+struct WriteBoundary {
+    terminal: GhosttyTerminal,
+    state: GhosttyRenderState,
+    outcome: BoundaryCapture,
+}
+thread_local! {
+    static WRITE_BOUNDARY: std::cell::Cell<Option<WriteBoundary>> = const { std::cell::Cell::new(None) };
+}
+struct RestoreWriteBoundary<'a> {
+    slot: &'a std::cell::Cell<Option<WriteBoundary>>,
+    previous: Option<WriteBoundary>,
+}
+impl Drop for RestoreWriteBoundary<'_> {
+    fn drop(&mut self) { self.slot.set(self.previous); }
+}
+fn write_at_boundary(terminal: GhosttyTerminal, state: GhosttyRenderState, bytes: &[u8]) -> BoundaryCapture {
+    WRITE_BOUNDARY.with(|slot| {
+        let previous=slot.replace(Some(WriteBoundary{terminal,state,outcome:BoundaryCapture::None}));
+        let _restore=RestoreWriteBoundary{slot,previous};
+        // The caller owns the terminal mutex and the existing Render for
+        // this entire call. No pointer escapes the synchronous callback;
+        // the thread-local scope cannot affect another terminal.
+        unsafe { ghostty_terminal_vt_write(terminal, bytes.as_ptr(), bytes.len()) };
+        slot.get().map_or(BoundaryCapture::None, |b| b.outcome)
+    })
+}
+unsafe extern "C" fn render_hold(terminal: GhosttyTerminal, userdata: *mut c_void, held: bool) {
     if userdata.is_null() {
         return;
     }
     let s = unsafe { &*userdata.cast::<Shared>() };
     *mutex(&s.hold) = held.then(|| Instant::now() + HOLD_TIMEOUT);
-    if !held {
+    let captured = held && s.render_interest.load(Ordering::Acquire) && WRITE_BOUNDARY.with(|slot| {
+        let Some(mut b)=slot.get() else { return false; };
+        if b.terminal!=terminal || b.outcome==BoundaryCapture::Failed { return false; }
+        // Reuse the existing native state. Dirty rows accumulate until the
+        // GUI consumes them; no new viewport or retained frame is allocated.
+        b.outcome=if unsafe { ghostty_render_state_update(b.state,terminal) } == GHOSTTY_SUCCESS {
+            BoundaryCapture::Captured
+        } else { BoundaryCapture::Failed };
+        slot.set(Some(b));
+        b.outcome==BoundaryCapture::Captured
+    });
+    if !held || captured {
         s.signal_render();
     }
 }
@@ -289,6 +333,7 @@ struct Render {
     cells: GhosttyRenderStateRowCells,
     images: GhosttyRenderStateImageIterator,
     generation: u64,
+    boundary_failed: bool,
     placements: Vec<Placement>,
     placements_next: Vec<Placement>,
     placements_revision: u64,
@@ -304,6 +349,7 @@ impl Render {
             cells: ptr::null_mut(),
             images: ptr::null_mut(),
             generation: 0,
+            boundary_failed: false,
             placements: vec![],
             placements_next: vec![],
             placements_revision: 0,
@@ -524,7 +570,35 @@ impl Backend {
         self.generation = self.generation.wrapping_add(1).max(1);
     }
     pub fn write(&mut self, bytes: &[u8]) -> bool {
-        unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
+        let interest=self.shared.render_interest.load(Ordering::Acquire);
+        // A failed native update must not expose partly updated render
+        // data. A later interested write may retry with a fresh state;
+        // this is only an allocation-failure recovery, not a frame copy.
+        let mut can_capture=interest&&self.render.is_some();
+        if can_capture && self.render.as_ref().is_some_and(|r|r.boundary_failed) {
+            if let Ok(mut fresh)=Render::new(){
+                fresh.boundary_failed=true;
+                self.render=Some(fresh);
+            }else{can_capture=false;}
+        }
+        let captured=if can_capture{
+            write_at_boundary(self.term,self.render.as_ref().unwrap().state,bytes)
+        }else{
+            unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
+            BoundaryCapture::None
+        };
+        match captured{
+            BoundaryCapture::Captured=>{
+                self.dirty();
+                let r=self.render.as_mut().unwrap();
+                r.generation=self.generation;
+                r.boundary_failed=false;
+            }
+            BoundaryCapture::Failed=>self.render.as_mut().unwrap().boundary_failed=true,
+            BoundaryCapture::None=>{}
+        }
+        // The terminal model may contain later, still-held bytes. A
+        // boundary snapshot must not certify their selection/image owner.
         self.dirty();
         self.observe_activity();
         // One pass for both ST (image accounting) and RIS (title reset).
@@ -667,6 +741,12 @@ impl Backend {
         // Any admitted visible or preview snapshot supersedes an old
         // deferred hide. This occurs with the terminal lock held.
         self.shared.cancel_render_release();
+        if self.render.as_ref().is_some_and(|r|r.boundary_failed){
+            if mutex(&self.shared.hold).is_some(){
+                return Err(io::Error::other("synchronized render boundary capture failed"));
+            }
+            self.render=None;
+        }
         if self.render.is_none() {
             self.render = Some(Render::new()?);
         }
@@ -1735,6 +1815,56 @@ mod tests {
         let size = Size::new(80, 25).unwrap();
         let shared = Arc::new(Shared::new(size).unwrap());
         Backend::new(size, 2000, shared).unwrap()
+    }
+    #[test]
+    fn synchronized_completed_boundaries_survive_same_read_without_hidden_render() {
+        let mut b=backend();
+        let mut cells=vec![MytermCell::default();80*25];
+        let snap=|b:&mut Backend,cells:&mut Vec<MytermCell>,force| {
+            let mut m=MytermSnapshot::default();
+            let mut damage=[0u64;4];
+            let mut spans=[MytermDamageSpan::default();256];
+            assert_eq!(unsafe{b.snapshot_detail(cells.as_mut_ptr(),cells.len(),&mut m,
+                damage.as_mut_ptr(),spans.as_mut_ptr(),force)},cells.len());
+            (m,spans)
+        };
+        let ready=|b:&Backend| {
+            let mut fd=libc::pollfd{fd:b.shared.ready.fd(),events:libc::POLLIN,revents:0};
+            unsafe{libc::poll(&mut fd,1,0)}==1
+        };
+        b.write(b"\x1b[1;1H0\x1b[2;1H0");
+        snap(&mut b,&mut cells,true);
+        let state=b.render.as_ref().unwrap().state;
+        b.shared.ready.drain();
+        assert!(!b.write(b"\x1b[?2026h\x1b[1;1HA\x1b[?2026l\x1b[?2026h\x1b[2;1HB\x1b[?2026l\x1b[?2026h\x1b[1;1HP"));
+        assert!(ready(&b));
+        assert_eq!(b.render.as_ref().unwrap().state,state);
+        assert!(mutex(&b.shared.hold).is_some());
+        assert_ne!(b.render.as_ref().unwrap().generation,b.generation);
+        let (m,spans)=snap(&mut b,&mut cells,false);
+        // Two completed frames' changes must accumulate, but not the P
+        // belonging to the next still-held frame.
+        assert_eq!((cells[0].ch,cells[80].ch),(u32::from(b'A'),u32::from(b'B')));
+        assert!(spans[0].first<spans[0].last&&spans[1].first<spans[1].last);
+        assert_eq!(m.generation,0);
+        assert!(b.write(b"\x1b[?2026l"));
+        let (m,_)=snap(&mut b,&mut cells,false);
+        assert_eq!(cells[0].ch,u32::from(b'P'));
+        assert_eq!(m.generation,b.generation);
+
+        b.shared.set_render_interest(false);
+        b.release_render();
+        b.shared.ready.drain();
+        assert!(!b.write(b"\x1b[?2026h\x1b[1;1HX\x1b[?2026l\x1b[?2026h\x1b[1;1HY"));
+        assert!(b.render.is_none()&&!ready(&b));
+        assert!(b.write(b"\x1b[?2026l"));
+        assert!(b.render.is_none()&&!ready(&b));
+        b.shared.set_render_interest(true);
+        assert!(ready(&b));
+        let (m,_)=snap(&mut b,&mut cells,true);
+        assert_eq!(cells[0].ch,u32::from(b'Y'));
+        assert_eq!(m.generation,b.generation);
+        assert!(WRITE_BOUNDARY.with(|slot|slot.get().is_none()));
     }
     #[test]
     fn real_color_scheme_version_title_and_reset_callbacks(){
