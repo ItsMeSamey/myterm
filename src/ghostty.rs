@@ -1830,7 +1830,7 @@ mod tests {
         };
         let ready=|b:&Backend| {
             let mut fd=libc::pollfd{fd:b.shared.ready.fd(),events:libc::POLLIN,revents:0};
-            unsafe{libc::poll(&mut fd,1,0)}==1
+            (unsafe{libc::poll(&mut fd,1,0)})==1
         };
         b.write(b"\x1b[1;1H0\x1b[2;1H0");
         snap(&mut b,&mut cells,true);
