@@ -1911,6 +1911,19 @@ mod tests {
         b.write(b"\x1b");b.write(b"c");let title=mutex(&b.shared.title);assert!(title.changed&&title.value.is_empty());
     }
     #[test]
+    fn osc52_primary_support_applies_to_first_write() {
+        for primary in [false, true] {
+            let size = Size::new(80, 25).unwrap();
+            let shared = Arc::new(Shared::with_primary(size, primary).unwrap());
+            let mut b = Backend::new(size, 0, shared.clone()).unwrap();
+            b.write(b"\x1b]52;p;cHJpbWFyeQ==\x07");
+            let pending = mutex(&shared.clipboard);
+            assert!(pending[0].is_none());
+            assert_eq!(pending[1].as_ref().map(|item| item.bytes.as_slice()),
+                       primary.then_some(&b"primary"[..]));
+        }
+    }
+    #[test]
     fn osc52_clipboard_write_clear_invalid_and_read_privacy(){
         let mut b=backend();
         b.write(b"\x1b]52;c;w6");

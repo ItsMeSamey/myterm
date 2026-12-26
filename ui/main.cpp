@@ -403,9 +403,10 @@ class TerminalView final : public QWidget {
 public:
     explicit TerminalView(const QByteArray &cwd, const QByteArray &shell,
                           unsigned history, unsigned fontSize, QWidget *parent = nullptr)
-        : QWidget(parent), session_(myterm_new(80, 24, history,
+        : QWidget(parent), session_(myterm_new_with_primary(80, 24, history,
                     cwd.isEmpty() ? nullptr : cwd.constData(),
-                    shell.isEmpty() ? nullptr : shell.constData())) {
+                    shell.isEmpty() ? nullptr : shell.constData(),
+                    QApplication::clipboard()->supportsSelection())) {
         setFocusPolicy(Qt::StrongFocus);
         setAttribute(Qt::WA_OpaquePaintEvent);
         setAttribute(Qt::WA_InputMethodEnabled);
@@ -421,7 +422,6 @@ public:
         }
 
         myterm_set_render_interest(session_.get(),false);
-        myterm_pane_clipboard_primary(session_.get(),QApplication::clipboard()->supportsSelection());
         const int fd = myterm_fd(session_.get());
         if (fd >= 0) {
             notifier_ = new QSocketNotifier(fd, QSocketNotifier::Read, this);

@@ -59,6 +59,9 @@ typedef struct MytermImageDamage {
    history is capped by core. Null on error; inspect myterm_last_error(). */
 MytermSession *myterm_new(uint32_t cols, uint32_t rows, uint32_t history,
                           const char *cwd, const char *shell);
+/* Enable primary selection before the first PTY read. myterm_new defaults to off. */
+MytermSession *myterm_new_with_primary(uint32_t cols, uint32_t rows, uint32_t history,
+                                      const char *cwd, const char *shell, uint8_t primary);
 const char *myterm_last_error(void); /* thread local until next call */
 void myterm_stop(MytermSession *session); /* nonblocking, idempotent */
 void myterm_free(MytermSession *session); /* asynchronously retires PTY worker */

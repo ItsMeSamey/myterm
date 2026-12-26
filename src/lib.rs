@@ -263,6 +263,9 @@ struct Shared {
 }
 impl Shared {
     fn new(size: Size) -> io::Result<Self> {
+        Self::with_primary(size, false)
+    }
+    fn with_primary(size: Size, primary: bool) -> io::Result<Self> {
         Ok(Self {
             command: Wake::new()?,
             ready: Wake::new()?,
@@ -274,7 +277,7 @@ impl Shared {
             hold: Mutex::new(None),
             notices: Mutex::new(NoticeQueue::default()),
             clipboard:Mutex::new([None,None]),
-            clipboard_primary:AtomicBool::new(false),
+            clipboard_primary:AtomicBool::new(primary),
             title:Mutex::new(TitleMailbox::default()),
             pixels: AtomicU32::new((8 << 16) | 16),
             stop: AtomicBool::new(false),
@@ -831,8 +834,10 @@ impl MytermSession {
         history: u32,
         cwd: Option<PathBuf>,
         shell: Option<String>,
+        primary: bool,
     ) -> io::Result<Self> {
-        let shared = Arc::new(Shared::new(size)?);
+        // The worker can receive OSC 52 before the constructor returns.
+        let shared = Arc::new(Shared::with_primary(size, primary)?);
         let terminal = Arc::new(Mutex::new(ghostty::Backend::new(
             size,
             history,
@@ -1042,6 +1047,17 @@ pub unsafe extern "C" fn myterm_new(
     cwd: *const c_char,
     shell: *const c_char,
 ) -> *mut MytermSession {
+    unsafe { myterm_new_with_primary(cols, rows, history, cwd, shell, 0) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_new_with_primary(
+    cols: u32,
+    rows: u32,
+    history: u32,
+    cwd: *const c_char,
+    shell: *const c_char,
+    primary: u8,
+) -> *mut MytermSession {
     let result = (|| {
         let size = Size::new(cols, rows).ok_or_else(|| {
             io::Error::new(
@@ -1051,7 +1067,7 @@ pub unsafe extern "C" fn myterm_new(
         })?;
         let cwd = unsafe { optional_string(cwd)? }.map(PathBuf::from);
         let shell = unsafe { optional_string(shell)? };
-        MytermSession::new(size, history, cwd, shell)
+        MytermSession::new(size, history, cwd, shell, primary != 0)
     })();
     match result {
         Ok(session) => Box::into_raw(Box::new(session)),
@@ -1829,7 +1845,7 @@ mod exited_history_tests {
     #[test]
     fn clipboard_lease_uses_owned_pty_and_retires_on_stop() {
         let mut s = MytermSession::new(Size::new(80,24).unwrap(), 0,
-            Some(PathBuf::from("/")), Some("/bin/cat".into())).unwrap();
+            Some(PathBuf::from("/")), Some("/bin/cat".into()), false).unwrap();
         assert!(s.clipboard_pty_verified);
         assert_eq!(unsafe { myterm_clipboard_shell(&s) }, s.shell_pid);
         s.request_stop();
