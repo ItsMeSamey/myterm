@@ -84,9 +84,12 @@ public:
             QDBusPendingReply<uint> reply=*watch;
             const QString sender=watch->reply().service();
             watch->deleteLater();
-            if(reply.isError()||!reply.value()||epoch!=generation_||!live||!live(pane))return;
+            if(reply.isError()||!reply.value()||epoch!=generation_)return;
             if(!owner_.isEmpty()&&sender.startsWith(':')&&sender!=owner_)return;
             if(owner_.isEmpty()&&sender.startsWith(':'))owner_=sender;
+            // A validated receipt supersedes the previous ID and token even
+            // when its originating pane closed while Notify was pending.
+            if(!live||!live(pane)){routes_.close(reply.value());return;}
             routes_.remember(reply.value(),pane);
         });
     }

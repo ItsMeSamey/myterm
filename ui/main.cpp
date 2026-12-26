@@ -6,6 +6,7 @@
 #include "notification_router.hpp"
 #include "native_icon_theme.hpp"
 #include "overview_scroll_style.hpp"
+#include "overview_preview.hpp"
 #include "file_drop.hpp"
 #include "codex_attachment_store.hpp"
 
@@ -228,7 +229,6 @@ struct FrozenPreview {
     std::vector<MytermCell> cells;
     std::vector<uint32_t> rowOffsets;
     GraphemeViewport graphemes;
-    bool omitted=false;
 };
 
 
@@ -599,10 +599,8 @@ public:
         // Bound pathological all-colored grids; never retain huge inactive
         // previews indefinitely. Ordinary blank-heavy viewports use very
         // little metadata. Keep a stable placeholder if budget exhausted.
-        if(used*sizeof(MytermCell)+snapshot.rowOffsets.size()*sizeof(uint32_t)+myterm_graphemes_bytes(snapshot.graphemes.store)>budget){
-            snapshot.rowOffsets.clear();snapshot.rowOffsets.shrink_to_fit();snapshot.graphemes.reset();snapshot.omitted=true;
-            return true;
-        }
+        if(used*sizeof(MytermCell)+snapshot.rowOffsets.size()*sizeof(uint32_t)+
+           myterm_graphemes_bytes(snapshot.graphemes.store)>budget)return false;
         snapshot.cells.resize(used);
         for(size_t y=0;y<rows;++y){
             const auto first=snapshot.rowOffsets[y],last=snapshot.rowOffsets[y+1];
@@ -621,9 +619,6 @@ public:
     bool paintFrozenPreview(QPainter &painter,const QRect &target,FrozenPreview &f,
                             std::vector<MytermCell> &scratch,QString &text,const std::shared_ptr<const FontSet>&font){
         if(retired_||visualSuspended_)return false;
-        if(f.omitted){
-            painter.fillRect(target,Qt::black);painter.setPen(Qt::white);painter.setFont(QApplication::font());painter.drawText(target,Qt::AlignCenter,QStringLiteral("Preview paused"));return true;
-        }
         const size_t n=size_t(f.meta.cols)*f.meta.rows;
         if(!n||f.rowOffsets.size()!=size_t(f.meta.rows)+1)return false;
         scratch.assign(n,MytermCell{0,0xffffff,f.meta.default_bg,MYTERM_DEFAULT_BG,{}});
@@ -2735,10 +2730,10 @@ public:
         entries_=std::move(entries);selected_=selected;hovered_=closeHovered_=-1;addHovered_=false;
         previewDirty_.assign(size_t(entries_.size()),false);
         index_.clear();for(int i=0;i<entries_.size();++i)if(entries_[i].view)index_.insert(entries_[i].view->paneId(),i);
-        for(auto it=frozen_.begin();it!=frozen_.end();){
-            const auto i=index_.value(it->first,-1);
-            if(i>=0&&!entries_[i].live)++it;else {if(it->second)frozenBytes_-=charge(*it->second);it=frozen_.erase(it);}
-        }
+        overview_preview::prune(frozen_,frozenBytes_,[this](uint32_t id){
+            const int i=index_.value(id,-1);
+            return i>=0&&!entries_[i].live;
+        },charge);
         if(frozen_.bucket_count()>256&&frozen_.size()<frozen_.bucket_count()/4)frozen_.rehash(frozen_.size());
         if(index_.capacity()>256&&index_.size()<index_.capacity()/4)index_.squeeze();trimVector(previewDirty_);
         layoutCards();if(isVisible())ensureVisible(selected_);if(!visualSuspended_)update();
@@ -2748,7 +2743,7 @@ public:
     int selected()const{return selected_;}
     int renderedTiles()const{return renderedTiles_;}
     QRect cardRect(int i)const{return cards_.value(i).translated(0,toolbarHeight_-scroll_->value());}
-    int visibleTiles()const{auto [a,b]=visibleRange();int count=0;for(int i=a;i<b;++i)if(viewport().intersects(previewRect(i)))++count;return count;}
+    int visibleTiles()const{auto [a,b]=visibleRange();int count=0;for(int i=a;i<b;++i)if(previewVisible(i))++count;return count;}
     QRect closeRect(int i)const{
         const auto card=cardRect(i);
         const int extent=std::min({closeSize,card.width()/3,card.height()/2});
@@ -2853,7 +2848,7 @@ public:
     void outputChanged(TerminalView *view){
         if(visualSuspended_||!isVisible())return;
         const int i=index_.value(view->paneId(),-1);
-        if(i>=0&&entries_[i].live&&viewport().intersects(cardRect(i))&&!previewDirty_[size_t(i)]){
+        if(i>=0&&entries_[i].live&&!previewDirty_[size_t(i)]&&previewVisible(i)){
             previewDirty_[size_t(i)]=true;damage(QRegion(previewRect(i)).intersected(viewport()));
         }
     }
@@ -3038,6 +3033,7 @@ private:
     }
     void damage(const QRegion &r){if(!r.isEmpty()){if(damage_)damage_(r);else update(r);}}
     QRect previewRect(int i)const{return cardRect(i).adjusted(1,1,-1,-1);}
+    bool previewVisible(int i)const{return overview_preview::visible(viewport(),previewRect(i));}
     QRegion borderRegion(int i)const{return QRegion(cardRect(i)).subtracted(previewRect(i))+closeRect(i);}
     void setSelected(int index){if(index==selected_)return;QRegion r=borderRegion(selected_);selected_=index;ensureVisible(index);r+=borderRegion(selected_);damage(r);}
     int viewportHeight()const{return std::max(0,height()-toolbarHeight_);}
@@ -3059,7 +3055,7 @@ private:
         QList<QPointer<TerminalView>> next;
         if(!visualSuspended_&&isVisible()){
             const auto [first,last]=visibleRange();
-            for(int i=first;i<last;++i)if(entries_[i].live&&entries_[i].view)next.append(entries_[i].view);
+            for(int i=first;i<last;++i)if(entries_[i].live&&entries_[i].view&&previewVisible(i))next.append(entries_[i].view);
         }
         for(auto &v:liveVisible_)if(v&&!next.contains(v))v->setLivePreview(false);
         for(auto &v:next)if(v&&!liveVisible_.contains(v))v->setLivePreview(true);

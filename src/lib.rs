@@ -165,8 +165,32 @@ impl Wake {
 struct Commands {
     input: VecDeque<u8>,
     resize: Option<Size>,
+    pixels_changed: bool,
     closed: bool,
 }
+impl Commands {
+    fn take_resize(&mut self, current: Size) -> Option<Size> {
+        // Resolve pixel-only changes after any in-flight grid resize completes.
+        let pixels = std::mem::take(&mut self.pixels_changed);
+        self.resize.take().or(pixels.then_some(current))
+    }
+}
+
+#[test]
+fn pixel_refresh_preserves_inflight_grid() {
+    let old = Size { cols: 80, rows: 24 };
+    let new = Size { cols: 120, rows: 36 };
+    let mut q = Commands { resize: Some(new), ..Commands::default() };
+    let inflight = q.take_resize(old).unwrap();
+    q.pixels_changed = true;
+    assert!(q.take_resize(inflight) == Some(new));
+    assert!(q.take_resize(new).is_none());
+    q.pixels_changed = true;
+    q.resize = Some(old);
+    assert!(q.take_resize(new) == Some(old));
+    assert!(q.take_resize(old).is_none());
+}
+
 struct Notice {
     kind: u32, // 1 explicit OSC, 2 BEL (only surfaced for Codex)
     title: String,
@@ -576,7 +600,7 @@ fn worker(
         }
         let (resize, has_input) = {
             let mut commands = mutex(&shared.commands);
-            (commands.resize.take(), !commands.input.is_empty())
+            (commands.take_resize(size), !commands.input.is_empty())
         };
         if let Some(next) = resize {
             let _snapshot_wake = SnapshotUnlockWake(&shared);
@@ -718,6 +742,8 @@ fn worker(
                             let _snapshot_wake = SnapshotUnlockWake(&shared);
                             mutex(&terminal).write(&read_buf[..n]);
                         }
+                        // A signal interrupted the read, not an empty PTY. Keep the burst bounded.
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         _ => break,
                     }
                 }
@@ -1362,11 +1388,11 @@ pub unsafe extern "C" fn myterm_set_cell_size(
     let value = (width << 16) | height;
     let old_pixels = s.shared.pixels.swap(value, Ordering::AcqRel);
     if old_pixels != value {
-        let size = *mutex(&s.shared.size);
         let mut q = mutex(&s.shared.commands);
         if q.closed {
             drop(q);
             if s.shared.exited.load(Ordering::Acquire) && !s.shared.stop.load(Ordering::Acquire) {
+                let size = *mutex(&s.shared.size);
                 if mutex(&s.terminal).resize(size).is_err() {
                     let _ = s.shared.pixels.compare_exchange(value, old_pixels, Ordering::AcqRel, Ordering::Acquire);
                     return 0;
@@ -1374,7 +1400,7 @@ pub unsafe extern "C" fn myterm_set_cell_size(
                 s.shared.ready.signal();
             }
         } else {
-            if q.resize.is_none() { q.resize = Some(size); }
+            q.pixels_changed = true;
             drop(q);
             s.shared.command.signal();
         }

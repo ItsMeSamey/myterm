@@ -213,7 +213,8 @@ impl MytermPaneUi {
         let mut op = SelectOp::None;
         let mut plan = MytermPaneMousePlan::default();
         let kind = if e.kind == MOUSE_DOUBLE
-            && (e.button != LEFT
+            && (self.app_buttons != 0
+                || e.button != LEFT
                 || reports_mouse(e.mode, e.exited, e.mods)
                 || e.cols == 0
                 || e.rows == 0)
@@ -335,7 +336,7 @@ impl MytermPaneUi {
                             || (!has_angles && has_pixels)
                     );
                     if app != self.wheel_app || zoom != self.wheel_zoom || precise != self.wheel_precise
-                        || (!app && e.wheel_flags & WHEEL_GESTURE_BEGIN != 0)
+                        || e.wheel_flags & WHEEL_GESTURE_BEGIN != 0
                     {
                         self.wheel_angle = (0, 0);
                         self.wheel_pixel = (0, 0);
@@ -381,7 +382,7 @@ impl MytermPaneUi {
                             op = SelectOp::Extend(index_at(e), false);
                         }
                     }
-                    if !app && e.wheel_flags & WHEEL_GESTURE_END != 0 {
+                    if e.wheel_flags & WHEEL_GESTURE_END != 0 {
                         // The final update may carry real movement. Apply
                         // it above, then discard only the leftover fraction.
                         self.wheel_angle = (0, 0);
@@ -802,22 +803,22 @@ pub extern "C" fn myterm_pane_key_policy(
     if ctrl && !shift && !alt && !meta && key == GHOSTTY_KEY_V {
         return KEY_CODEX_PASTE;
     }
-    if ctrl && shift && key == GHOSTTY_KEY_C {
+    if ctrl && shift && !alt && !meta && key == GHOSTTY_KEY_C {
         return KEY_COPY;
     }
-    if ctrl && shift && key == GHOSTTY_KEY_V {
+    if ctrl && shift && !alt && !meta && key == GHOSTTY_KEY_V {
         return KEY_PASTE;
     }
-    if shift && matches!(key, GHOSTTY_KEY_INSERT | GHOSTTY_KEY_NUMPAD_INSERT) {
+    if shift && !ctrl && !alt && !meta && matches!(key, GHOSTTY_KEY_INSERT | GHOSTTY_KEY_NUMPAD_INSERT) {
         return KEY_PRIMARY;
     }
-    if shift && !alt && matches!(key, GHOSTTY_KEY_PAGE_UP | GHOSTTY_KEY_NUMPAD_PAGE_UP) {
+    if shift && !alt && !meta && matches!(key, GHOSTTY_KEY_PAGE_UP | GHOSTTY_KEY_NUMPAD_PAGE_UP) {
         return KEY_PAGE_UP;
     }
-    if shift && !alt && matches!(key, GHOSTTY_KEY_PAGE_DOWN | GHOSTTY_KEY_NUMPAD_PAGE_DOWN) {
+    if shift && !alt && !meta && matches!(key, GHOSTTY_KEY_PAGE_DOWN | GHOSTTY_KEY_NUMPAD_PAGE_DOWN) {
         return KEY_PAGE_DOWN;
     }
-    if ctrl && matches!(scalar, 43 | 61 | 45) {
+    if ctrl && !alt && !meta && matches!(scalar, 43 | 61 | 45) {
         return if scalar == 45 {
             KEY_FONT_DOWN
         } else {
