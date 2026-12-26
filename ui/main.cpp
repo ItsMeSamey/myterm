@@ -1532,13 +1532,13 @@ public:
         const QByteArray wire="\x1b[200~"+expected+"\x1b[201~";
         const auto count=QByteArray::number(wire.size());
         const auto command=QByteArray("stty -echo -icanon min 1 time 0; printf '\\033[?2004h%s%s\\n' DROP_ READY; h=$(dd bs=1 count=")+count+
-          " status=none | od -An -v -tx1 | tr -d ' \\n'); stty min 0 time 1; x=$(dd bs=1 count=1 status=none | od -An -v -tx1 | tr -d ' \\n'); stty sane; printf '\\033[?2004l\\n%s%s:%s:%s\\n' DROP_ RESULT \"$h\" \"$x\"\n";
+          " status=none | od -An -v -tx1 | tr -d ' \\n'); stty min 0 time 1; x=$(dd bs=1 count=1 status=none | od -An -v -tx1 | tr -d ' \\n'); stty sane; printf '\\033[?2004l\\n%s%s:%s:%s:END\\n' DROP_ RESULT \"$h\" \"$x\"\n";
         if(!sendInput(command))return false;
         auto wait=[&](const QString &marker,int limit=2500){
             QElapsedTimer timer;timer.start();
             while(timer.elapsed()<limit){
                 QApplication::processEvents();refresh();
-                if(visibleText().contains(marker))return true;
+                if(visibleText(true).contains(marker))return true;
                 QThread::msleep(5);
             }
             return false;
@@ -1562,12 +1562,40 @@ public:
             QApplication::sendEvent(this,&proposed);
             if(!proposed.isAccepted()||proposed.dropAction()!=Qt::CopyAction)return false;
         }
-        if(!wait(QStringLiteral("DROP_RESULT:")+QString::fromLatin1(wire.toHex())+QStringLiteral(":"),native?15000:2500))return false;
+        // The hex receipt can span several grid rows. Keep hard line breaks
+        // and wait for a suffix after the extra-byte field, even when empty.
+        const QString expectedLine=QStringLiteral("DROP_RESULT:")+QString::fromLatin1(wire.toHex())+QStringLiteral("::END");
+        if(!wait(expectedLine,native?15000:2500))return false;
         if(native&&(receipt.attempts!=1||receipt.copy!=1))return false;
-        // The exact receipt must end at the colon: no hidden Enter or
-        // other bytes emitted after the framed paste.
-        const auto result=visibleText().split('\n').filter(QStringLiteral("DROP_RESULT:"));
-        if(result.size()!=1||result.front().trimmed()!=QStringLiteral("DROP_RESULT:")+QString::fromLatin1(wire.toHex())+QStringLiteral(":"))return false;
+        const auto result=visibleText(true).split('\n').filter(QStringLiteral("DROP_RESULT:"));
+        if(result.size()!=1||result.front().trimmed()!=expectedLine)return false;
+        if(!native && qEnvironmentVariable("MYTERM_CHECK_DROP_SELECTION")=="1"){
+            // Independently read the actual selection across the same soft wrap.
+            const auto rows=visibleText().split('\n');
+            int row=0;
+            while(row<rows.size()&&!rows[row].startsWith("DROP_RESULT:"))++row;
+            if(row>=int(meta_.rows))return false;
+            const size_t first=size_t(row)*meta_.cols,last=first+size_t(expectedLine.size())-1;
+            if(last>=cells_.size())return false;
+            const auto pointFor=[this](size_t i){
+                return QPointF(margin+(i%meta_.cols)*cellWidth_+cellWidth_/2,
+                               margin+(i/meta_.cols)*cellHeight_+cellHeight_/2);
+            };
+            const auto a=pointFor(first),b=pointFor(last);
+            QMouseEvent press(QEvent::MouseButtonPress,a,mapToGlobal(a.toPoint()),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QMouseEvent move(QEvent::MouseMove,b,mapToGlobal(b.toPoint()),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QMouseEvent release(QEvent::MouseButtonRelease,b,mapToGlobal(b.toPoint()),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&press);
+            QApplication::sendEvent(this,&move);
+            QApplication::sendEvent(this,&release);
+            MytermOwnedBytes bytes{};
+            const auto rc=myterm_pane_copy(session_.get(),&bytes);
+            const bool exact=rc==1&&QByteArray::fromRawData(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len))==expectedLine.toLatin1();
+            myterm_ui_bytes_free(bytes);
+            fprintf(stderr,"drop grid=%ux%u rows=%zu selection_exact=%d receipt=%s\\n",
+                    meta_.cols,meta_.rows,last/meta_.cols-first/meta_.cols+1,int(exact),qPrintable(expectedLine));
+            if(!exact)return false;
+        }
         fprintf(stderr,native?"MYTERM_NATIVE_FILE_PATH_DROP_PTY_PASS\n":"MYTERM_FILE_PATH_DROP_PTY_PASS\n");
         return true;
     }
@@ -1611,7 +1639,7 @@ public:
         return true;
     }
 
-    QString visibleText() const {
+    QString visibleText(bool joinSoftWraps=false) const {
         QString result;
         if (!meta_.cols || !meta_.rows || cells_.size() != static_cast<size_t>(meta_.cols) * meta_.rows)
             return result;
@@ -1621,6 +1649,7 @@ public:
                 if (cell.flags & MYTERM_SPACER) continue;
                 appendCell(result, cell,graphemes_.store,size_t(row)*meta_.cols+col);
             }
+            if(joinSoftWraps && (cells_[(size_t(row)+1)*meta_.cols-1].flags & MYTERM_WRAPPED_ROW))continue;
             result.append(QLatin1Char('\n'));
         }
         return result;
