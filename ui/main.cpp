@@ -7,6 +7,7 @@
 #include "native_icon_theme.hpp"
 #include "overview_scroll_style.hpp"
 #include "file_drop.hpp"
+#include "codex_attachment_store.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -54,8 +55,6 @@
 #include <QDBusMessage>
 #include <QVariantMap>
 #include <QFontInfo>
-#include <QTemporaryDir>
-#include <QTemporaryFile>
 #include <QMimeData>
 #include <QDir>
 #include <QProcess>
@@ -474,6 +473,7 @@ public:
         snapshotDirty_=false;
         graphemes_.reset();livePreview_=false;
         std::vector<MytermCell>().swap(cells_);fontSet_.reset();
+        attachmentStore_.close();
         if(contextMenu_)contextMenu_->close();
     }
     bool retired() const{return retired_;}
@@ -1563,15 +1563,24 @@ public:
             if (!mime->hasFormat(format)) continue;
             const QByteArray data = mime->data(format);
             if (data.isEmpty()) continue;
-            if (data.size() > 32 * 1024 * 1024) { QApplication::beep(); return true; }
-            if (!attachmentDir_) attachmentDir_ = std::make_unique<QTemporaryDir>(QDir::tempPath()+"/myterm-codex-XXXXXX");
-            if (!attachmentDir_->isValid()) { QApplication::beep(); return true; }
-            const QString suffix = format.section('/', 1);
-            QTemporaryFile file(attachmentDir_->filePath("image-XXXXXX."+suffix));
-            if (!file.open() || file.write(data)!=data.size() || !file.flush()) { QApplication::beep(); return true; }
-            const auto path = file.fileName().toUtf8();
-            file.close();
-            if (sendInput(path)) file.setAutoRemove(false);
+            using codex_attachments::Result;
+            const auto result=attachmentStore_.append(data,format.section('/',1),
+                [this](const QByteArray &path){return sendInput(path);});
+            QString error;
+            switch(result){
+            case Result::TooLarge:
+                error=QStringLiteral("Image attachment exceeds the 32 MiB limit");break;
+            case Result::PaneLimit:
+                error=QStringLiteral("Image would exceed this pane's 64 MiB or 32-file limit. Existing draft paths are kept.");break;
+            case Result::ProcessLimit:
+                error=QStringLiteral("Image would exceed MyTerm's 256 MiB or 128-file limit. Close an unused pane to release its attachments.");break;
+            case Result::IoError:
+                error=QStringLiteral("Unable to save image attachment");break;
+            default:break;
+            }
+            if(!retired_&&!error.isEmpty()){
+                QApplication::beep();QToolTip::showText(mapToGlobal(QPoint(margin,margin)),error,this);
+            }
             return true;
         }
         paste(); return true;
@@ -2558,7 +2567,7 @@ private:
     std::function<void(const QRegion &)> damageCallback_;
     std::function<void()> previewChanged_,refreshCallback_;
     Session session_;
-    std::unique_ptr<QTemporaryDir> attachmentDir_;
+    codex_attachments::Store attachmentStore_;
     QSocketNotifier *notifier_ = nullptr;
     QPointer<QMenu> contextMenu_;
     std::function<void()> clipboardRetired_;

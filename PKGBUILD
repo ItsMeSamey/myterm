@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=45
+pkgrel=46
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
@@ -34,6 +34,7 @@ check() {
     tests/run_pane_lifetime.sh "$srcdir/target/release/libmyterm_core.a"
     tests/run_native_key.sh "$srcdir/target/release/libmyterm_core.a"
     tests/run_stack_geometry.sh
+    tests/run_codex_attachment_store.sh
     "$srcdir/build/myterm" --protocol-test
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_DROP_TEST=1 timeout 15s "$srcdir/build/myterm" --file-drop-test --size 900x400
     env -u DISPLAY -u WAYLAND_DISPLAY HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_TEST_BUS=1 dbus-run-session -- "$srcdir/build/myterm" --self-test-notifications
