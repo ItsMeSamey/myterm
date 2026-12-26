@@ -6,6 +6,7 @@
 #include "notification_router.hpp"
 #include "native_icon_theme.hpp"
 #include "overview_scroll_style.hpp"
+#include "file_drop.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -407,6 +408,7 @@ public:
         setAttribute(Qt::WA_OpaquePaintEvent);
         setAttribute(Qt::WA_InputMethodEnabled);
         setMouseTracking(true);
+        setAcceptDrops(true);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         fontSize_ = static_cast<int>(fontSize);
         updateMetrics();
@@ -1463,6 +1465,65 @@ public:
         fprintf(stderr,"MyTerm selection raster benchmark moves=%d full_p50=%.3fms full_p95=%.3fms partial_p50=%.3fms partial_p95=%.3fms\n",steps,quantile(full,.5),quantile(full,.95),quantile(partial,.5),quantile(partial,.95));
         return true;
     }
+    bool verifyFileDrop(){
+        using terminal_file_drop::payload;
+        QMimeData paths;
+        paths.setUrls({QUrl::fromLocalFile(QStringLiteral("/a b")),
+                       QUrl::fromLocalFile(QStringLiteral("/x'"))});
+        const auto actions=Qt::CopyAction|Qt::MoveAction;
+        const QPoint point(10,10);
+        const QByteArray expected="'/a b' '/x'\\'''";
+        QDropEvent proposed(point,actions,&paths,Qt::LeftButton,Qt::ShiftModifier);
+        if(payload(proposed,maxPasteBytes)!=expected||payload(proposed,expected.size()-1))return false;
+        QMimeData controls;controls.setUrls({QUrl::fromLocalFile(QStringLiteral("/bad\nname"))});
+        QMimeData remote;remote.setUrls({QUrl::fromLocalFile(QStringLiteral("/a")),
+                                        QUrl(QStringLiteral("https://example.invalid"))});
+        QDropEvent controlDrop(point,actions,&controls,Qt::LeftButton,Qt::NoModifier);
+        QDropEvent remoteDrop(point,actions,&remote,Qt::LeftButton,Qt::NoModifier);
+        if(payload(controlDrop,maxPasteBytes)||payload(remoteDrop,maxPasteBytes))return false;
+        QMimeData unicode;unicode.setUrls({QUrl::fromLocalFile(QStringLiteral("/é $()"))});
+        QDropEvent unicodeDrop(point,Qt::CopyAction,&unicode,Qt::LeftButton,Qt::NoModifier);
+        if(payload(unicodeDrop,maxPasteBytes)!=QStringLiteral("'/é $()'").toUtf8())return false;
+        QDragEnterEvent moveOnly(point,Qt::MoveAction,&paths,Qt::LeftButton,Qt::ShiftModifier);
+        QApplication::sendEvent(this,&moveOnly);
+        if(moveOnly.isAccepted())return false;
+        QDragEnterEvent bad(point,actions,&controls,Qt::LeftButton,Qt::ShiftModifier);
+        QApplication::sendEvent(this,&bad);
+        if(bad.isAccepted())return false;
+        // A disposable private shell reads raw PTY bytes, not a command
+        // execution. The timed extra-byte control also detects any Enter.
+        const QByteArray wire="\x1b[200~"+expected+"\x1b[201~";
+        const auto count=QByteArray::number(wire.size());
+        const auto command=QByteArray("stty -echo -icanon min 1 time 0; printf '\\033[?2004h%s%s\\n' DROP_ READY; h=$(dd bs=1 count=")+count+
+          " status=none | od -An -v -tx1 | tr -d ' \\n'); stty min 0 time 1; x=$(dd bs=1 count=1 status=none | od -An -v -tx1 | tr -d ' \\n'); stty sane; printf '\\033[?2004l\\n%s%s:%s:%s\\n' DROP_ RESULT \"$h\" \"$x\"\n";
+        if(!sendInput(command))return false;
+        auto wait=[&](const QString &marker){
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<2500){
+                QApplication::processEvents();refresh();
+                if(visibleText().contains(marker))return true;
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        if(!wait(QStringLiteral("DROP_READY")))return false;
+        QDragEnterEvent enter(point,actions,&paths,Qt::LeftButton,Qt::ShiftModifier);
+        QApplication::sendEvent(this,&enter);
+        if(!enter.isAccepted()||enter.dropAction()!=Qt::CopyAction)return false;
+        QDragMoveEvent move(point,actions,&paths,Qt::LeftButton,Qt::ShiftModifier);
+        QApplication::sendEvent(this,&move);
+        if(!move.isAccepted()||move.dropAction()!=Qt::CopyAction)return false;
+        QApplication::sendEvent(this,&proposed);
+        if(!proposed.isAccepted()||proposed.dropAction()!=Qt::CopyAction)return false;
+        if(!wait(QStringLiteral("DROP_RESULT:")+QString::fromLatin1(wire.toHex())+QStringLiteral(":")))return false;
+        // The exact receipt must end at the colon: no hidden Enter or
+        // other bytes emitted after the framed paste.
+        const auto result=visibleText().split('\n').filter(QStringLiteral("DROP_RESULT:"));
+        if(result.size()!=1||result.front().trimmed()!=QStringLiteral("DROP_RESULT:")+QString::fromLatin1(wire.toHex())+QStringLiteral(":"))return false;
+        fprintf(stderr,"MYTERM_FILE_PATH_DROP_PTY_PASS\n");
+        return true;
+    }
+
     bool pasteForCodex() {
         if (retired_ || !session_ || !myterm_foreground_codex(session_.get())) return false;
         const auto *mime = QApplication::clipboard()->mimeData();
@@ -1569,9 +1630,13 @@ public:
         if(text.size()>maxPasteBytes){QApplication::beep();return;}
         const auto utf8=text.toUtf8();
         if(utf8.isEmpty())return;
+        if(!submitPaste(utf8))QApplication::beep();
+    }
+    bool submitPaste(const QByteArray &utf8){
+        if(retired_||utf8.isEmpty())return false;
         const int rc=myterm_pane_paste(paneUi_.get(),session_.get(),reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()));
-        if(!rc)QApplication::beep();
-        else if(rc==2)refresh();
+        if(rc==2)refresh();
+        return rc!=0;
     }
 
     void changeFont(int steps) { if(fontCallback_)fontCallback_(steps);else setFontPoints(fontSize_ + steps); }
@@ -1588,6 +1653,29 @@ public:
     }
 
 protected:
+    void dragEnterEvent(QDragEnterEvent *event) override {
+        terminal_file_drop::finish(*event,ready()&&!exited()&&
+            terminal_file_drop::payload(*event,maxPasteBytes).has_value());
+    }
+    void dragMoveEvent(QDragMoveEvent *event) override {
+        // Enter has validated the URI list; do not quote it again on
+        // every pointer motion. Drop revalidates the current exact list.
+        terminal_file_drop::finish(*event,ready()&&!exited()&&
+            event->mimeData()&&event->mimeData()->hasUrls()&&
+            event->possibleActions().testFlag(Qt::CopyAction));
+    }
+    void dropEvent(QDropEvent *event) override {
+        if(!ready()||exited()){event->ignore();return;}
+        const auto data=terminal_file_drop::payload(*event,maxPasteBytes);
+        if(!data){event->ignore();return;}
+        syncPending();
+        // Bound to this pane's actual session, not the focused/global pane.
+        // The native paste ABI decides live bracketed-paste framing and
+        // atomically admits the input. Never append an Enter.
+        const bool accepted=ready()&&!exited()&&submitPaste(*data);
+        terminal_file_drop::finish(*event,accepted);
+        if(!accepted)QApplication::beep();
+    }
     void paintEvent(QPaintEvent *event) override {
         if(retired_||visualSuspended_)return;
         // An unrelated expose/cursor/selection damage can reach paint even
@@ -4484,9 +4572,10 @@ int main(int argc, char **argv) {
     QCommandLineOption notificationTest("self-test-notifications","Verify actual D-Bus delivery on an expressly private test bus");
     QCommandLineOption retireTest("retire-test","Verify nonblocking pane-group retirement and PTY reaping (private fixture)");
     QCommandLineOption closeTest("close-confirmation-test","Verify native close confirmations on owned synthetic PTYs (private fixture)");
+    QCommandLineOption dropTest("file-drop-test","Verify native local URI drop to own private synthetic PTY");
     QCommandLineOption protocolTest("protocol-test","Run deterministic VT and image protocol assertions without a display");
     QCommandLineOption emitTest("emit-test","Display a color/Unicode/Kitty PNG gallery in the current terminal");
-    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest, themeTest, retireTest, closeTest});
+    parser.addOptions({cwd, shell, history, selfTest, panes, focused, allPanes, size, fontSize, protocolTest, emitTest, notificationTest, selectionTest, damageTest, themeTest, retireTest, closeTest, dropTest});
     parser.process(app);
     bool ok = false;
     uint lines = parser.value(history).toUInt(&ok);
@@ -4514,7 +4603,9 @@ int main(int argc, char **argv) {
     const bool retireTesting=parser.isSet(retireTest);
     const bool closeTesting=parser.isSet(closeTest);
     if(closeTesting&&(qEnvironmentVariable("MYTERM_PRIVATE_CLOSE_TEST")!="1"||qEnvironmentVariable("HOME")!="/fixture/home"||QFileInfo::exists("/home/a")))return 2;
-    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting || themeTesting || retireTesting || closeTesting;
+    const bool dropTesting=parser.isSet(dropTest);
+    if(dropTesting&&(qEnvironmentVariable("MYTERM_PRIVATE_DROP_TEST")!="1"||!QGuiApplication::platformName().startsWith("offscreen")))return 2;
+    const bool testing = parser.isSet(selfTest) || notificationTesting || selectionTesting || damageTesting || themeTesting || retireTesting || closeTesting || dropTesting;
     // Declared before Window so Qt destroys all widgets/sessions first (also
     // on early return). Only process exit, not a pane close or event, waits
     // for the existing PTY workers to finish their bounded shutdown grace.
@@ -4536,6 +4627,10 @@ int main(int argc, char **argv) {
     if(parser.isSet(selfTest)&&qEnvironmentVariable("MYTERM_TEST_OVERVIEW_RETENTION_ONLY")=="1"){
         app.processEvents();
         return paneCount==1&&window.verifyFrozenOverview()?0:1;
+    }
+    if(dropTesting){
+        app.processEvents();
+        return paneCount==1&&window.activeView()->verifyFileDrop()?0:1;
     }
     if(retireTesting){
         return window.verifyNonblockingRetire()?0:1;
