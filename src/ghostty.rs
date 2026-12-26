@@ -327,13 +327,15 @@ unsafe extern "C" fn clipboard_write(
     })();
     if let Some(reply)=write.reply{unsafe{reply(request,&GhosttyClipboardWriteReply{size:size_of::<GhosttyClipboardWriteReply>(),result,remember:false})};}
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryState { Ready, Failed, AwaitingCapture }
 struct Render {
     state: GhosttyRenderState,
     rows: GhosttyRenderStateRowIterator,
     cells: GhosttyRenderStateRowCells,
     images: GhosttyRenderStateImageIterator,
     generation: u64,
-    boundary_failed: bool,
+    boundary_state: BoundaryState,
     placements: Vec<Placement>,
     placements_next: Vec<Placement>,
     placements_revision: u64,
@@ -349,7 +351,7 @@ impl Render {
             cells: ptr::null_mut(),
             images: ptr::null_mut(),
             generation: 0,
-            boundary_failed: false,
+            boundary_state: BoundaryState::Ready,
             placements: vec![],
             placements_next: vec![],
             placements_revision: 0,
@@ -575,9 +577,11 @@ impl Backend {
         // data. A later interested write may retry with a fresh state;
         // this is only an allocation-failure recovery, not a frame copy.
         let mut can_capture=interest&&self.render.is_some();
-        if can_capture && self.render.as_ref().is_some_and(|r|r.boundary_failed) {
+        if can_capture && self.render.as_ref().is_some_and(|r|r.boundary_state==BoundaryState::Failed) {
             if let Ok(mut fresh)=Render::new(){
-                fresh.boundary_failed=true;
+                // Retain this fresh, not-yet-admitted state until a real
+                // boundary or release; never recreate it per PTY chunk.
+                fresh.boundary_state=BoundaryState::AwaitingCapture;
                 self.render=Some(fresh);
             }else{can_capture=false;}
         }
@@ -592,9 +596,9 @@ impl Backend {
                 self.dirty();
                 let r=self.render.as_mut().unwrap();
                 r.generation=self.generation;
-                r.boundary_failed=false;
+                r.boundary_state=BoundaryState::Ready;
             }
-            BoundaryCapture::Failed=>self.render.as_mut().unwrap().boundary_failed=true,
+            BoundaryCapture::Failed=>self.render.as_mut().unwrap().boundary_state=BoundaryState::Failed,
             BoundaryCapture::None=>{}
         }
         // The terminal model may contain later, still-held bytes. A
@@ -741,11 +745,11 @@ impl Backend {
         // Any admitted visible or preview snapshot supersedes an old
         // deferred hide. This occurs with the terminal lock held.
         self.shared.cancel_render_release();
-        if self.render.as_ref().is_some_and(|r|r.boundary_failed){
+        if let Some(r)=self.render.as_ref().filter(|r|r.boundary_state!=BoundaryState::Ready){
             if mutex(&self.shared.hold).is_some(){
-                return Err(io::Error::other("synchronized render boundary capture failed"));
+                return Err(io::Error::other("synchronized render boundary capture is unavailable"));
             }
-            self.render=None;
+            if r.boundary_state==BoundaryState::Failed{self.render=None;}
         }
         if self.render.is_none() {
             self.render = Some(Render::new()?);
@@ -754,10 +758,11 @@ impl Backend {
         let mut updated = false;
         if r.generation != self.generation {
             if r.generation == 0 || mutex(&self.shared.hold).is_none() {
-                unsafe {
-                    checked(ghostty_render_state_update(r.state, self.term))?;
-                }
+                let result=unsafe { checked(ghostty_render_state_update(r.state, self.term)) };
+                if result.is_err(){r.boundary_state=BoundaryState::Failed;}
+                result?;
                 r.generation = self.generation;
+                r.boundary_state=BoundaryState::Ready;
                 updated = true;
             }
         }
@@ -1865,6 +1870,31 @@ mod tests {
         assert_eq!(cells[0].ch,u32::from(b'Y'));
         assert_eq!(m.generation,b.generation);
         assert!(WRITE_BOUNDARY.with(|slot|slot.get().is_none()));
+    }
+    #[test]
+    fn synchronized_failed_boundary_repair_waits_without_reallocating_or_reading() {
+        let mut b=backend();
+        let mut cells=vec![MytermCell::default();80*25];
+        b.write(b"A");
+        unsafe { b.snapshot(cells.as_mut_ptr(),cells.len(),ptr::null_mut()) };
+        assert!(!b.write(b"\x1b[?2026hB"));
+        // Inject only the failure receipt; use the real replacement and
+        // native update paths. No deliberately failed allocation in CI.
+        b.render.as_mut().unwrap().boundary_state=BoundaryState::Failed;
+        assert!(!b.write(b"C"));
+        let r=b.render.as_ref().unwrap();
+        assert_eq!(r.boundary_state,BoundaryState::AwaitingCapture);
+        let replacement=r.state;
+        assert!(b.update_render().is_err());
+        assert!(!b.write(b"D"));
+        assert_eq!(b.render.as_ref().unwrap().state,replacement);
+        assert_eq!(b.render.as_ref().unwrap().boundary_state,BoundaryState::AwaitingCapture);
+        assert!(b.update_render().is_err());
+        assert!(b.write(b"\x1b[?2026l"));
+        unsafe { b.snapshot(cells.as_mut_ptr(),cells.len(),ptr::null_mut()) };
+        assert_eq!((cells[0].ch,cells[3].ch),(u32::from(b'A'),u32::from(b'D')));
+        assert_eq!(b.render.as_ref().unwrap().state,replacement);
+        assert_eq!(b.render.as_ref().unwrap().boundary_state,BoundaryState::Ready);
     }
     #[test]
     fn real_color_scheme_version_title_and_reset_callbacks(){
