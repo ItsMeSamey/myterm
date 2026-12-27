@@ -180,3 +180,15 @@ the verified raw helper. The bounded helper materializes the required
 frontend and common closure, with exact 0644 file modes, in the digest-keyed
 private cache. Malformed inputs or a changed cache are rejected, not repaired;
 use a fresh private `SMALLTHINGZ_UI_CACHE` if an older cache is incompatible.
+
+The standalone pane-lifetime test independently pins the shared runtime-only
+fixture environment helper in `ui.test.lock`. For direct use of
+`tests/run_pane_lifetime.sh`, supply
+`smallthingz-native-test-env-<helper SHA-256>.py` beside that lock or set
+`SMALLTHINGZ_UI_TEST_HELPER` to its absolute path. This is the raw
+`scripts/native_test_env.py` from the pinned test revision, independently
+verified before in-memory execution. The runtime frontend lock and compiler
+environment are unchanged. Keep the fixture root short, private and ASCII
+(as required by the fixed D-Bus socket addresses); the helper sets the
+offscreen/private-session environment only after fixture compilation.
+The existing 20-second timeout remains.

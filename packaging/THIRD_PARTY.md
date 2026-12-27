@@ -34,4 +34,6 @@ The build-time staging bootstrap and independently pinned raw staging helper
 from SmallThingz/ui are Apache-2.0, not MIT; the source repository includes
 their exact notice in `scripts/LICENSE-ui-Apache-2.0.txt`. The helper is
 not shipped in the runtime package. It materializes only the exact declared
-frontend sources, common headers and notices.
+frontend sources, common headers and notices. The separately pinned native
+test environment helper from SmallThingz/ui also retains its Apache-2.0
+license and is used only for the standalone pane-lifetime fixture.

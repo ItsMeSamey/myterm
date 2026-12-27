@@ -25,11 +25,14 @@ pkgbase = itsmesamey.myterm
 	conflicts = myterm
 	noextract = smallthingz-ui-8e60b166126683569d5b94ef94e81e615114235e.tar.gz
 	noextract = smallthingz-stage-93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295.py
+	noextract = smallthingz-native-test-env-fd59f8dd41bef8663a5374bb7d9f16d8f3169a7678e420b4d28442bdc065e509.py
 	options = !debug
 	options = !lto
 	source = smallthingz-ui-8e60b166126683569d5b94ef94e81e615114235e.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/8e60b166126683569d5b94ef94e81e615114235e
 	source = smallthingz-stage-93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295.py::https://raw.githubusercontent.com/SmallThingz/ui/8e60b166126683569d5b94ef94e81e615114235e/scripts/stage_ui.py
+	source = smallthingz-native-test-env-fd59f8dd41bef8663a5374bb7d9f16d8f3169a7678e420b4d28442bdc065e509.py::https://raw.githubusercontent.com/SmallThingz/ui/ec5d50325444e23d9eb52d34c9ccfaafd7ac7aff/scripts/native_test_env.py
 	sha256sums = a06130e05cb32b465918b977f9aa69aecfc716cf31f54e8ad122a9a9939b62a3
 	sha256sums = 93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295
+	sha256sums = fd59f8dd41bef8663a5374bb7d9f16d8f3169a7678e420b4d28442bdc065e509
 
 pkgname = itsmesamey.myterm

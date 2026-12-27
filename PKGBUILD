@@ -30,12 +30,23 @@ _ui_helper_sha256="${BASH_REMATCH[1]}"
 _ui_selection_sha256="${BASH_REMATCH[1]}"
 printf '_ui_helper_sha256=%s\n_ui_selection_sha256=%s\n' "$_ui_helper_sha256" "$_ui_selection_sha256" | cmp -s - "$_stage_lock" || return 1
 unset _stage_lock _stage_lines _ui_selection_sha256
+_test_lock="${startdir:-$PWD}/ui.test.lock"
+[[ -f "$_test_lock" && ! -L "$_test_lock" && $(stat -c %s "$_test_lock") == 145 ]] || return 1
+mapfile -t _test_lines < "$_test_lock" || return 1
+[[ ${#_test_lines[@]} == 2 && ${_test_lines[0]} =~ ^_ui_test_commit=([a-f0-9]{40})$ ]] || return 1
+_ui_test_commit="${BASH_REMATCH[1]}"
+[[ ${_test_lines[1]} =~ ^_ui_test_helper_sha256=([a-f0-9]{64})$ ]] || return 1
+_ui_test_helper_sha256="${BASH_REMATCH[1]}"
+printf '_ui_test_commit=%s\n_ui_test_helper_sha256=%s\n' "$_ui_test_commit" "$_ui_test_helper_sha256" | cmp -s - "$_test_lock" || return 1
+unset _test_lock _test_lines
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 _ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
+_ui_test_helper="smallthingz-native-test-env-$_ui_test_helper_sha256.py"
 source=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit"
-        "$_ui_helper::https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py")
-sha256sums=("$_ui_sha256" "$_ui_helper_sha256")
-noextract=("$_ui_archive" "$_ui_helper")
+        "$_ui_helper::https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py"
+        "$_ui_test_helper::https://raw.githubusercontent.com/SmallThingz/ui/$_ui_test_commit/scripts/native_test_env.py")
+sha256sums=("$_ui_sha256" "$_ui_helper_sha256" "$_ui_test_helper_sha256")
+noextract=("$_ui_archive" "$_ui_helper" "$_ui_test_helper")
 
 stage_shared_ui() {
     python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" \
@@ -62,7 +73,8 @@ check() {
     run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
     mkdir -m700 "$run/home" "$run/runtime" "$run/config" "$run/cache" "$run/data"
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" SHELL=/bin/sh CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" GHOSTTY_VT_PREFIX="$(cat .tmp/ghostty-prefix-path)" CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen -- --test-threads=1
-    tests/run_pane_lifetime.sh "$srcdir/target/release/libmyterm_core.a" "$shared_ui"
+    TMPDIR="$startdir/.tmp" SMALLTHINGZ_UI_TEST_HELPER="$srcdir/$_ui_test_helper" python3 -I -B tests/native_test_env_loader.py
+    tests/run_pane_lifetime.sh "$srcdir/target/release/libmyterm_core.a" "$shared_ui" "$srcdir/$_ui_test_helper"
     "${CXX:-c++}" -std=c++17 -O2 -fPIC -no-pie -I"$frontend" tests/clipboard_lease.cpp $(pkg-config --cflags --libs Qt6Core) -o "$run/clipboard-lease"
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" timeout 15s "$run/clipboard-lease"
     tests/run_native_key.sh "$srcdir/target/release/libmyterm_core.a" "$shared_ui"
