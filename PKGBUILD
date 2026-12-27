@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=46
+pkgrel=47
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
@@ -11,8 +11,20 @@ license=('MIT AND Unicode-3.0 AND Zlib AND (Apache-2.0 OR BSD-3-Clause)')
 depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'ncurses' 'zstd' 'wayland' 'dbus')
 makedepends=('rust' 'gcc' 'make' 'pkgconf' 'curl' 'patch' 'tar' 'xz' 'python')
 options=('!debug' '!lto')
-source=()
-sha256sums=()
+# Read exact validated data lines; never source/evaluate ui.lock.
+_ui_lock="${startdir:-$PWD}/ui.lock"
+[[ -f "$_ui_lock" && ! -L "$_ui_lock" && $(stat -c %s "$_ui_lock") == 128 ]] || return 1
+mapfile -t _ui_lines < "$_ui_lock" || return 1
+[[ ${#_ui_lines[@]} == 2 && ${_ui_lines[0]} =~ ^_ui_commit=([a-f0-9]{40})$ ]] || return 1
+_ui_commit="${BASH_REMATCH[1]}"
+[[ ${_ui_lines[1]} =~ ^_ui_sha256=([a-f0-9]{64})$ ]] || return 1
+_ui_sha256="${BASH_REMATCH[1]}"
+printf '_ui_commit=%s\n_ui_sha256=%s\n' "$_ui_commit" "$_ui_sha256" | cmp -s - "$_ui_lock" || return 1
+unset _ui_lock _ui_lines
+_ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
+source=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit")
+sha256sums=("$_ui_sha256")
+noextract=("$_ui_archive")
 
 prepare() {
     cd "$startdir"
@@ -22,11 +34,12 @@ prepare() {
 
 build() {
     cd "$startdir"
-    CARGO_TARGET_DIR="$srcdir/target" MYTERM_BUILD_DIR="$srcdir/build" ./build.sh --frozen
+    SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache" CARGO_TARGET_DIR="$srcdir/target" MYTERM_BUILD_DIR="$srcdir/build" ./build.sh --frozen
 }
 
 check() {
     cd "$startdir"
+    python3 -I -B tests/stage_ui_selection.py
     local run
     run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
     mkdir -m700 "$run/home" "$run/runtime" "$run/config" "$run/cache" "$run/data"
@@ -37,6 +50,9 @@ check() {
     tests/run_native_key.sh "$srcdir/target/release/libmyterm_core.a"
     tests/run_stack_geometry.sh
     tests/run_codex_attachment_store.sh
+    "${CXX:-c++}" -std=c++17 -O2 tests/frame_retirement.cpp -o "$run/frame-retirement"
+    "$run/frame-retirement"
+    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_TEST_FRAME_RETIRE_ONLY=1 timeout 15s "$srcdir/build/myterm" --retire-test
     "$srcdir/build/myterm" --protocol-test
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_DROP_TEST=1 timeout 15s "$srcdir/build/myterm" --file-drop-test --size 900x400
     env -u DISPLAY -u WAYLAND_DISPLAY HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_TEST_BUS=1 dbus-run-session -- "$srcdir/build/myterm" --self-test-notifications
@@ -60,6 +76,10 @@ package() {
     install -Dm644 packaging/myterm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 packaging/THIRD_PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY.md"
+    local shared_ui
+    shared_ui=$(python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --cache "$srcdir/ui-cache") || return 1
+    install -Dm644 "$shared_ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/native-ui-MyTed-MIT"
+    install -Dm644 "$shared_ui/qt/licenses/MyVid-MIT.txt" "$pkgdir/usr/share/licenses/$pkgname/native-ui-MyVid-MIT"
     python3 scripts/collect-rust-notices.py "$pkgdir/usr/share/licenses/$pkgname/rust"
     local prefix ghost_source dep
     prefix=$(cat .tmp/ghostty-prefix-path)

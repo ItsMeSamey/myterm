@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myterm
 	pkgdesc = Compact native terminal emulator with a Rust core and Qt frontend
 	pkgver = 0.1.0
-	pkgrel = 46
+	pkgrel = 47
 	arch = x86_64
 	license = MIT AND Unicode-3.0 AND Zlib AND (Apache-2.0 OR BSD-3-Clause)
 	makedepends = rust
@@ -22,7 +22,10 @@ pkgbase = itsmesamey.myterm
 	depends = wayland
 	depends = dbus
 	conflicts = myterm
+	noextract = smallthingz-ui-8eefd4a89e055e16e6646cae03200dfa670c6939.tar.gz
 	options = !debug
 	options = !lto
+	source = smallthingz-ui-8eefd4a89e055e16e6646cae03200dfa670c6939.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/8eefd4a89e055e16e6646cae03200dfa670c6939
+	sha256sums = e0e540d170181d1c5c6ff95d6062c7463c29d5ddb6ae9e3b82cd3dc1d5ac37be
 
 pkgname = itsmesamey.myterm

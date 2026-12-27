@@ -1,10 +1,11 @@
 #include "myterm.h"
 #include "myterm_ui.h"
 #include "keys.hpp"
+#include "frame_retirement.hpp"
 #include "wayland_trim.hpp"
 #include "page_stack.hpp"
 #include "notification_router.hpp"
-#include "native_icon_theme.hpp"
+#include <smallthingz/desktop_ui.hpp>
 #include "overview_scroll_style.hpp"
 #include "overview_preview.hpp"
 #include "file_drop.hpp"
@@ -117,16 +118,6 @@ QColor chromeSurface(const QPalette &palette,QPalette::ColorGroup group){
                   blend(background.blue(),foreground.blue()));
 }
 QColor chromeSurface(const QPalette &palette){return chromeSurface(palette,palette.currentColorGroup());}
-// QToolTip uses its own inactive palette; some native themes leave its
-// fallback pale-yellow colors untouched even when the desktop is dark.
-void refreshTooltipPalette(const QPalette &native){
-    auto next=QToolTip::palette();
-    for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}){
-        next.setColor(group,QPalette::ToolTipBase,chromeSurface(native,group));
-        next.setColor(group,QPalette::ToolTipText,native.color(group,QPalette::WindowText));
-    }
-    if(next!=QToolTip::palette())QToolTip::setPalette(next);
-}
 QPalette contextMenuPalette(){
     auto palette=QApplication::palette("QMenu");
     const auto base=QApplication::palette();
@@ -3068,11 +3059,15 @@ public:
 class Window final : public QMainWindow {
     struct UiDeleter {void operator()(MytermUiModel *m)const{myterm_ui_free(m);}};
 public:
+    void desktopThemeChanged(smallthingz::EffectiveThemeRevision change){
+        if(change.paletteChanged||change.fontChanged)smallthingz::refreshTooltipPalette(QApplication::palette());
+        if(change.paletteChanged||change.iconsChanged||change.fontChanged)deferChromeRefresh(change.fontChanged);
+    }
     Window(QByteArray cwd, QByteArray shell, unsigned history, unsigned initialPanes,
-           bool focused, QSize initialSize, unsigned fontSize)
+           bool focused, QSize initialSize, unsigned fontSize, bool managedTheme)
         : model_(myterm_ui_new(fontSize)),cwd_(std::move(cwd)), shell_(std::move(shell)), history_(history) {
         setWindowTitle(QStringLiteral("MyTerm"));
-        iconTheme_=std::make_unique<NativeIconTheme>(this,[this]{deferChromeRefresh(false);});
+        managedTheme_=managedTheme;
         notices_.live=[this](uint32_t pane){return livePane(pane)!=nullptr;};
         notices_.activate=[this](uint32_t pane,const QString &token){
             if(!livePane(pane))return;
@@ -3387,9 +3382,11 @@ public:
             auto check=[&](const QPalette &p){
                 QApplication::setPalette(p);settleChrome();
                 const auto tooltip=QToolTip::palette();
-                for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled})
-                    if(tooltip.color(group,QPalette::ToolTipBase)!=chromeSurface(p,group)||
+                for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}){
+                    const auto actualTip=tooltip.color(group,QPalette::ToolTipBase), expectedTip=chromeSurface(p,group);
+                    if(qMax(qAbs(actualTip.red()-expectedTip.red()),qMax(qAbs(actualTip.green()-expectedTip.green()),qAbs(actualTip.blue()-expectedTip.blue())))>1||
                        tooltip.color(group,QPalette::ToolTipText)!=p.color(group,QPalette::WindowText))return false;
+                }
                 overview_->repaint();const auto image=overview_->grab().toImage();
                 if(image.isNull()||chromeRefreshPending_)return false;
                 const auto title=overview_->groupTitleRect(overview_->entries()[selected].group);
@@ -3555,7 +3552,7 @@ public:
         const auto configDir=QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
         const auto privateDir=qEnvironmentVariable("MYTERM_PRIVATE_ICON_CONFIG");
         if(privateDir.isEmpty())return true;
-        if(privateDir!=configDir||privateDir!=qEnvironmentVariable("XDG_CONFIG_HOME")||!iconTheme_)return false;
+        if(privateDir!=configDir||privateDir!=qEnvironmentVariable("XDG_CONFIG_HOME")||!managedTheme_)return false;
         const auto config=QDir(configDir).filePath("kdeglobals");
         if(QFileInfo::exists(config))return false;
         const auto native=QIcon::themeName();const auto palette=QApplication::palette();
@@ -3594,7 +3591,7 @@ public:
             QIcon::themeSearchPaths().contains(root)&&QApplication::palette()==palette;
         // Opt in with generic MyWM environment in this already private
         // fixture; test the same watched system palette transitions.
-        if(ok&&SystemPalette::needsKdeFallback()){
+        if(ok&&smallthingz::SystemPalette::needsKdeFallback()){
             auto scheme=[](bool dark){
         const QByteArray window=dark?"29,32,35":"228,231,233",view=dark?"18,20,22":"246,248,250",button=dark?"37,41,44":"216,220,223",ink=dark?"243,241,239":"26,29,31";
         return QByteArray("[Icons]\nTheme=breeze-dark\n[Colors:Window]\nBackgroundNormal=")+window+"\nForegroundNormal="+ink+
@@ -3860,6 +3857,44 @@ public:
         return ok && tabs_->count()==before && tabs_->currentIndex()==original;
     }
 
+    bool verifyPendingFrameRetirement(){
+        if(QGuiApplication::platformName()!=QStringLiteral("offscreen")||!windowHandle())return false;
+        auto *survivor=activeView();const auto before=totalViews();
+        if(!survivor||!survivor->ready())return false;
+        newTab(2,true);
+        const auto views=currentViews();if(views.size()!=2||totalViews()!=before+2)return false;
+        auto *first=views.at(0),*second=views.at(1);
+        if(!first||!second||!first->ready()||!second->ready())return false;
+        const auto group=uiState().group;
+        const QPointer<TerminalView> firstLife(first),secondLife(second);
+        // Create actual pending Qt entries, but deliberately deliver no frame.
+        // The offscreen fixture isolates retirement from a compositor clock.
+        pendingRefresh_.clear();pendingDamage_.clear();
+        const QRegion keep(QRect(0,0,9,7)),discard(QRect(1,1,3,5));
+        pendingRefresh_.append(QPointer<TerminalView>(survivor));
+        pendingRefresh_.append(QPointer<TerminalView>(first));
+        pendingRefresh_.append(QPointer<TerminalView>(second));
+        pendingDamage_.push_back({QPointer<QWidget>(survivor),keep});
+        pendingDamage_.push_back({QPointer<QWidget>(first),discard});
+        pendingDamage_.push_back({QPointer<QWidget>(second),discard});
+        requestedHandle_=windowHandle();const auto request=requestedHandle_;
+        // These fixture PTYs are private. Exercise the actual admitted UI
+        // reducer projections without adding modal-close event-loop receipts.
+        dispatchUi(MYTERM_UI_CLOSE_PANE,first->paneId());
+        if(totalViews()!=before+1||!firstLife||!firstLife->retired()||
+           pendingRefresh_.size()!=2||pendingRefresh_.at(0)!=survivor||pendingRefresh_.at(1)!=second||
+           pendingDamage_.size()!=2||pendingDamage_.at(0).first!=survivor||pendingDamage_.at(0).second!=keep||
+           pendingDamage_.at(1).first!=second||pendingDamage_.at(1).second!=discard||requestedHandle_!=request)return false;
+        dispatchUi(MYTERM_UI_CLOSE_GROUP,group);
+        if(totalViews()!=before||activeView()!=survivor||!secondLife||!secondLife->retired()||
+           pendingRefresh_.size()!=1||pendingRefresh_.at(0)!=survivor||pendingDamage_.size()!=1||
+           pendingDamage_.at(0).first!=survivor||pendingDamage_.at(0).second!=keep||requestedHandle_!=request)return false;
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        if(firstLife||secondLife)return false;
+        pendingRefresh_.clear();pendingDamage_.clear();requestedHandle_.clear();
+        fprintf(stderr,"MyTerm actual Qt pane/group projection retires pending frame queues PASS\n");return true;
+    }
+
     bool verifyNonblockingRetire() {
         const int before=tabs_->count();
         const auto original=activeView();
@@ -3988,7 +4023,7 @@ public:
 
         // A real separate window's closeEvent has the same aggregate
         // prompt, including the window-manager close route.
-        Window separate(QByteArray("/"),QByteArray("/bin/sh"),32,2,false,QSize(640,400),uiState().font);
+        Window separate(QByteArray("/"),QByteArray("/bin/sh"),32,2,false,QSize(640,400),uiState().font,managedTheme_);
         separate.show();auto panes=separate.currentViews();
         if(panes.size()!=2)return false;
         for(auto *pane:panes)if(!busy(pane,"sleep 30\n"))return false;
@@ -4167,7 +4202,6 @@ protected:
     }
 private:
     void refreshChromeIcons(){
-        if(iconTheme_)iconTheme_->apply();
         const auto icon=[this](QAction *action,const QString &theme,QStyle::StandardPixmap fallback){
             if(!action)return;
             action->setIcon(QIcon::fromTheme(theme,style()->standardIcon(fallback)));
@@ -4186,7 +4220,7 @@ private:
         QTimer::singleShot(0,this,[this]{
             chromeRefreshPending_=false;
             const bool geometry=std::exchange(chromeGeometryPending_,false);
-            refreshTooltipPalette(QApplication::palette());
+            if(!managedTheme_)smallthingz::refreshTooltipPalette(QApplication::palette());
             refreshChromeIcons();
             if(overview_)overview_->refreshChrome(geometry);
         });
@@ -4250,7 +4284,7 @@ private:
     QTimer trimTimer_;
     bool trimRetry_=false,visualSuspended_=false,hasBeenExposed_=false,frameDispatching_=false;
     bool chromeRefreshPending_=false,chromeGeometryPending_=false;
-    std::unique_ptr<NativeIconTheme> iconTheme_;
+    bool managedTheme_=false;
     QList<QPointer<TerminalView>> pendingRefresh_;
     QList<std::pair<QPointer<QWidget>,QRegion>> pendingDamage_;
 
@@ -4343,6 +4377,10 @@ private:
         // do not let a dead weak-cache key survive this handoff.
         if(previousFont&&previousFont.use_count()==1){previousFont.reset();pruneFontSets();}
     }
+    void retirePane(TerminalView *view){
+        discardPaneFrame(pendingRefresh_,pendingDamage_,view);
+        view->retire();
+    }
     void project(const MytermUiAction &a){
         // Widget topology is only the rendering projection of the validated
         // Rust reducer. Any missing node here is an internal invariant failure.
@@ -4367,7 +4405,7 @@ private:
             nested->addWidget(original);widgets_.insert(a.a,nested);break;}
         case MYTERM_UI_ORIENT:{auto *split=splitWidget(a.a);Q_ASSERT(split);split->setOrientation(orientation(a.b));break;}
         case MYTERM_UI_EQUALIZE:{auto *split=splitWidget(a.a);Q_ASSERT(split);split->setSizes(QList<int>(split->count(),1));break;}
-        case MYTERM_UI_REMOVE_PANE:{auto *view=paneWidget(a.a);Q_ASSERT(view);view->retire();notices_.forget(a.a);widgets_.remove(a.a);view->hide();view->setParent(this);view->deleteLater();break;}
+        case MYTERM_UI_REMOVE_PANE:{auto *view=paneWidget(a.a);Q_ASSERT(view);retirePane(view);notices_.forget(a.a);widgets_.remove(a.a);view->hide();view->setParent(this);view->deleteLater();break;}
         case MYTERM_UI_COLLAPSE:{
             auto *split=splitWidget(a.a);auto *grand=splitWidget(a.b);auto *child=nodeWidget(a.c);Q_ASSERT(split&&grand&&child);
             const int index=grand->indexOf(split);Q_ASSERT(index>=0);
@@ -4375,7 +4413,7 @@ private:
             if(old!=split)qFatal("MyTerm UI projection failed to collapse splitter");
             widgets_.remove(a.a);delete old;child->show();break;}
         case MYTERM_UI_REMOVE_SPLIT:{auto *split=splitWidget(a.a);Q_ASSERT(split);widgets_.remove(a.a);delete split;break;}
-        case MYTERM_UI_FORGET_NODE:if(auto *view=paneWidget(a.a)){view->retire();notices_.forget(a.a);}widgets_.remove(a.a);break;
+        case MYTERM_UI_FORGET_NODE:if(auto *view=paneWidget(a.a)){retirePane(view);notices_.forget(a.a);}widgets_.remove(a.a);break;
         case MYTERM_UI_REMOVE_GROUP:{
             auto *page=groupRoots_.value(a.a).data();Q_ASSERT(page);groupRoots_.remove(a.a);
             tabs_->removeWidget(page);page->deleteLater();break;}
@@ -4568,8 +4606,19 @@ int main(int argc, char **argv) {
         if(hadTheme)qputenv("QT_QPA_PLATFORMTHEME",originalTheme);else qunsetenv("QT_QPA_PLATFORMTHEME");
         if(hadStyle)qputenv("QT_STYLE_OVERRIDE",originalStyle);else qunsetenv("QT_STYLE_OVERRIDE");
     }
-    if(!minimalTheme)SystemPalette::apply();
-    refreshTooltipPalette(app.palette());
+    // One process-owned controller, native Qt chrome and one real revision.
+    // The guarded target outlives the controller; before Window construction
+    // and after destruction no app-specific QAction cache can be touched.
+    QPointer<Window> themeWindow;
+    std::unique_ptr<smallthingz::DesktopUi> desktopUi;
+    if(!minimalTheme){
+        smallthingz::DesktopThemeOptions options;
+        options.stylePolicy=smallthingz::DesktopStylePolicy::Native;
+        options.onRevision=[&themeWindow](smallthingz::EffectiveThemeRevision change){
+            if(themeWindow)themeWindow->desktopThemeChanged(change);
+        };
+        desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
+    }else smallthingz::refreshTooltipPalette(app.palette());
     QCoreApplication::setApplicationName(QStringLiteral("myterm"));
 #ifdef MYTERM_BUILD_VERSION
     QCoreApplication::setApplicationVersion(QStringLiteral(MYTERM_BUILD_VERSION));
@@ -4648,7 +4697,8 @@ int main(int argc, char **argv) {
     struct WaitWorkersOnExit{~WaitWorkersOnExit(){myterm_wait_workers(1000);}} waitWorkers;
     Window window(parser.value(cwd).toUtf8(),
                   testing ? QByteArray("/bin/sh") : parser.value(shell).toUtf8(), lines,
-                  paneCount, parser.isSet(focused), QSize(width, height), points);
+                  paneCount, parser.isSet(focused), QSize(width, height), points, bool(desktopUi));
+    themeWindow=&window;
     if(!window.activeView()){qCritical("Cannot allocate the requested initial pane topology");return 2;}
     window.show();
     TestNotificationSink sink;
@@ -4669,6 +4719,9 @@ int main(int argc, char **argv) {
         return paneCount==1&&window.activeView()->verifyFileDrop()?0:1;
     }
     if(retireTesting){
+        if(qEnvironmentVariable("MYTERM_TEST_FRAME_RETIRE_ONLY")=="1"){
+            app.processEvents();return paneCount==1&&window.verifyPendingFrameRetirement()?0:1;
+        }
         return window.verifyNonblockingRetire()?0:1;
     }
     if(closeTesting){

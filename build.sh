@@ -7,6 +7,10 @@ case "$target" in /*) ;; *) target="$root/$target";; esac
 case "$out" in /*) ;; *) out="$root/$out";; esac
 mkdir -p "$target" "$out"
 cd "$root"
+# The stager validates the exact lock/archive and reuses only the selected
+# shared header cache. Direct builds must supply the pinned public archive;
+# makepkg supplies it through its ordinary source verification.
+shared_ui=$(python3 -I -B "$root/scripts/stage_ui.py" --cache "${SMALLTHINGZ_UI_CACHE:-$root/.tmp/ui-cache}")
 if [ -n "${GHOSTTY_VT_PREFIX:-}" ]; then
     prefix="$GHOSTTY_VT_PREFIX"
 else
@@ -17,7 +21,7 @@ fi
 printf '%s\n' "$prefix" > "$root/.tmp/ghostty-prefix-path"
 GHOSTTY_VT_PREFIX="$prefix" CARGO_TARGET_DIR="$target" cargo build --release --locked "$@"
 cd "$out"
-qmake6 "$root/myterm.pro" "MYTERM_RUST_LIB=$target/release/libmyterm_core.a"
+qmake6 "$root/myterm.pro" "MYTERM_RUST_LIB=$target/release/libmyterm_core.a" "SMALLTHINGZ_UI=$shared_ui"
 make -j"${MYTERM_JOBS:-2}"
 # Build the exact Qt private-ABI helper only where that version is available.
 # It is optional and dynamically loaded by the main application.
