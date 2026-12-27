@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Select exact MyTerm shared UI headers using pinned common archive validation."""
+"""Select the exact authoritative MyTerm frontend and common UI closure."""
 import argparse
 import hashlib
 import importlib.util
@@ -12,10 +12,16 @@ import tarfile
 ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / 'scripts/stage_ui_core.py'
 CORE_SHA = '86b95355aca3259a41a9949840f0df9a19d12f91b57f20c7ab43e54b5a1028d6'
-NAMES = frozenset(Path('qt/include/smallthingz') / name for name in (
+COMMON = frozenset(Path('qt/include/smallthingz') / name for name in (
     'desktop_ui.hpp', 'desktop_theme.hpp', 'icon_theme.hpp', 'scroll_style.hpp',
     'sharp_style.hpp', 'surface_color.hpp', 'surface_palette.hpp', 'system_palette.hpp',
     'thin_scroll_style.hpp', 'tooltip.hpp', 'widgets.hpp', 'LICENSE-myted')) | {Path('qt/licenses/MyVid-MIT.txt')}
+APP = frozenset(Path('native/applications/myterm') / name for name in (
+    'LICENSE', 'myterm.pri', 'myterm.svg', 'main.cpp', 'clipboard_pane_lease.hpp',
+    'codex_attachment_store.hpp', 'file_drop.hpp', 'frame_retirement.hpp', 'keys.hpp',
+    'notification_router.hpp', 'overview_preview.hpp', 'overview_scroll_style.hpp',
+    'page_stack.hpp', 'wayland_trim.cpp', 'wayland_trim.hpp', 'wayland_trim.pro'))
+NAMES = COMMON | APP
 
 def load_core():
     if CORE.is_symlink() or hashlib.sha256(CORE.read_bytes()).hexdigest() != CORE_SHA:
@@ -36,24 +42,24 @@ def stage(lock, archive, cache, selection):
     with archive.open('rb') as stream:
         data = core.bounded(stream, 32 * core.MIB)
     core.require(hashlib.sha256(data).hexdigest() == digest, 'UI SHA-256 mismatch')
-    core.require(selection.is_file() and not selection.is_symlink(), 'expected regular UI header selection')
+    core.require(selection.is_file() and not selection.is_symlink(), 'expected regular UI source selection')
     with selection.open('rb') as stream:
         selection_bytes = core.bounded(stream, 8192)
     selected = {}
     for row in selection_bytes.decode('ascii').splitlines():
         digest_line, name = row.split('  ', 1)
         path = Path(name)
-        core.require(path in NAMES and name == str(path) and path not in selected and re.fullmatch(r'[a-f0-9]{64}', digest_line), 'invalid UI header selection')
+        core.require(path in NAMES and name == str(path) and path not in selected and re.fullmatch(r'[a-f0-9]{64}', digest_line), 'invalid UI source selection')
         selected[path] = digest_line
-    core.require(set(selected) == NAMES, 'incomplete UI header selection')
+    core.require(set(selected) == NAMES, 'incomplete UI source selection')
     # Reuse exactly the shared archive parser/path and expansion bounds, but
-    # materialize only the selected header closure rather than unrelated apps.
+    # materialize only this app frontend and its common closure, not unrelated apps.
     all_files = core.snapshot(data, commit)
-    core.require(NAMES <= all_files.keys(), 'missing selected UI header')
+    core.require(NAMES <= all_files.keys(), 'missing selected UI source')
     files = {name: all_files[name] for name in sorted(NAMES)}
-    core.require(all(hashlib.sha256(content).hexdigest() == selected[name] for name, content in files.items()), 'selected UI header hash mismatch')
+    core.require(all(hashlib.sha256(content).hexdigest() == selected[name] for name, content in files.items()), 'selected UI source hash mismatch')
     del all_files, data
-    identity = hashlib.sha256(b'myterm-ui-headers-v1\0' + digest.encode() + b'\0' + selection_bytes).hexdigest()
+    identity = hashlib.sha256(b'myterm-ui-sources-v2\0' + digest.encode() + b'\0' + selection_bytes).hexdigest()
     cache = cache.absolute()
     for directory in [*reversed(cache.parents), cache]:
         core.require(directory.name != '..' and not directory.is_symlink(), 'unsafe UI cache path')

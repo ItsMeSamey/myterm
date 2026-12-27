@@ -5,13 +5,13 @@
 set -eu
 lib=$(realpath "${1:?provide production libmyterm_core.a}")
 cd "$(dirname "$0")/.."
+shared_ui=${2:-$(python3 -I -B scripts/stage_ui.py --cache "${SMALLTHINGZ_UI_CACHE:-$PWD/.tmp/ui-cache}")}
+frontend="$shared_ui/native/applications/myterm"
 mkdir -p .tmp
 tmp=$(mktemp -d "$PWD/.tmp/pane-lifetime.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-moc=$(pkg-config --variable=libexecdir Qt6Core)/moc
-"$moc" ui/notification_router.hpp -o "$tmp/moc-notification.cpp"
-${CXX:-c++} -std=c++17 -O0 -fPIC -no-pie -Iinclude tests/pane_lifetime.cpp "$tmp/moc-notification.cpp" "$lib" \
- $(pkg-config --cflags --libs Qt6Widgets Qt6DBus) -ldl -lpthread -lm -lzstd -o "$tmp/pane-lifetime"
+${CXX:-c++} -std=c++17 -O0 -fPIC -no-pie -Iinclude -I"$frontend" -I"$shared_ui/qt/include" tests/pane_lifetime.cpp "$lib" \
+ $(pkg-config --cflags --libs Qt6Widgets Qt6DBus libsystemd) -ldl -lpthread -lm -lzstd -o "$tmp/pane-lifetime"
 mkdir -m700 "$tmp/runtime"
 mkdir -p "$tmp/home" "$tmp/config" "$tmp/cache" "$tmp/data"
 unset DISPLAY WAYLAND_DISPLAY

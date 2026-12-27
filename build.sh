@@ -8,7 +8,7 @@ case "$out" in /*) ;; *) out="$root/$out";; esac
 mkdir -p "$target" "$out"
 cd "$root"
 # The stager validates the exact lock/archive and reuses only the selected
-# shared header cache. Direct builds must supply the pinned public archive;
+# shared source cache. Direct builds must supply the pinned public archive;
 # makepkg supplies it through its ordinary source verification.
 shared_ui=$(python3 -I -B "$root/scripts/stage_ui.py" --cache "${SMALLTHINGZ_UI_CACHE:-$root/.tmp/ui-cache}")
 if [ -n "${GHOSTTY_VT_PREFIX:-}" ]; then
@@ -28,7 +28,7 @@ make -j"${MYTERM_JOBS:-2}"
 if [ "$(qmake6 -query QT_VERSION)" = 6.12.1 ] &&
    [ -f "$(qmake6 -query QT_INSTALL_HEADERS)/QtWaylandClient/6.12.1/QtWaylandClient/private/qwaylandshmbackingstore_p.h" ]; then
     mkdir -p "$out/shm-trim"
-    (cd "$out/shm-trim" && qmake6 "$root/ui/wayland_trim.pro" && make -j"${MYTERM_JOBS:-2}")
+    (cd "$out/shm-trim" && qmake6 "$shared_ui/native/applications/myterm/wayland_trim.pro" && make -j"${MYTERM_JOBS:-2}")
 else
     rm -f "$out/libmyterm-wayland-trim.so"
 fi

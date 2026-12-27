@@ -1,7 +1,7 @@
 // Differential oracle: compare the actual native Rust ABI against the frozen
 // v18 Qt implementation across physical/scancode, Unicode and modifier paths.
 // No PTY or compositor is needed; Wayland/XCB scan facts are explicit.
-#include "../ui/keys.hpp"
+#include "keys.hpp"
 #include "native_key_reference.hpp"
 #include <array>
 #include <cstdlib>

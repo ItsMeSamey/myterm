@@ -1,4 +1,4 @@
-#include "../ui/overview_preview.hpp"
+#include "overview_preview.hpp"
 #include <cassert>
 #include <memory>
 #include <unordered_map>

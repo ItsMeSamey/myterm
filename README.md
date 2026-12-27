@@ -163,13 +163,13 @@ MyTerm's original project code is released under the [MIT license](LICENSE).
 Bundled and linked third-party components retain their own licenses; see
 [third-party notices](packaging/THIRD_PARTY.md).
 
-### Shared desktop theme headers
+### Shared desktop frontend
 
 The exact SmallThingz/ui revision and archive digest live in `ui.lock`;
-`ui.headers.sha256` names only the required shared headers and MIT notices.
+`ui.headers.sha256` names the exact authoritative MyTerm Qt frontend, icon, required common headers and MIT notices. The frontend is maintained in `SmallThingz/ui/native/applications/myterm`; this repository retains the Rust core and its C ABI.
 A normal package build obtains the pinned archive through makepkg. For
 a direct local build, put that archive beside `ui.lock` or set
 `SMALLTHINGZ_UI_ARCHIVE=/absolute/path/to/the-pinned-archive.tar.gz` before
 `./build.sh`; no UI archive is downloaded by the build itself. The bounded
 selector verifies the exact archive and only materializes the required
-header closure into the digest-keyed private cache.
+frontend and common closure into the digest-keyed private cache.

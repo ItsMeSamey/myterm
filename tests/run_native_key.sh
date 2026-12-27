@@ -4,10 +4,12 @@
 set -eu
 lib=$(realpath "${1:?provide production libmyterm_core.a}")
 cd "$(dirname "$0")/.."
+shared_ui=${2:-$(python3 -I -B scripts/stage_ui.py --cache "${SMALLTHINGZ_UI_CACHE:-$PWD/.tmp/ui-cache}")}
+frontend="$shared_ui/native/applications/myterm"
 mkdir -p .tmp
 tmp=$(mktemp -d "$PWD/.tmp/native-key.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-${CXX:-c++} -std=c++17 -O2 -fPIC -no-pie -Iinclude tests/native_key.cpp "$lib" \
+${CXX:-c++} -std=c++17 -O2 -fPIC -no-pie -Iinclude -I"$frontend" tests/native_key.cpp "$lib" \
  $(pkg-config --cflags --libs Qt6Gui) -ldl -lpthread -lm -lzstd -o "$tmp/native-key"
 mkdir -m700 "$tmp/runtime"
 unset DISPLAY WAYLAND_DISPLAY

@@ -956,6 +956,16 @@ pub unsafe extern "C" fn myterm_clipboard_shell(s: *const MytermSession) -> u32 
     s.shell_pid
 }
 
+/// Cheap readiness admission only: do not block the GUI on a PTY worker.
+/// Zero is unknown, never evidence that an existing preview is current.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_preview_generation(session:*const MytermSession)->u64{
+    let Some(s)=(unsafe{session.as_ref()})else{return 0;};
+    match s.terminal.try_lock(){
+        Ok(backend)=>backend.selection_generation(),
+        Err(_)=>0,
+    }
+}
 /// PTY worker has completed its active loop and published the final exit.
 /// Unlike clipboard authority, this does not depend on tty verification or
 /// a stop request. Retained-history maintenance can still be in progress.
@@ -1602,6 +1612,54 @@ mod command_queue_tests {
     }
 
     #[test]
+    fn preview_generation_distinguishes_catchup_readiness_and_actual_output(){
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let session=MytermSession{
+            terminal:Arc::new(Mutex::new(ghostty::Backend::new(size,100,shared.clone()).unwrap())),
+            shared:shared.clone(),worker:None,shell_pid:123,
+            clipboard_pty_verified:false,close_identity:None,
+        };
+        let ptr=&session as *const MytermSession;
+        let generation=||unsafe{myterm_preview_generation(ptr)};
+        let ready=||{
+            let mut fd=libc::pollfd{fd:shared.ready.fd(),events:libc::POLLIN,revents:0};
+            assert!(unsafe{libc::poll(&mut fd,1,0)}>=0);
+            fd.revents&libc::POLLIN!=0
+        };
+        let first=generation();assert_ne!(first,0);
+        assert_eq!(unsafe{myterm_preview_generation(std::ptr::null())},0);
+        shared.ready.drain();
+        shared.set_render_interest(false);
+        shared.set_render_interest(true);
+        assert!(ready());shared.ready.drain();
+        // A catch-up edge after an already-current paint is not content.
+        assert_eq!(generation(),first);
+        // Real worker lock contention must fail open immediately.
+        let held=mutex(&session.terminal);
+        assert_eq!(generation(),0);
+        drop(held);
+        assert_eq!(generation(),first);
+        // Drain/check before a later write; its own readiness cannot be lost.
+        shared.ready.drain();
+        assert_eq!(generation(),first);
+        assert!(mutex(&session.terminal).write(b"new text"));
+        shared.signal_render();assert!(ready());
+        let changed=generation();assert_ne!(changed,first);
+        let mut cells=vec![MytermCell::default();32];
+        let mut meta=MytermSnapshot::default();
+        assert_eq!(unsafe{mutex(&session.terminal).snapshot(cells.as_mut_ptr(),cells.len(),&mut meta)},cells.len());
+        assert_eq!(meta.generation,changed);
+        assert_eq!(generation(),changed);
+        mutex(&session.terminal).resize(Size::new(9,4).unwrap()).unwrap();
+        let resized=generation();assert_ne!(resized,changed);
+        // The exit edge is separately tracked, not a fake terminal generation.
+        shared.ready.drain();publish_exit(&shared,None);assert!(ready());
+        assert_eq!(generation(),resized);
+        assert!(unsafe{myterm_worker_exited(ptr)});
+    }
+
+    #[test]
     fn visible_snapshot_busy_preserves_outputs_and_unlock_readmits_exact_frame() {
         let size=Size::new(8,4).unwrap();
         let shared=Arc::new(Shared::new(size).unwrap());
@@ -1847,8 +1905,10 @@ mod exited_history_tests {
         shared.signal_render();assert!(ready());shared.ready.drain();
         let mut cells=vec![MytermCell::default();80*24];let mut meta=MytermSnapshot::default();
         assert_eq!(unsafe {term.snapshot(cells.as_mut_ptr(),cells.len(),&mut meta)},cells.len());
-        let text: String=cells.iter().filter_map(|cell| char::from_u32(cell.ch)).collect();
-        assert!(text.contains("parked output"));
+        // The render-cell ABI represents an ordinary ASCII space as ch=0.
+        // Check the complete actual first-row output, not a string with a NUL.
+        assert_eq!(cells[..13].iter().map(|cell| cell.ch).collect::<Vec<_>>(),
+            b"parked\0output".iter().copied().map(u32::from).collect::<Vec<_>>());
         shared.set_render_interest(false);publish_exit(&shared,None);assert!(ready());
     }
 

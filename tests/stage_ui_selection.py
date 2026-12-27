@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Private fixture: exact headers only, unchanged cache, reject bad input."""
+"""Private fixture: exact app frontend and common closure only, unchanged cache, reject bad input."""
 import hashlib
 import importlib.util
 import io
@@ -57,4 +57,4 @@ with tempfile.TemporaryDirectory(prefix='myterm-ui-selection-') as tmp:
     write_lock()
     fail(run)
     assert stat() == before
-print('PASS exact shared header selection, stable cache and corrupt input rejection')
+print('PASS exact shared frontend source selection, stable cache and corrupt input rejection')

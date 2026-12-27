@@ -24,9 +24,11 @@ original Hoehrmann decoder and Unicode notices from uucode commit
 Ghostty's `build.zig.zon`). Both are installed with the package.
 Upstream sources retain their original copyrights and permissions.
 
-Desktop appearance follows the pinned SmallThingz/ui Qt header selection.
+The authoritative MyTerm Qt frontend and icon, including its native renderer
+and optional private Wayland helper, are maintained under the pinned
+SmallThingz/ui native/applications/myterm module under MyTerm's original
+MIT license. Desktop appearance follows its pinned shared Qt headers.
 The shared header provenance notices (MyTed and MyVid MIT) are included in
-the package. The terminal renderer, Ghostty VT integration, pane/session
-logic and private Wayland helper remain MyTerm-owned. The archive staging
+the package. The Ghostty VT integration and Rust pane/session core remain in MyTerm. The archive staging
 bootstrap is byte-identical to the pinned shared MIT `scripts/stage_ui.py`;
-the thin selector materializes only the exact declared headers/notices.
+the thin selector materializes only the exact declared frontend sources, common headers and notices.

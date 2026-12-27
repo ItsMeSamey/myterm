@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=48
+pkgrel=49
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
@@ -40,22 +40,24 @@ build() {
 check() {
     cd "$startdir"
     python3 -I -B tests/stage_ui_selection.py
-    local run
+    local shared_ui frontend run
+    shared_ui=$(python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --cache "$srcdir/ui-cache") || return 1
+    frontend="$shared_ui/native/applications/myterm"
     run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
     mkdir -m700 "$run/home" "$run/runtime" "$run/config" "$run/cache" "$run/data"
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" SHELL=/bin/sh CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" GHOSTTY_VT_PREFIX="$(cat .tmp/ghostty-prefix-path)" CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen -- --test-threads=1
-    tests/run_pane_lifetime.sh "$srcdir/target/release/libmyterm_core.a"
-    "${CXX:-c++}" -std=c++17 -O2 -fPIC -no-pie -Iui tests/clipboard_lease.cpp $(pkg-config --cflags --libs Qt6Core) -o "$run/clipboard-lease"
+    tests/run_pane_lifetime.sh "$srcdir/target/release/libmyterm_core.a" "$shared_ui"
+    "${CXX:-c++}" -std=c++17 -O2 -fPIC -no-pie -I"$frontend" tests/clipboard_lease.cpp $(pkg-config --cflags --libs Qt6Core) -o "$run/clipboard-lease"
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" timeout 15s "$run/clipboard-lease"
-    tests/run_native_key.sh "$srcdir/target/release/libmyterm_core.a"
-    tests/run_stack_geometry.sh
-    tests/run_codex_attachment_store.sh
-    "${CXX:-c++}" -std=c++17 -O2 tests/frame_retirement.cpp -o "$run/frame-retirement"
+    tests/run_native_key.sh "$srcdir/target/release/libmyterm_core.a" "$shared_ui"
+    tests/run_stack_geometry.sh "$shared_ui"
+    tests/run_codex_attachment_store.sh "$shared_ui"
+    "${CXX:-c++}" -std=c++17 -O2 -I"$frontend" tests/frame_retirement.cpp -o "$run/frame-retirement"
     "$run/frame-retirement"
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_TEST_FRAME_RETIRE_ONLY=1 timeout 15s "$srcdir/build/myterm" --retire-test
     "$srcdir/build/myterm" --protocol-test
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_DROP_TEST=1 timeout 15s "$srcdir/build/myterm" --file-drop-test --size 900x400
-    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_TEST_BUS=1 dbus-run-session -- "$srcdir/build/myterm" --self-test-notifications
+    TMPDIR="$run" python3 -I -B tests/notification_receipt.py "$srcdir/build/myterm"
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh "$srcdir/build/myterm" --damage-test
     # Explicit system-style override must be honored, then live palette and
     # style transitions must repaint chrome without touching terminal ANSI.
@@ -73,11 +75,11 @@ package() {
         install -Dm755 "$srcdir/build/libmyterm-wayland-trim.so" "$pkgdir/usr/lib/myterm/libmyterm-wayland-trim.so"
     fi
     install -Dm644 packaging/myterm.desktop "$pkgdir/usr/share/applications/myterm.desktop"
-    install -Dm644 packaging/myterm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
-    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-    install -Dm644 packaging/THIRD_PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY.md"
     local shared_ui
     shared_ui=$(python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --cache "$srcdir/ui-cache") || return 1
+    install -Dm644 "$shared_ui/native/applications/myterm/myterm.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 packaging/THIRD_PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY.md"
     install -Dm644 "$shared_ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/native-ui-MyTed-MIT"
     install -Dm644 "$shared_ui/qt/licenses/MyVid-MIT.txt" "$pkgdir/usr/share/licenses/$pkgname/native-ui-MyVid-MIT"
     python3 scripts/collect-rust-notices.py "$pkgdir/usr/share/licenses/$pkgname/rust"

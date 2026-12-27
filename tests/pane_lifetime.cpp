@@ -2,8 +2,9 @@
 // production changes; all widgets/PTYs belong to this disposable test.
 #define main myterm_original_main
 #define MYTERM_BUILD_VERSION "lifetime-test"
-#include "../ui/main.cpp"
+#include "main.cpp"
 #undef main
+#include <QTemporaryDir>
 static QAction *action(Window &w,const char *name){
  for(auto *a:w.actions())if(a->text()==QString::fromUtf8(name))return a;
  return nullptr;
@@ -21,7 +22,7 @@ int main(int argc,char **argv){
     qEnvironmentVariable("MYTERM_PRIVATE_TEST_BUS")!="1")return 2;
  QTemporaryDir tmp;
  if(!tmp.isValid())return 2;
- Window w(tmp.path().toUtf8(),"/bin/sh",100,1,false,QSize(640,320),12);
+ Window w(tmp.path().toUtf8(),"/bin/sh",100,1,false,QSize(640,320),12,false);
  w.show();
  auto *newGroup=action(w,"New tab"),*closeGroup=action(w,"Close tab");
  auto *split=action(w,"Split horizontally"),*closePane=action(w,"Close pane / tab");
@@ -30,6 +31,9 @@ int main(int argc,char **argv){
  // the same event-loop turn; QObject has not processed DeferredDelete.
  split->trigger();
  QPointer<TerminalView> old=w.activeView();
+ // The real close policy must have settled on an idle shell before
+ // deliberately queuing stale input. Never bypass a confirmation dialog.
+ if(!Window::waitCloseRisk(old,MYTERM_CLOSE_SAFE))return 2;
  const auto oldId=old->paneId();
  postKey(old,Qt::Key_Space,Qt::ControlModifier);
  closePane->trigger();
@@ -45,6 +49,7 @@ int main(int argc,char **argv){
  // Same test for whole groups (FORGET_NODE / REMOVE_GROUP path).
  newGroup->trigger();newGroup->trigger();
  old=w.activeView();
+ if(!Window::waitCloseRisk(old,MYTERM_CLOSE_SAFE))return 2;
  const auto oldGroupPane=old->paneId();
  postKey(old,Qt::Key_Tab,Qt::ControlModifier);
  closeGroup->trigger();
@@ -64,15 +69,22 @@ int main(int argc,char **argv){
  auto spin=[&](int ms){QElapsedTimer time;time.start();do{
    QCoreApplication::processEvents();QThread::msleep(5);
  }while(time.elapsed()<ms);};
- if(!replacement->sendInput("printf '\\033]9;fixture-one\\007'\n"))return 2;
+ if(!Window::waitCloseRisk(replacement,MYTERM_CLOSE_SAFE)||
+    !replacement->sendInput("printf '\\033]9;fixture-one\\007'\n"))return 2;
  {QElapsedTimer wait;wait.start();while(!sink.received&&wait.elapsed()<1800)spin(30);}
  if(sink.received!=1||!sink.correct){fprintf(stderr,"live notification control failed count=%d\n",sink.received);return 2;}
  // Queue a socket notifier activation belonging to a retired pane before
  // logical close. Do not pump the Qt loop while the PTY worker receives it.
  split->trigger();old=w.activeView();
+ if(!Window::waitCloseRisk(old,MYTERM_CLOSE_SAFE))return 2;
  auto *notifier=old->findChild<QSocketNotifier*>();
  if(!notifier||!old->sendInput("printf '\\033]777;notify;Codex;fixture-two\\007'\n"))return 2;
  QThread::msleep(250);
+ // Wait for the synthetic printf to finish without dispatching its
+ // pending GUI notification. The stale queued notifier is the test.
+ QElapsedTimer closeReady;closeReady.start();
+ while(old->closeRisk()!=MYTERM_CLOSE_SAFE&&closeReady.elapsed()<2000)QThread::msleep(5);
+ if(old->closeRisk()!=MYTERM_CLOSE_SAFE)return 2;
  QCoreApplication::postEvent(notifier,new QEvent(QEvent::SockAct));
  closePane->trigger();split->trigger();
  if(!old)return 2;
@@ -86,6 +98,7 @@ int main(int argc,char **argv){
  // Retired context-menu event must not enter a nested menu on the
  // replacement window. A zero timer closes any erroneously opened menu.
  split->trigger();old=w.activeView();
+ if(!Window::waitCloseRisk(old,MYTERM_CLOSE_SAFE))return 2;
  QCoreApplication::postEvent(old,new QContextMenuEvent(QContextMenuEvent::Mouse,QPoint(1,1),old->mapToGlobal(QPoint(1,1))));
  closePane->trigger();split->trigger();
  bool staleMenu=false;
@@ -102,6 +115,7 @@ int main(int argc,char **argv){
  // The old context menu can already have entered exec() before a
  // queued close runs. Retiring its originating pane must dismiss the menu.
  replacement=w.activeView();
+ if(!Window::waitCloseRisk(replacement,MYTERM_CLOSE_SAFE))return 2;
  bool nestedSurvives=false,nestedSeen=false;
  QTimer::singleShot(0,&w,[&]{
    QPointer<QMenu> menu;
