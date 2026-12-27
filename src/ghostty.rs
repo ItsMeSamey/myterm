@@ -2761,6 +2761,25 @@ impl Drop for Keyboard {
     }
 }
 impl Backend {
+    fn follow_key_viewport(&mut self,active:Option<bool>){
+        // Offset zero can also describe a .top anchor overlapping the
+        // active grid. Only the native follow-mode boolean proves that
+        // scrolling to bottom cannot change viewport ownership.
+        if active==Some(true) {
+            // No viewport or cursor mutation occurred in key encoding.
+            // Preserve independent accounting/deadline work, but publish
+            // only if it actually changed the native render generation.
+            let generation=self.generation;
+            self.observe_activity();
+            self.account_images(false);
+            if self.generation!=generation {self.shared.ready.signal();}
+            // The accepted nonempty enqueue already signalled commands.
+        } else {
+            self.scroll(None);
+            self.shared.ready.signal();
+            self.shared.command.signal();
+        }
+    }
     pub fn key_input(
         &mut self,
         action: u32,
@@ -2825,9 +2844,8 @@ impl Backend {
                 | GHOSTTY_KEY_SCROLL_LOCK
         );
         if rc == 1 && had_bytes && !modifier && action != GHOSTTY_KEY_ACTION_RELEASE as u32 {
-            self.scroll(None);
-            self.shared.ready.signal();
-            self.shared.command.signal();
+            let active=term_get::<bool>(self.term,GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE);
+            self.follow_key_viewport(active);
         }
         if rc == 1 && had_bytes && action != GHOSTTY_KEY_ACTION_RELEASE as u32 && kitty & 2 != 0 {
             2
@@ -3155,6 +3173,104 @@ mod keyboard_tests {
         assert_eq!(event(&mut b, 0, 1, 0, true, 41., 101.), b"\x1b[32;5;6M");
         b.write(b"\x1b[?1015l\x1b[?1005h");
         assert_eq!(event(&mut b, 0, 1, 0, true, 41., 101.), b"\x1b[M %&");
+    }
+    #[test]
+    fn key_admission_does_not_republish_unchanged_active_viewport(){
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let mut b=Backend::new(size,100,shared.clone()).unwrap();
+        let active=|b:&Backend|term_get::<bool>(b.term,GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE);
+        let take=||mutex(&shared.commands).input.drain(..).collect::<Vec<u8>>();
+        let wake_count=|wake:&crate::Wake|{
+            let mut n=0u64;
+            let r=unsafe{libc::read(wake.fd(),(&mut n as *mut u64).cast(),8)};
+            if r==8 {n}else{
+                assert_eq!(std::io::Error::last_os_error().kind(),std::io::ErrorKind::WouldBlock);
+                0
+            }
+        };
+        let drain=||{shared.ready.drain();shared.command.drain();};
+        b.write(b"abc");
+        let mut cells=vec![MytermCell::default();32];
+        let mut meta=MytermSnapshot::default();
+        assert_eq!(unsafe{b.snapshot(cells.as_mut_ptr(),cells.len(),&mut meta)},32);
+        let before=cells.clone();
+        drain();
+        assert_eq!(active(&b),Some(true));
+        for action in [1,2]{
+            let generation=b.generation;
+            assert_eq!(b.key_input(action,GHOSTTY_KEY_A as u32,0,0,'a' as u32,b"a"),1);
+            assert_eq!(take(),b"a");
+            // Consume both eventfds once before the assertion, so the
+            // baseline records the actual speculative frame and duplicate
+            // command wake rather than failing on generation alone.
+            let observed=(b.generation==generation,wake_count(&shared.ready),wake_count(&shared.command));
+            assert_eq!(observed,(true,0,1),"admitted live-bottom key republished before PTY output");
+        }
+        let mut after=MytermSnapshot::default();
+        assert_eq!(unsafe{b.snapshot(cells.as_mut_ptr(),cells.len(),&mut after)},32);
+        assert_eq!(cells,before);
+        assert_eq!((after.cursor_row,after.cursor_col,after.cursor_shape,after.cursor_color),
+                   (meta.cursor_row,meta.cursor_col,meta.cursor_shape,meta.cursor_color));
+        // Legacy modifier/release don't return viewport to bottom or publish.
+        drain();let generation=b.generation;
+        assert_eq!(b.key_input(1,GHOSTTY_KEY_SHIFT_LEFT as u32,1,0,0,b""),1);
+        assert_eq!(b.key_input(0,GHOSTTY_KEY_A as u32,0,0,'a' as u32,b""),1);
+        assert!(take().is_empty());assert_eq!(b.generation,generation);
+        assert_eq!(wake_count(&shared.ready),0);assert_eq!(wake_count(&shared.command),0);
+        // Kitty event reporting must keep exact encoded input and no visual
+        // work until the application echoes or otherwise changes the model.
+        b.write(b"\x1b[>3u");drain();
+        let generation=b.generation;
+        assert_eq!(b.key_input(2,GHOSTTY_KEY_C as u32,2,0,'c' as u32,b"c"),2);
+        assert_eq!(take(),b"\x1b[99;5:2u");
+        assert_eq!(b.generation,generation);assert_eq!(wake_count(&shared.ready),0);
+        assert_eq!(wake_count(&shared.command),1);
+        assert_eq!(b.key_input(0,GHOSTTY_KEY_C as u32,2,0,'c' as u32,b""),1);
+        assert_eq!(take(),b"\x1b[99;5:3u");
+        assert_eq!(b.generation,generation);assert_eq!(wake_count(&shared.ready),0);
+        assert_eq!(wake_count(&shared.command),1);
+        b.write(b"\x1b[<u");
+        // Numeric offset zero is not proof of follow mode. A native .top
+        // anchor can overlap the active screen before any history exists.
+        let mut scroll:GhosttyTerminalScrollViewport=unsafe{std::mem::zeroed()};
+        scroll.tag=GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP;
+        assert_eq!(unsafe{ghostty_terminal_scroll_viewport(b.term,scroll)},GHOSTTY_SUCCESS);
+        assert_eq!(b.display_offset(),0);assert_eq!(active(&b),Some(false));
+        drain();let generation=b.generation;
+        assert_eq!(b.key_input(1,GHOSTTY_KEY_B as u32,0,0,'b' as u32,b"b"),1);
+        assert_eq!(take(),b"b");assert_eq!(active(&b),Some(true));
+        assert_ne!(b.generation,generation);assert!(wake_count(&shared.ready)>0);
+        for _ in 0..10{b.write(b"row\r\n");}
+        b.scroll(Some(3));assert!(b.display_offset()>0);assert_eq!(active(&b),Some(false));
+        drain();let generation=b.generation;
+        // Rejected input must leave the deliberately scrolled viewport.
+        assert!(shared.enqueue(&vec![b'x';crate::INPUT_LIMIT],0));drain();
+        assert_eq!(b.key_input(1,GHOSTTY_KEY_A as u32,0,0,'a' as u32,b"a"),0);
+        assert_eq!(take().len(),crate::INPUT_LIMIT);
+        assert_eq!(active(&b),Some(false));assert_eq!(b.generation,generation);
+        assert_eq!(wake_count(&shared.ready),0);
+        assert_eq!(b.key_input(2,GHOSTTY_KEY_A as u32,0,0,'a' as u32,b"a"),1);
+        assert_eq!(take(),b"a");assert_eq!(active(&b),Some(true));assert_eq!(b.display_offset(),0);
+        assert_ne!(b.generation,generation);assert!(wake_count(&shared.ready)>0);
+        // PTY output remains independently ready; the bottom no-op only
+        // eliminates a speculative frame, not the actual text update.
+        drain();let generation=b.generation;
+        assert!(b.write(b"visible echo"));shared.signal_render();
+        assert_ne!(b.generation,generation);assert!(wake_count(&shared.ready)>0);
+    }
+    #[test]
+    fn key_follow_failed_active_query_conservatively_normalizes_viewport(){
+        let mut b=backend();
+        // The native query failure is injected at the exact production
+        // policy seam, never by corrupting a real terminal pointer.
+        let before=b.generation;
+        b.shared.ready.drain();b.shared.command.drain();
+        b.follow_key_viewport(None);
+        assert_ne!(b.generation,before);
+        assert_eq!(term_get::<bool>(b.term,GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE),Some(true));
+        let mut fd=libc::pollfd{fd:b.shared.ready.fd(),events:libc::POLLIN,revents:0};
+        assert_eq!(unsafe{libc::poll(&mut fd,1,0)},1);
     }
     #[test]
     fn key_encoder_follows_real_terminal_modes() {
