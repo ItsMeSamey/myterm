@@ -167,9 +167,16 @@ Bundled and linked third-party components retain their own licenses; see
 
 The exact SmallThingz/ui revision and archive digest live in `ui.lock`;
 `ui.headers.sha256` names the exact authoritative MyTerm Qt frontend, icon, required common headers and MIT notices. The frontend is maintained in `SmallThingz/ui/native/applications/myterm`; this repository retains the Rust core and its C ABI.
-A normal package build obtains the pinned archive through makepkg. For
-a direct local build, put that archive beside `ui.lock` or set
-`SMALLTHINGZ_UI_ARCHIVE=/absolute/path/to/the-pinned-archive.tar.gz` before
-`./build.sh`; no UI archive is downloaded by the build itself. The bounded
-selector verifies the exact archive and only materializes the required
-frontend and common closure into the digest-keyed private cache.
+`ui.stage.lock` separately pins the SHA-256 of the exact manifest and the
+shared Python staging helper. A normal package build obtains both public
+inputs through makepkg. For a direct local build, supply the pinned archive
+`smallthingz-ui-<commit>.tar.gz` and raw helper
+`smallthingz-stage-<helper SHA-256>.py` beside `ui.lock`, or set
+`SMALLTHINGZ_UI_ARCHIVE` and `SMALLTHINGZ_UI_HELPER` to their absolute paths
+before `./build.sh`. The helper is `scripts/stage_ui.py` from the same
+shared revision as the archive. No UI input is downloaded by the build itself.
+The trusted bootstrap checks the independent pins before executing only
+the verified raw helper. The bounded helper materializes the required
+frontend and common closure, with exact 0644 file modes, in the digest-keyed
+private cache. Malformed inputs or a changed cache are rejected, not repaired;
+use a fresh private `SMALLTHINGZ_UI_CACHE` if an older cache is incompatible.

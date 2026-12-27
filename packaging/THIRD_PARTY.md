@@ -29,6 +29,9 @@ and optional private Wayland helper, are maintained under the pinned
 SmallThingz/ui native/applications/myterm module under MyTerm's original
 MIT license. Desktop appearance follows its pinned shared Qt headers.
 The shared header provenance notices (MyTed and MyVid MIT) are included in
-the package. The Ghostty VT integration and Rust pane/session core remain in MyTerm. The archive staging
-bootstrap is byte-identical to the pinned shared MIT `scripts/stage_ui.py`;
-the thin selector materializes only the exact declared frontend sources, common headers and notices.
+the package. The Ghostty VT integration and Rust pane/session core remain in MyTerm.
+The build-time staging bootstrap and independently pinned raw staging helper
+from SmallThingz/ui are Apache-2.0, not MIT; the source repository includes
+their exact notice in `scripts/LICENSE-ui-Apache-2.0.txt`. The helper is
+not shipped in the runtime package. It materializes only the exact declared
+frontend sources, common headers and notices.

@@ -7,9 +7,9 @@ case "$target" in /*) ;; *) target="$root/$target";; esac
 case "$out" in /*) ;; *) out="$root/$out";; esac
 mkdir -p "$target" "$out"
 cd "$root"
-# The stager validates the exact lock/archive and reuses only the selected
-# shared source cache. Direct builds must supply the pinned public archive;
-# makepkg supplies it through its ordinary source verification.
+# The bootstrap checks the pinned archive, raw helper and exact manifest.
+# Direct builds must supply both public inputs (SMALLTHINGZ_UI_ARCHIVE and
+# SMALLTHINGZ_UI_HELPER); makepkg supplies them after source verification.
 shared_ui=$(python3 -I -B "$root/scripts/stage_ui.py" --cache "${SMALLTHINGZ_UI_CACHE:-$root/.tmp/ui-cache}")
 if [ -n "${GHOSTTY_VT_PREFIX:-}" ]; then
     prefix="$GHOSTTY_VT_PREFIX"
