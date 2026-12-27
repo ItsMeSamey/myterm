@@ -174,6 +174,7 @@ impl Wake {
 #[derive(Default)]
 struct Commands {
     input: VecDeque<u8>,
+    input_epoch: u64, // each successful nonempty admission under the queue lock
     resize: Option<Size>,
     pixels_changed: bool,
     closed: bool,
@@ -357,6 +358,9 @@ impl Shared {
             }
         }
         queue.input.extend(bytes.iter().copied());
+        // A wrapping counter invalidates an empty→admitted→drained ABA.
+        // Equality could recur only after 2^64 admissions during one scan.
+        queue.input_epoch = queue.input_epoch.wrapping_add(1);
         drop(queue);
         self.command.signal();
         true
@@ -371,18 +375,24 @@ impl Shared {
         self.command.signal();
         true
     }
-    fn close_input_clear(&self)->bool{
+    fn close_input_epoch(&self)->Option<u64>{
         // Close admission must not wait on the PTY worker or inspect input
         // bytes. A pending, contended, poisoned or closing queue cannot
         // establish that the shell is idle.
-        self.commands.try_lock().is_ok_and(|q|!q.closed&&q.input.is_empty())
+        self.commands.try_lock().ok().and_then(|q|
+            (!q.closed&&q.input.is_empty()).then_some(q.input_epoch))
     }
     fn close_risk_with(&self, snapshot:impl FnOnce()->u32)->u32{
         let retired=||self.exited.load(Ordering::Acquire)||self.stop.load(Ordering::Acquire);
         if retired(){return close_guard::SAFE;}
-        if !self.close_input_clear(){return if retired(){close_guard::SAFE}else{close_guard::UNKNOWN};}
+        let Some(epoch)=self.close_input_epoch()else{
+            return if retired(){close_guard::SAFE}else{close_guard::UNKNOWN};
+        };
         let mut risk=snapshot();
-        if risk==close_guard::SAFE&&!self.close_input_clear(){risk=close_guard::UNKNOWN;}
+        // Empty is insufficient: the worker can admit and drain a response
+        // while the /proc snapshot is taken. Keep this conservative without
+        // holding the queue lock across the scan.
+        if risk==close_guard::SAFE&&self.close_input_epoch()!=Some(epoch){risk=close_guard::UNKNOWN;}
         // Already-delivered kernel PTY input can start a job after this
         // observation; no process freeze or extra descriptor is retained.
         if retired(){close_guard::SAFE}else{risk}
@@ -1808,6 +1818,51 @@ mod command_queue_tests {
         shared.exited.store(true,Ordering::Release);
         let _held=mutex(&shared.commands);
         assert_eq!(shared.close_risk_with(||panic!("exited pane should close immediately")),close_guard::SAFE);
+    }
+
+    #[test]
+    fn close_risk_rejects_input_admitted_and_drained_during_snapshot(){
+        let shared=Shared::new(Size::new(80,24).unwrap()).unwrap();
+        // Model exactly the existing worker's successful master.write/drain
+        // between the two empty-queue observations. Responses may originate
+        // from the worker itself while the GUI validates /proc ownership.
+        assert_eq!(shared.close_risk_with(||{
+            assert!(shared.enqueue(b"response",RESPONSE_LIMIT));
+            let mut q=mutex(&shared.commands);
+            let n=q.input.len();
+            assert_eq!(n,8);
+            q.input.drain(..n);
+            close_guard::SAFE
+        }),close_guard::UNKNOWN);
+        assert_eq!(shared.close_risk_with(||close_guard::SAFE),close_guard::SAFE);
+        let oversized=vec![0;INPUT_LIMIT+1];
+        assert_eq!(shared.close_risk_with(||{
+            assert!(shared.enqueue(b"",0));
+            assert!(!shared.enqueue(&oversized,0));
+            assert!(shared.queue_resize(Size::new(90,25).unwrap()));
+            close_guard::SAFE
+        }),close_guard::SAFE);
+        assert_eq!(shared.close_risk_with(||close_guard::RUNNING),close_guard::RUNNING);
+        assert_eq!(shared.close_risk_with(||close_guard::UNKNOWN),close_guard::UNKNOWN);
+        assert_eq!(shared.close_risk_with(||{
+            assert!(shared.enqueue(b"late",0));
+            shared.exited.store(true,Ordering::Release);
+            close_guard::SAFE
+        }),close_guard::SAFE);
+    }
+
+    #[test]
+    fn close_risk_epoch_wrap_invalidates_snapshot(){
+        let shared=Shared::new(Size::new(80,24).unwrap()).unwrap();
+        mutex(&shared.commands).input_epoch=u64::MAX;
+        assert_eq!(shared.close_risk_with(||{
+            assert!(shared.enqueue(b"x",0));
+            let mut q=mutex(&shared.commands);
+            assert_eq!(q.input_epoch,0);
+            q.input.drain(..1);
+            close_guard::SAFE
+        }),close_guard::UNKNOWN);
+        assert_eq!(shared.close_input_epoch(),Some(0));
     }
 
     #[test]
