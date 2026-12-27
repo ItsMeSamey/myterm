@@ -1,5 +1,6 @@
 QT += widgets dbus
-CONFIG += c++17 release
+CONFIG += c++17 release link_pkgconfig
+PKGCONFIG += libsystemd
 CONFIG -= debug
 TEMPLATE = app
 TARGET = myterm

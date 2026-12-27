@@ -3,12 +3,12 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=47
+pkgrel=48
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
 license=('MIT AND Unicode-3.0 AND Zlib AND (Apache-2.0 OR BSD-3-Clause)')
-depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'ncurses' 'zstd' 'wayland' 'dbus')
+depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'ncurses' 'zstd' 'wayland' 'dbus' 'systemd-libs')
 makedepends=('rust' 'gcc' 'make' 'pkgconf' 'curl' 'patch' 'tar' 'xz' 'python')
 options=('!debug' '!lto')
 # Read exact validated data lines; never source/evaluate ui.lock.

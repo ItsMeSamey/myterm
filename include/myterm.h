@@ -34,6 +34,8 @@ typedef struct MytermCell {
  uint32_t flags;
  uint32_t combining[2];   /* two trailing combining scalars, zero terminated */
 } MytermCell;
+/* High marker distinguishes explicit black from an unset cursor color. */
+enum { MYTERM_CURSOR_COLOR_EXPLICIT = 1u << 24 };
 typedef struct MytermSnapshot {
  uint32_t cols, rows;
  uint32_t cursor_col, cursor_row; /* visible coordinates */
@@ -46,6 +48,7 @@ typedef struct MytermSnapshot {
  uint32_t mouse_shape;    /* Ghostty OSC 22 shape, 0=default, 8=text */
  uint32_t default_bg;     /* authoritative terminal palette, even with no default cells */
  uint32_t selection_state,selection_visible,selection_first,selection_last;
+ uint32_t cursor_color; /* zero = existing cell-foreground fallback; otherwise marked RGB */
  uint64_t generation; /* displayed terminal generation for mouse selection */
 } MytermSnapshot;
 typedef struct MytermDamageSpan { uint16_t first,last; } MytermDamageSpan;

@@ -55,6 +55,7 @@
 #include <QRegion>
 #include <QDBusConnection>
 #include <QDBusPendingCall>
+#include <QDBusServiceWatcher>
 #include <QDBusVirtualObject>
 #include <QDBusMessage>
 #include <QVariantMap>
@@ -918,6 +919,80 @@ public:
         return true;
     }
 
+    bool verifyLongHistoryScrollThumb(){
+        // A real private PTY with the full configured 10K retention budget.
+        // No clipboard or screenshot of a live user's shell is involved.
+        if(!sendInput("stty -echo; seq 1 10100; printf '%s%s\\n' MYTERM_SCROLL_ READY; read -r x; stty echo; exit 0\n"))return false;
+        const auto wait=[&](auto condition,int timeout=5000){
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<timeout){
+                QCoreApplication::processEvents();refresh();
+                if(condition())return true;
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        const auto fail=[&](const char *stage){
+            fprintf(stderr,"MyTerm long-history thumb fixture failed: %s history=%u offset=%u rows=%u height=%d dragging=%d\n",
+                    stage,meta_.history_size,meta_.display_offset,meta_.rows,height(),int(scrollDragging_));
+            return false;
+        };
+        if(!wait([&]{return meta_.history_size>=9000&&visibleText().contains(u"MYTERM_SCROLL_READY");}))return fail("history");
+        myterm_scroll_bottom(session_.get());myterm_scroll(session_.get(),3);refresh();
+        if(meta_.display_offset!=3)return fail("initial offset");
+        showScrollThumb();
+        const auto thumb=scrollThumbRect();const int travel=scrollTrackHeight()-thumb.height();
+        const auto grid=QSize(int(meta_.cols),int(meta_.rows)),geometry=size();
+        const auto selection=selection_;
+        const uint32_t history=meta_.history_size;
+        // Require a truly lossy round-trip for the former absolute mapping.
+        if(!scrollThumbVisible_||travel<=5||thumb.top()<6||
+           history-uint32_t(uint64_t(history)*thumb.top()/travel)==3)return fail("quantization precondition");
+        const QPoint start=thumb.center();
+        const auto event=[&](QEvent::Type type,QPoint p,Qt::MouseButton button,Qt::MouseButtons buttons){
+            QMouseEvent e(type,QPointF(p),mapToGlobal(p),button,buttons,Qt::NoModifier);
+            QApplication::sendEvent(this,&e);
+        };
+        const auto move=[&](int y){event(QEvent::MouseMove,QPoint(start.x(),y),Qt::NoButton,Qt::LeftButton);};
+        event(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+        if(!scrollDragging_||scrollThumbTimer_.isActive()||meta_.display_offset!=3)return fail("thumb press");
+        move(start.y());if(meta_.display_offset!=3)return fail("stationary move");
+        move(start.y()-5);
+        if(meta_.display_offset!=3+uint32_t((int64_t(5)*history+travel/2)/travel))return fail("relative drag");
+        move(start.y());if(meta_.display_offset!=3)return fail("anchor return");
+        move(-height());if(meta_.display_offset!=meta_.history_size)return fail("top endpoint");
+        move(height()*2);if(meta_.display_offset!=0)return fail("bottom endpoint");
+        event(QEvent::MouseButtonRelease,QPoint(start.x(),height()*2),Qt::LeftButton,Qt::NoButton);
+        if(scrollDragging_||!scrollThumbTimer_.isActive()||size()!=geometry||QSize(int(meta_.cols),int(meta_.rows))!=grid||
+           selection_.active!=selection.active||selection_.anchor!=selection.anchor||selection_.end!=selection.end)return fail("release geometry/selection");
+        // The same real view is genuinely squeezed to a 12-pixel pane (its
+        // declared minimum is 1x1); a full-track thumb cannot drag. Normal
+        // text click, wheel and retained history remain available, even after
+        // this exact fixture shell exits. No synthetic snapshot substitution.
+        const int oldMin=minimumHeight(),oldMax=maximumHeight();
+        setFixedHeight(12);
+        const auto tiny=[&]{
+            if(!wait([&]{return height()==12&&meta_.rows==1&&meta_.history_size>3;}))return fail("tiny geometry");
+            myterm_scroll_bottom(session_.get());myterm_scroll(session_.get(),3);refresh();showScrollThumb();
+            const auto bulb=scrollThumbRect();
+            if(!scrollThumbVisible_||bulb.height()!=scrollTrackHeight()||meta_.display_offset!=3)return fail("tiny overlay");
+            const QPoint at=bulb.center();
+            event(QEvent::MouseButtonPress,at,Qt::LeftButton,Qt::LeftButton);
+            if(scrollDragging_||meta_.display_offset!=3)return fail("tiny press");
+            event(QEvent::MouseButtonRelease,at,Qt::LeftButton,Qt::NoButton);
+            if(meta_.display_offset!=3||selection_.active)return fail("tiny release");
+            QWheelEvent wheel(QPointF(width()/2,height()/2),mapToGlobal(QPoint(width()/2,height()/2)),
+                QPoint(),QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+            QApplication::sendEvent(this,&wheel);
+            return (!scrollDragging_&&meta_.display_offset>3)||fail("tiny wheel");
+        };
+        bool ok=tiny();
+        if(ok)ok=(sendInput("\n",false)&&wait([&]{return exited();}))?tiny():fail("fixture exit");
+        setMaximumHeight(oldMax);setMinimumHeight(oldMin);
+        if(ok)fprintf(stderr,"MyTerm long-history thumb anchor, exact endpoints, tiny running/exited pane PASS history=%u\n",history);
+        return ok;
+    }
+
     bool verifyCrossScrollSelection(){
         if(!meta_.cols||meta_.cols<12||meta_.rows<2)return false;
         clearSelection();
@@ -1317,6 +1392,46 @@ public:
             }
         }
         sendInput("\n",false);fprintf(stderr,"Block grid actual PTY overview scaling PASS\n");return true;
+    }
+    bool verifyCursorColor() {
+        // A private PTY changes only cursor color; the cursor never moves and
+        // the text is identical. Test actual callback/metadata-to-paint damage.
+        if(!sendInput(QByteArray(R"(stty -echo; printf '\033[0m\033]112\007\033[2J\033[H%s%s\033[?25h\033[6 q\033[3;3H' CURSOR_ COLOR_READY; read -r x; printf '\033]12;#ff1234\007'; read -r x; printf '\033]12;#000000\033\\'; read -r x; printf '\033]112\007'; read -r x; stty echo)")+"\n"))return false;
+        const auto wait=[&](uint32_t color,bool ready) {
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<2000) {
+                QApplication::processEvents();refresh();
+                if(meta_.cursor_color==color&&meta_.cursor_col==2&&meta_.cursor_row==2
+                   &&meta_.cursor_shape==MYTERM_CURSOR_BEAM&&(!ready||visibleText().contains(u"CURSOR_COLOR_READY")))return true;
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        if(!wait(0,true))return false;
+        const QPoint pixel(margin+2*cellWidth_,margin+2*cellHeight_);
+        if(!rect().contains(pixel))return false;
+        QImage incremental(size(),QImage::Format_ARGB32_Premultiplied);incremental.fill(Qt::black);
+        {QPainter p(&incremental);paintContents(p,QRegion(rect()));}
+        const QColor fallback=rgb(cells_[size_t(2)*meta_.cols+2].fg);
+        if(incremental.pixelColor(pixel)!=fallback)return false;
+
+        const uint32_t states[]={MYTERM_CURSOR_COLOR_EXPLICIT|0xff1234u,MYTERM_CURSOR_COLOR_EXPLICIT,0};
+        const QColor expected[]={rgb(0xff1234),Qt::black,fallback};
+        for(size_t i=0;i<3;++i) {
+            auto saved=std::move(damageCallback_);
+            QRegion dirty;
+            damageCallback_=[&](const QRegion&r){dirty+=r;};
+            const bool arrived=sendInput("\n",false)&&wait(states[i],false);
+            damageCallback_=std::move(saved);
+            if(!arrived||dirty.isEmpty()||!dirty.contains(pixel)||dirty.boundingRect()==rect())return false;
+            QImage full(size(),QImage::Format_ARGB32_Premultiplied);full.fill(Qt::black);
+            {QPainter p(&full);paintContents(p,QRegion(rect()));}
+            {QPainter p(&incremental);p.setClipRegion(dirty);paintContents(p,dirty);}
+            if(full.pixelColor(pixel)!=expected[i]||incremental!=full)return false;
+        }
+        sendInput("\n",false);
+        fprintf(stderr,"MyTerm stationary OSC12/112 explicit color, black, reset and local paint parity PASS\n");
+        return true;
     }
     bool verifyDamagePainting() {
         const auto savedMeta=meta_;
@@ -2088,9 +2203,29 @@ protected:
         if(scrollThumbVisible_)syncPending();
         if(!scrollThumbVisible_||e->button()!=Qt::LeftButton||e->position().x()<width()-7||e->position().y()>=scrollTrackHeight()||!meta_.history_size||
            !myterm_pane_scroll_thumb_allowed(paneUi_.get(),meta_.mode,meta_.exited,modBits(e->modifiers())))return false;
-        const auto thumb=scrollThumbRect();scrollDragging_=true;scrollThumbTimer_.stop();
-        dragOffset_=thumb.contains(e->position().toPoint())?e->position().toPoint().y()-thumb.top():thumb.height()/2;
-        dragScroll(e->position().toPoint().y());e->accept();return true;
+        auto thumb=scrollThumbRect();
+        const int travel=scrollTrackHeight()-thumb.height();
+        // A full-track thumb in an extremely short pane has no drag range.
+        // Do not swallow ordinary terminal clicks or invent a one-pixel range.
+        if(travel<=0)return false;
+        const QPoint point=e->position().toPoint();
+        scrollDragging_=true;scrollThumbTimer_.stop();
+        if(!thumb.contains(point)){
+            // Clicking the track intentionally jumps; pressing the thumb
+            // itself must NOT round-trip its quantized top to a new line.
+            const int top=std::clamp(point.y()-thumb.height()/2,0,travel);
+            myterm_scroll_fraction(session_.get(),uint32_t(top),uint32_t(travel));
+            refresh();
+            if(!scrollDragging_||!meta_.history_size||scrollTrackHeight()<=scrollThumbRect().height()){
+                hideScrollThumb();e->accept();return true;
+            }
+            thumb=scrollThumbRect();showScrollThumb();
+        }
+        dragOffset_=std::clamp(point.y()-thumb.top(),0,std::max(0,thumb.height()-1));
+        dragStartY_=dragLastY_=point.y();
+        dragStartHistory_=meta_.history_size;
+        dragStartPosition_=dragStartHistory_-std::min(dragStartHistory_,meta_.display_offset);
+        e->accept();return true;
     }
     void mousePressEvent(QMouseEvent *e) override {
         if(beginThumbDrag(e))return;
@@ -2159,8 +2294,24 @@ private:
     }
     void dragScroll(int y){
         if(!ready())return;
-        const auto thumb=scrollThumbRect();const int travel=std::max(1,scrollTrackHeight()-thumb.height());
-        myterm_scroll_fraction(session_.get(),uint32_t(std::clamp(y-dragOffset_,0,travel)),uint32_t(travel));
+        const int travel=scrollTrackHeight()-scrollThumbRect().height();
+        if(travel<=0||!dragStartHistory_){hideScrollThumb();return;}
+        if(y==dragLastY_)return;
+        dragLastY_=y;
+        const int64_t top=int64_t(y)-dragOffset_;
+        if(y!=dragStartY_&&top<=0)myterm_scroll_fraction(session_.get(),0,1);
+        else if(y!=dragStartY_&&top>=travel)myterm_scroll_fraction(session_.get(),1,1);
+        else{
+            // Anchor in exact history rows, not the rounded visual thumb
+            // position. Relative motion then returns precisely to the
+            // initial fraction, even for 10K rows on a short track. The
+            // existing Rust API maps that fraction to current retained
+            // history under its terminal lock if output arrived meanwhile.
+            const int64_t delta=(int64_t(y)-dragStartY_)*dragStartHistory_;
+            const int64_t steps=(delta>=0?delta+travel/2:delta-travel/2)/travel;
+            const auto target=uint32_t(std::clamp(int64_t(dragStartPosition_)+steps,int64_t(0),int64_t(dragStartHistory_)));
+            myterm_scroll_fraction(session_.get(),target,dragStartHistory_);
+        }
         refresh();showScrollThumb();
     }
     void updateMetrics() {
@@ -2388,7 +2539,10 @@ private:
                 const int lo=std::max(0,int(span.first)-halo),hi=std::min(int(current.cols),int(span.last)+halo);
                 damage+=QRect(margin+lo*cellWidth_,margin+int(y)*cellHeight_,(hi-lo)*cellWidth_,cellHeight_);
             }
-            if(current.cursor_row!=previous.cursor_row||current.cursor_col!=previous.cursor_col||current.cursor_shape!=previous.cursor_shape){
+            static_assert(sizeof(MytermSnapshot)==80 && offsetof(MytermSnapshot,cursor_color)==68 && offsetof(MytermSnapshot,generation)==72,
+                          "cursor color snapshot ABI");
+            if(current.cursor_row!=previous.cursor_row||current.cursor_col!=previous.cursor_col||current.cursor_shape!=previous.cursor_shape
+                    ||current.cursor_color!=previous.cursor_color){
                 const auto cursorDamage=[&](const MytermSnapshot &m) {
                     if(!m.cursor_shape||m.cursor_row>=current.rows||m.cursor_col>=current.cols)return;
                     const auto &cell=cells_[size_t(m.cursor_row)*current.cols+m.cursor_col];
@@ -2507,7 +2661,8 @@ private:
         const int span = (cell.flags & MYTERM_WIDE) && meta_.cursor_col + 1 < meta_.cols ? 2 : 1;
         const QRect box(margin + static_cast<int>(meta_.cursor_col) * cellWidth_,
                         margin + static_cast<int>(meta_.cursor_row) * cellHeight_, cellWidth_ * span, cellHeight_);
-        const QColor cursor = rgb(cell.fg);
+        const QColor cursor = rgb((meta_.cursor_color & MYTERM_CURSOR_COLOR_EXPLICIT)
+                                  ? meta_.cursor_color : cell.fg);
         if (!hasFocus() || meta_.cursor_shape == MYTERM_CURSOR_HOLLOW) {
             painter.setPen(cursor);
             painter.drawRect(box.adjusted(0, 0, -1, -1));
@@ -2626,7 +2781,9 @@ private:
     std::unique_ptr<MytermPaneUi,decltype(&myterm_pane_ui_free)> paneUi_{myterm_pane_ui_new(),myterm_pane_ui_free};
     MytermSelection selection_{};
     QBasicTimer selectionScrollTimer_,scrollThumbTimer_;
-    bool scrollThumbVisible_=false,scrollDragging_=false;int dragOffset_=0;
+    bool scrollThumbVisible_=false,scrollDragging_=false;
+    int dragOffset_=0,dragStartY_=0,dragLastY_=0;
+    uint32_t dragStartHistory_=0,dragStartPosition_=0;
     int cellWidth_ = 8, cellHeight_ = 16, baseline_ = 12;
     int requestedCols_ = 80, requestedRows_ = 24;
     int sentCellWidth_ = 0, sentCellHeight_ = 0;
@@ -3036,22 +3193,62 @@ private:
 
 class TestNotificationSink final : public QDBusVirtualObject {
 public:
-    int received=0; bool correct=true;
+    int received=0,capabilityQueries=0; bool correct=true;
+    bool markup=false,holdCapabilities=false,switchFixture=false,rejectCapabilities=false;
+    std::optional<QDBusMessage> delayedCapabilities,delayedNotice;
+    QString lastCaller,lastCapabilitiesCaller;
+    bool holdNotice=false;
+    bool releaseNotice(const QDBusConnection &connection){
+        if(!delayedNotice)return false;
+        auto request=std::move(*delayedNotice);delayedNotice.reset();
+        return connection.send(request.createReply(QVariant::fromValue(quint32(received))));
+    }
+    QStringList caps()const{
+        QStringList capabilities{"actions","body"};
+        if(markup)capabilities.append(QStringLiteral("body-markup"));
+        return capabilities;
+    }
+    bool releaseCapabilities(const QDBusConnection &connection){
+        if(!delayedCapabilities)return false;
+        const auto request=std::move(*delayedCapabilities);delayedCapabilities.reset();
+        return connection.send(request.createReply(QVariant::fromValue(caps())));
+    }
     QString introspect(const QString &) const override {
-        return QStringLiteral("<interface name=\"org.freedesktop.Notifications\"><method name=\"Notify\"><arg direction=\"out\" type=\"u\"/></method></interface>");
+        return QStringLiteral("<interface name=\"org.freedesktop.Notifications\">"
+                              "<method name=\"GetCapabilities\"><arg direction=\"out\" type=\"as\"/></method>"
+                              "<method name=\"Notify\"><arg direction=\"out\" type=\"u\"/></method></interface>");
     }
     bool handleMessage(const QDBusMessage &message,const QDBusConnection &connection) override {
+        if(message.member()=="GetCapabilities"){
+            ++capabilityQueries;lastCapabilitiesCaller=message.service();
+            if(holdCapabilities){
+                if(delayedCapabilities)correct=false;
+                message.setDelayedReply(true);
+                delayedCapabilities=message;
+            }else if(rejectCapabilities)
+                connection.send(message.createErrorReply(QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod"),
+                                                        QStringLiteral("Fixture capability query unsupported")));
+            else connection.send(message.createReply(QVariant::fromValue(caps())));
+            return true;
+        }
         if(message.member()!="Notify")return false;
+        lastCaller=message.service();
         const auto args=message.arguments();
         if(args.size()!=8 || args[0].toString()!="MyTerm" ||
            args[5].toStringList()!=QStringList{"default","Open terminal"})correct=false;
-        else if(received==0 && (args[3].toString()!="MyTerm" || args[4].toString()!="fixture-one"))correct=false;
-        else if(received==1 && (args[3].toString()!="Codex <done> & ready" || args[4].toString()!="fixture-two"))correct=false;
+        else if(switchFixture){
+            const QString expected=markup?QStringLiteral("Ready &amp; &lt;done&gt;"):QStringLiteral("Ready & <done>");
+            if(args[3].toString()!="owner switch"||args[4].toString()!=expected)correct=false;
+        }else if(received==0 && (args[3].toString()!="MyTerm" || args[4].toString()!="fixture-one"))correct=false;
+        else if(received==1 && (args[3].toString()!="Codex <done> & ready" || args[4].toString()!="fixture-two & <done>"))correct=false;
         else if(received==2 && args[3].toString()!="fixture-three")correct=false;
         else if(received==3 && (args[3].toString()!="hidden origin" || args[4].toString()!="task done"))correct=false;
         else if(received==4 && (args[3].toString()!="old origin" || args[4].toString()!="close me"))correct=false;
         ++received;
-        connection.send(message.createReply(QVariant::fromValue(quint32(received))));
+        if(holdNotice){
+            if(delayedNotice)correct=false;
+            message.setDelayedReply(true);delayedNotice=message;
+        }else connection.send(message.createReply(QVariant::fromValue(quint32(received))));
         return true;
     }
 };
@@ -3733,7 +3930,7 @@ public:
         routes.close(297);if(routes.take(297))return false;
         routes.reset();return routes.size()==0&&!routes.take(296);
     }
-    bool verifyNotificationActions(TestNotificationSink &sink){
+    bool verifyNotificationActions(TestNotificationSink &sink,const QDBusConnection &serviceBus){
         newTab(1,true);auto *origin=activeView();if(!origin)return false;
         const auto originId=origin->paneId();
         newTab(1,true);auto *other=activeView();if(!other||other==origin)return false;
@@ -3746,7 +3943,7 @@ public:
             }
             return false;
         };
-        const auto sendAction=[](uint id,const QDBusConnection &bus=QDBusConnection::sessionBus()){
+        const auto sendAction=[](uint id,const QDBusConnection &bus){
             auto msg=QDBusMessage::createSignal("/org/freedesktop/Notifications",
                 "org.freedesktop.Notifications","ActionInvoked");
             msg.setArguments({QVariant::fromValue(id),QString("default")});
@@ -3768,7 +3965,7 @@ public:
         }
         QDBusConnection::disconnectFromBus(spoofName);
         if(!spoofSent||activeView()!=other||!uiState().overview)return false;
-        if(!sendAction(uint(before+1))||
+        if(!sendAction(uint(before+1),serviceBus)||
            !wait([&]{return activeView()==origin&&!uiState().overview;}))return false;
         if(uiState().pane!=originId)return false;
         // A still-visible notification from a closed pane cannot select a
@@ -3781,11 +3978,338 @@ public:
         if(activeView()!=other)return false;
         newTab(1,true);auto *replacement=activeView();
         if(!replacement||replacement==other||replacement->paneId()==originId)return false;
-        if(!sendAction(uint(before+2)))return false;
+        if(!sendAction(uint(before+2),serviceBus))return false;
         QElapsedTimer settle;settle.start();while(settle.elapsed()<120){
             QCoreApplication::processEvents();QThread::msleep(5);
         }
         return activeView()==replacement&&sink.correct;
+    }
+    bool verifyNotificationOwnerChange(TestNotificationSink &first,QDBusConnection firstBus){
+        // Private bus only: the first real owner verified literal text; hold
+        // a second owner's capability reply across an actual service-name
+        // transfer, then make the third owner advertise markup. No notice may
+        // be sent to the stale unique owner or inherit its literal authority.
+        if(first.capabilityQueries!=1)return false;
+        const QString service="org.freedesktop.Notifications",path="/org/freedesktop/Notifications";
+        const QString secondName="myterm-private-notification-stale-owner",thirdName="myterm-private-notification-markup-owner",
+                      fourthName="myterm-private-notification-unknown-owner";
+        auto secondBus=QDBusConnection::connectToBus(QDBusConnection::SessionBus,secondName);
+        auto thirdBus=QDBusConnection::connectToBus(QDBusConnection::SessionBus,thirdName);
+        auto fourthBus=QDBusConnection::connectToBus(QDBusConnection::SessionBus,fourthName);
+        if(!secondBus.isConnected()||!thirdBus.isConnected()||!fourthBus.isConnected())return false;
+        TestNotificationSink second,third,fourth;
+        second.holdCapabilities=true;second.switchFixture=true;
+        third.markup=true;third.switchFixture=true;
+        fourth.markup=true;fourth.switchFixture=true;fourth.rejectCapabilities=true;
+        if(!secondBus.registerVirtualObject(path,&second)||!thirdBus.registerVirtualObject(path,&third)||
+           !fourthBus.registerVirtualObject(path,&fourth))return false;
+        QString observed;
+        QDBusServiceWatcher watcher(service,QDBusConnection::sessionBus(),QDBusServiceWatcher::WatchForOwnerChange);
+        connect(&watcher,&QDBusServiceWatcher::serviceOwnerChanged,this,
+            [&](const QString&,const QString&,const QString &owner){observed=owner;});
+        const auto wait=[](auto condition){
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<1800){
+                QCoreApplication::processEvents();
+                if(condition())return true;
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        if(!firstBus.unregisterService(service)||!secondBus.registerService(service)||
+           !wait([&]{return observed==secondBus.baseService();}))return false;
+        auto *view=activeView();
+        if(!view||!view->sendInput("printf '\\033]777;notify;owner switch;Ready & <done>\\007'\n")||
+           !wait([&]{return second.delayedCapabilities.has_value();}))return false;
+        if(second.received||second.capabilityQueries!=1)return false;
+        if(!secondBus.unregisterService(service)||!thirdBus.registerService(service)||
+           !wait([&]{return observed==thirdBus.baseService();}))return false;
+        // The old owner still has its unique connection and can issue this
+        // delayed reply; it must not authorize any submissions.
+        if(!second.releaseCapabilities(secondBus)||!wait([&]{return third.received==1;}))return false;
+        if(!second.correct||!third.correct||second.received||third.capabilityQueries!=1)return false;
+        // An unsupported/error response does NOT permit raw markup. Use a
+        // fourth real owner, rejecting its capability query, to test fallback.
+        if(!thirdBus.unregisterService(service)||!fourthBus.registerService(service)||
+           !wait([&]{return observed==fourthBus.baseService();}))return false;
+        if(!view->sendInput("printf '\\033]777;notify;owner switch;Ready & <done>\\007'\n")||
+           !wait([&]{return fourth.received==1;}))return false;
+        const bool ok=fourth.correct&&fourth.capabilityQueries==1;
+        fourthBus.unregisterService(service);
+        secondBus.unregisterObject(path);thirdBus.unregisterObject(path);fourthBus.unregisterObject(path);
+        QDBusConnection::disconnectFromBus(secondName);
+        QDBusConnection::disconnectFromBus(thirdName);
+        QDBusConnection::disconnectFromBus(fourthName);
+        if(ok)fprintf(stderr,"MyTerm notification literal/markup policy, stale owner and error fallback PASS\n");
+        return ok;
+    }
+    bool verifyNotificationBufferedOwnerChange(){
+        const QString service="org.freedesktop.Notifications",path="/org/freedesktop/Notifications";
+        const QString retiredName="myterm-private-notification-buffered-owner",
+                      replacementName="myterm-private-notification-buffered-replacement";
+        auto retiredBus=QDBusConnection::connectToBus(QDBusConnection::SessionBus,retiredName);
+        auto replacementBus=QDBusConnection::connectToBus(QDBusConnection::SessionBus,replacementName);
+        TestNotificationSink retired,replacement;
+        retired.holdCapabilities=true;retired.switchFixture=true;
+        replacement.markup=true;replacement.switchFixture=true;
+        if(!retiredBus.isConnected()||!replacementBus.isConnected()||
+           !retiredBus.registerVirtualObject(path,&retired)||!replacementBus.registerVirtualObject(path,&replacement)||
+           !retiredBus.registerService(service))return false;
+        const auto wait=[](auto condition){
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<1800){
+                QCoreApplication::processEvents();
+                if(condition())return true;
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        auto *view=activeView();
+        if(!view||!view->sendInput("printf '\\033]777;notify;owner switch;Ready & <done>\\007'\n")||
+           !wait([&]{return retired.delayedCapabilities.has_value();})||
+           !retired.lastCapabilitiesCaller.startsWith(':'))return false;
+        // Queue the authentic literal-capability reply followed by more than
+        // one native pump batch of harmless, targeted signals, then transfer
+        // the service name. All method calls below use the blocking D-Bus
+        // thread, not a nested GUI event loop: the receiver has not drained.
+        if(!retired.releaseCapabilities(retiredBus))return false;
+        for(uint i=0;i<80;++i){
+            auto signal=QDBusMessage::createTargetedSignal(retired.lastCapabilitiesCaller,path,service,"NotificationClosed");
+            signal.setArguments({QVariant::fromValue(uint(1000+i)),QVariant::fromValue(uint(2))});
+            if(!retiredBus.send(signal))return false;
+        }
+        const auto barrier=retiredBus.call(QDBusMessage::createMethodCall("org.freedesktop.DBus",
+            "/org/freedesktop/DBus","org.freedesktop.DBus","GetId"),QDBus::Block,1000);
+        if(barrier.type()!=QDBusMessage::ReplyMessage||
+           !retiredBus.unregisterService(service)||!replacementBus.registerService(service))return false;
+        if(!wait([&]{return replacement.received==1||retired.received!=0;}))return false;
+        const bool ok=!retired.received&&replacement.received==1&&replacement.capabilityQueries==1&&
+                      retired.correct&&replacement.correct;
+        replacementBus.unregisterService(service);
+        retiredBus.unregisterObject(path);replacementBus.unregisterObject(path);
+        QDBusConnection::disconnectFromBus(retiredName);
+        QDBusConnection::disconnectFromBus(replacementName);
+        if(ok)fprintf(stderr,"MyTerm buffered owner transition beyond one pump batch PASS\n");
+        return ok;
+    }
+    bool verifyNotificationSpoof(){
+        // Run only in --self-test-notifications' private bus. A third unique
+        // connection observes real cookies through the broker's test-only
+        // eavesdrop rule, then sends a forged method return to each caller.
+        const QString service="org.freedesktop.Notifications",path="/org/freedesktop/Notifications";
+        const QString ownerName="myterm-private-notification-spoof-fixture";
+        auto ownerBus=QDBusConnection::connectToBus(QDBusConnection::SessionBus,ownerName);
+        TestNotificationSink owner;
+        owner.markup=true;owner.switchFixture=true;owner.holdCapabilities=true;owner.holdNotice=true;
+        if(!ownerBus.isConnected()||!ownerBus.registerVirtualObject(path,&owner)||
+           !ownerBus.registerService(service))return false;
+        struct Attacker {
+            sd_bus *bus=nullptr;
+            ~Attacker(){sd_bus_close_unref(bus);}
+        } attacker;
+        if(sd_bus_open_user(&attacker.bus)<0)return false;
+        sd_bus_message *matchReply=nullptr;
+        const int matched=sd_bus_call_method(attacker.bus,"org.freedesktop.DBus","/org/freedesktop/DBus",
+            "org.freedesktop.DBus","AddMatch",nullptr,&matchReply,"s",
+            "type='method_call',path='/org/freedesktop/Notifications',interface='org.freedesktop.Notifications',eavesdrop='true'");
+        sd_bus_message_unref(matchReply);
+        if(matched<0)return false;
+        const auto wait=[](auto condition){
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<1800){
+                QCoreApplication::processEvents();
+                if(condition())return true;
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        const auto settle=[]{
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<120){QCoreApplication::processEvents();QThread::msleep(5);}
+        };
+        const auto forge=[&](const char *member,bool capabilities){
+            bool forged=false,failed=false;
+            const bool observed=wait([&]{
+                for(unsigned i=0;i<32;++i){
+                    sd_bus_message *m=nullptr;
+                    const int r=sd_bus_process(attacker.bus,&m);
+                    if(r<0){failed=true;return true;}
+                    if(r==0)return false;
+                    if(!m)continue;
+                    const char *actual=sd_bus_message_get_member(m);
+                    if(actual&&std::strcmp(member,actual)==0){
+                        sd_bus_message *reply=nullptr;
+                        int status=sd_bus_message_new_method_return(m,&reply);
+                        if(status>=0)status=capabilities?sd_bus_message_append(reply,"as",2,"actions","body"):
+                            sd_bus_message_append(reply,"u",uint32_t(999));
+                        if(status>=0)status=sd_bus_send(attacker.bus,reply,nullptr);
+                        if(status>=0)status=sd_bus_flush(attacker.bus);
+                        sd_bus_message_unref(reply);sd_bus_message_unref(m);
+                        failed=status<0;forged=!failed;return true;
+                    }
+                    sd_bus_message_unref(m);
+                }
+                return false;
+            });
+            return observed&&forged&&!failed;
+        };
+        const auto sendSignal=[&](const QDBusConnection &sender,const char *member,uint id,const QVariant &value){
+            // MyWM addresses action signals to the sender that submitted
+            // Notify. Test the same direct delivery, not only broadcasts.
+            if(!owner.lastCaller.startsWith(':'))return false;
+            auto msg=QDBusMessage::createTargetedSignal(owner.lastCaller,path,service,QString::fromLatin1(member));
+            msg.setArguments({QVariant::fromValue(id),value});
+            return sender.send(msg);
+        };
+        const auto sendAction=[&](uint id){
+            return sendSignal(ownerBus,"ActionInvoked",id,QString("default"));
+        };
+        const auto attackerName=QStringLiteral("myterm-private-notification-targeted-spoof");
+        auto attackerBus=QDBusConnection::connectToBus(QDBusConnection::SessionBus,attackerName);
+        if(!attackerBus.isConnected())return false;
+        QString observedToken;
+        unsigned activations=0;
+        auto previousActivate=notices_.activate;
+        QScopedValueRollback<std::function<void(uint32_t,const QString&)>> capture(notices_.activate,
+            [&](uint32_t pane,const QString &token){
+                ++activations;observedToken=token;
+                if(previousActivate)previousActivate(pane,token);
+            });
+        newTab(1,true);auto *origin=activeView();
+        newTab(1,true);auto *other=activeView();
+        if(!origin||!other||origin==other)return false;
+        if(!origin->sendInput("printf '\\033]777;notify;owner switch;Ready & <done>\\007'\n")||
+           !wait([&]{return owner.delayedCapabilities.has_value();})||!forge("GetCapabilities",true))return false;
+        settle();
+        // Either reject counterfeit and accept the real markup capabilities,
+        // or reject counterfeit and fail safe to escaped. Never send literal.
+        if(!owner.releaseCapabilities(ownerBus)||!wait([&]{return owner.delayedNotice.has_value();})||
+           !owner.correct||!forge("Notify",false))return false;
+        settle();
+        const auto originalCaller=owner.lastCaller;
+        if(!sendAction(999))return false;
+        settle();
+        if(activeView()!=other||!owner.releaseNotice(ownerBus))return false;
+        settle();
+        // A new authentic receipt must still route after this entire episode.
+        owner.holdNotice=false;
+        if(!origin->sendInput("printf '\\033]777;notify;owner switch;Ready & <done>\\007'\n")||
+           !wait([&]{return owner.received==2;}))return false;
+        settle();
+        if(owner.lastCaller!=originalCaller||
+           !sendSignal(ownerBus,"ActivationToken",2,QString("private-fixture-token")))return false;
+        settle();
+        // The unrelated sender must neither overwrite a real token nor
+        // remove a genuine receipt via an untrusted targeted close.
+        if(!sendSignal(attackerBus,"ActivationToken",2,QString("untrusted-token"))||
+           !sendSignal(attackerBus,"NotificationClosed",2,QVariant::fromValue(uint(2))))return false;
+        settle();
+        if(!sendAction(2)||!wait([&]{return activeView()==origin;})||
+           activations!=1||observedToken!="private-fixture-token")return false;
+        // An authentic daemon close must invalidate a different live route.
+        if(!origin->sendInput("printf '\\033]777;notify;owner switch;Ready & <done>\\007'\n")||
+           !wait([&]{return owner.received==3;}))return false;
+        settle();newTab(1,true);auto *last=activeView();
+        if(!last||last==origin||
+           !sendSignal(ownerBus,"NotificationClosed",3,QVariant::fromValue(uint(2))))return false;
+        settle();
+        if(!sendAction(3))return false;
+        settle();
+        if(activeView()!=last||activations!=1)return false;
+        ownerBus.unregisterService(service);ownerBus.unregisterObject(path);
+        QDBusConnection::disconnectFromBus(ownerName);
+        QDBusConnection::disconnectFromBus(attackerName);
+        if(owner.correct)fprintf(stderr,"MyTerm real same-cookie capability and Notify spoof rejection, valid next action PASS\n"
+            "MyTerm targeted authentic token/action/close and spoofed signals PASS\n");
+        return owner.correct;
+    }
+    static bool verifyNotificationTransportReconnect(){
+        // Only called from the private notification fixture. Start and stop
+        // two test-owned brokers; never stop the surrounding test session.
+        const QString service="org.freedesktop.Notifications",path="/org/freedesktop/Notifications";
+        struct RestoreAddress {
+            QByteArray original=qgetenv("DBUS_SESSION_BUS_ADDRESS");
+            ~RestoreAddress(){qputenv("DBUS_SESSION_BUS_ADDRESS",original);}
+        } restore;
+        struct Broker {
+            QProcess process;
+            QByteArray address;
+            bool start(){
+                process.start("dbus-daemon",{"--session","--nofork","--print-address=1"});
+                if(!process.waitForStarted(1000))return false;
+                QElapsedTimer timer;timer.start();
+                while(!process.canReadLine()&&timer.elapsed()<1000)process.waitForReadyRead(100);
+                address=process.readLine().trimmed();
+                return !address.isEmpty()&&qputenv("DBUS_SESSION_BUS_ADDRESS",address);
+            }
+            bool stop(){
+                if(process.state()==QProcess::NotRunning)return true;
+                process.terminate();
+                return process.waitForFinished(1000);
+            }
+            ~Broker(){
+                if(!stop()){process.kill();process.waitForFinished(1000);}
+            }
+        } first,second;
+        const auto wait=[](auto condition){
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<1800){
+                QCoreApplication::processEvents();
+                if(condition())return true;
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        const auto settle=[]{
+            QElapsedTimer timer;timer.start();
+            while(timer.elapsed()<120){QCoreApplication::processEvents();QThread::msleep(5);}
+        };
+        if(!first.start())return false;
+        const QString firstName="myterm-private-reconnect-first",secondName="myterm-private-reconnect-second";
+        auto firstBus=QDBusConnection::connectToBus(QString::fromUtf8(first.address),firstName);
+        TestNotificationSink oldOwner;
+        oldOwner.markup=true;oldOwner.switchFixture=true;
+        if(!firstBus.isConnected()||!firstBus.registerVirtualObject(path,&oldOwner)||
+           !firstBus.registerService(service))return false;
+        NotificationRouter router;
+        uint32_t activated=0;
+        router.live=[](uint32_t pane){return pane==101||pane==202;};
+        router.activate=[&](uint32_t pane,const QString&){activated=pane;};
+        router.send(101,"owner switch","Ready & <done>");
+        if(!wait([&]{return oldOwner.received==1;}))return false;
+        settle();
+        oldOwner.holdNotice=true;
+        router.send(101,"owner switch","Ready & <done>");
+        if(!wait([&]{return oldOwner.delayedNotice.has_value();})||!first.stop())return false;
+        // Process actual native socket disconnect with one unresolved call
+        // and one confirmed receipt, without a production test escape hatch.
+        settle();
+        QDBusConnection::disconnectFromBus(firstName);
+        if(!second.start())return false;
+        auto secondBus=QDBusConnection::connectToBus(QString::fromUtf8(second.address),secondName);
+        TestNotificationSink newOwner;
+        newOwner.markup=true;newOwner.switchFixture=true;newOwner.holdNotice=true;
+        if(!secondBus.isConnected()||!secondBus.registerVirtualObject(path,&newOwner)||
+           !secondBus.registerService(service))return false;
+        router.send(202,"owner switch","Ready & <done>");
+        if(!wait([&]{return newOwner.delayedNotice.has_value();})||!newOwner.lastCaller.startsWith(':'))return false;
+        const auto action=[&]{
+            auto msg=QDBusMessage::createTargetedSignal(newOwner.lastCaller,path,service,"ActionInvoked");
+            msg.setArguments({QVariant::fromValue(uint(1)),QString("default")});
+            return secondBus.send(msg);
+        };
+        // New brokers can reuse both unique names and notification IDs.
+        // No old receipt may survive until the new actual ID is confirmed.
+        if(!action())return false;
+        settle();
+        if(activated||!newOwner.releaseNotice(secondBus))return false;
+        settle();
+        if(!action()||!wait([&]{return activated==202;})||!oldOwner.correct||!newOwner.correct)return false;
+        secondBus.unregisterObject(path);
+        QDBusConnection::disconnectFromBus(secondName);
+        if(!second.stop())return false;
+        fprintf(stderr,"MyTerm private broker disconnect, pending receipt retirement and reconnect PASS\n");
+        return true;
     }
     bool verifyFontTransitionReuse(){
         auto *first=activeView();if(!first||!first->fontIdentity()||visualSuspended_)return false;
@@ -4738,19 +5262,27 @@ int main(int argc, char **argv) {
         if(!iconTheme.isEmpty())fprintf(stderr,"MyTerm exact native seven menu icon pixmaps PASS (theme=%s)\n",qPrintable(iconTheme));
         return window.verifyLiveTheme()?0:1;
     }
+    if(damageTesting&&qEnvironmentVariable("MYTERM_TEST_SCROLL_THUMB_ONLY")=="1"){
+        auto *view=window.activeView();if(!view||!view->ready())return 1;
+        return view->verifyLongHistoryScrollThumb()?0:1;
+    }
     if(damageTesting) {
         auto *view=window.activeView();if(!view||!view->ready())return 1;
-        return view->verifyBrailleGrid()&&view->verifyBlockGrid()&&view->verifyBlockPreview()&&view->verifyDamagePainting()&&view->verifyGraphemeOverflow()&&view->verifyStaticImageDamage()?0:1;
+        if(qEnvironmentVariable("MYTERM_TEST_CURSOR_COLOR_ONLY")=="1")return view->verifyCursorColor()?0:1;
+        return view->verifyBrailleGrid()&&view->verifyBlockGrid()&&view->verifyBlockPreview()&&view->verifyDamagePainting()&&view->verifyGraphemeOverflow()&&view->verifyStaticImageDamage()&&view->verifyCursorColor()?0:1;
     }
     if(notificationTesting) {
-        auto bus=QDBusConnection::sessionBus();
-        if(!bus.registerService("org.freedesktop.Notifications") || !bus.registerVirtualObject("/org/freedesktop/Notifications",&sink))return 2;
+        // Separate authentic private service owner, like a desktop daemon,
+        // so method receipts have the real unique D-Bus sender.
+        auto bus=QDBusConnection::connectToBus(QDBusConnection::SessionBus,"myterm-private-notification-owner");
+        if(!bus.isConnected()||!bus.registerService("org.freedesktop.Notifications") || !bus.registerVirtualObject("/org/freedesktop/Notifications",&sink))return 2;
         auto *view=window.activeView();if(!view||!view->ready())return 1;
         QTimer::singleShot(80,view,[view] {
-            view->sendInput("printf '\\033]9;fixture-one\\007\\033]777;notify;Codex <done> & ready;fixture-two\\007\\033]99;;fixture-three\\007\\033]9;4;1;50\\007\\007'\n");
+            view->sendInput("printf '\\033]9;fixture-one\\007\\033]777;notify;Codex <done> & ready;fixture-two & <done>\\007\\033]99;;fixture-three\\007\\033]9;4;1;50\\007\\007'\n");
         });
-        QTimer::singleShot(700,&window,[&sink,&window] {
-            if(sink.correct && sink.received==3 && Window::verifyNotificationReceiptBounds() && window.verifyNotificationActions(sink)){
+        QTimer::singleShot(700,&window,[&sink,&window,bus] {
+            if(sink.correct && sink.received==3 && Window::verifyNotificationReceiptBounds() && window.verifyNotificationActions(sink,bus)
+               && window.verifyNotificationOwnerChange(sink,bus)&&window.verifyNotificationBufferedOwnerChange()&&window.verifyNotificationSpoof()&&Window::verifyNotificationTransportReconnect()){
                 fprintf(stderr,"MyTerm real D-Bus notification text and stable hidden pane action PASS\n");QCoreApplication::exit(0);
             }
             else{fprintf(stderr,"MyTerm notification failure count=%d correct=%d\n",sink.received,int(sink.correct));QCoreApplication::exit(1);}

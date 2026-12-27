@@ -1004,6 +1004,9 @@ impl Backend {
                     colors.palette = std::array::from_fn(|i| rgb(default_color(i)));
                 }
                 m.default_bg = rgb32(colors.background);
+                if colors.cursor_has_value {
+                    m.cursor_color = crate::MYTERM_CURSOR_COLOR_EXPLICIT | rgb32(colors.cursor);
+                }
                 let blank = MytermCell {
                     fg: rgb32(colors.foreground),
                     bg: rgb32(colors.background),
@@ -2922,6 +2925,41 @@ mod converter_bench {
             3,
             "full terminal reset restores configured beam"
         );
+    }
+    #[test]
+    fn stationary_osc_cursor_color_is_optional_and_does_not_dirty_text() {
+        let size = Size::new(80, 25).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut b = Backend::new(size, 0, shared).unwrap();
+        let mut cells = vec![MytermCell::default(); 80 * 25];
+        let mut m = MytermSnapshot::default();
+        let mut damage = [0u64; 4];
+        let mut spans = [MytermDamageSpan::default(); 256];
+        let snapshot = |b: &mut Backend, cells: &mut Vec<MytermCell>, m: &mut MytermSnapshot,
+                        damage: &mut [u64; 4], spans: &mut [MytermDamageSpan; 256], force| {
+            assert_eq!(unsafe { b.snapshot_detail(cells.as_mut_ptr(), cells.len(), m,
+                damage.as_mut_ptr(), spans.as_mut_ptr(), force) }, cells.len());
+        };
+        b.write(b"\x1b[3;3H\x1b[6 q");
+        snapshot(&mut b, &mut cells, &mut m, &mut damage, &mut spans, true);
+        let initial = (m.cursor_col, m.cursor_row, m.cursor_shape);
+        assert_eq!(initial, (2, 2, 3));
+        assert_eq!(m.cursor_color, 0);
+        let prior = cells.clone();
+        for (sequence, expected) in [
+            (b"\x1b]12;#ff1234\x07".as_slice(), crate::MYTERM_CURSOR_COLOR_EXPLICIT | 0xff1234),
+            (b"\x1b]12;#000000\x1b\\".as_slice(), crate::MYTERM_CURSOR_COLOR_EXPLICIT),
+            (b"\x1b]112\x07".as_slice(), 0),
+        ] {
+            // Exercise the real incremental render state, keeping the
+            // cursor perfectly stationary and all text cells identical.
+            b.write(sequence);
+            snapshot(&mut b, &mut cells, &mut m, &mut damage, &mut spans, false);
+            assert_eq!((m.cursor_col, m.cursor_row, m.cursor_shape), initial);
+            assert_eq!(m.cursor_color, expected);
+            assert_eq!(cells, prior);
+            assert!(spans.iter().all(|span| span.first >= span.last));
+        }
     }
     #[test]
     fn fast_converter_matches_reference() {

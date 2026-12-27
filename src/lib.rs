@@ -60,6 +60,8 @@ pub struct MytermCell {
     pub combining: [u32; 2],
 }
 
+pub const MYTERM_CURSOR_COLOR_EXPLICIT: u32 = 1 << 24;
+
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct MytermSnapshot {
@@ -80,8 +82,16 @@ pub struct MytermSnapshot {
     pub selection_visible:u32,
     pub selection_first:u32,
     pub selection_last:u32,
+    // Uses the existing alignment slot before generation. Explicit black
+    // is representable, while zero preserves the established fallback.
+    pub cursor_color:u32,
     pub generation:u64,
 }
+const _: () = {
+    assert!(std::mem::size_of::<MytermSnapshot>() == 80);
+    assert!(std::mem::offset_of!(MytermSnapshot, cursor_color) == 68);
+    assert!(std::mem::offset_of!(MytermSnapshot, generation) == 72);
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
