@@ -208,6 +208,21 @@ unsafe extern "C" fn render_hold(terminal: GhosttyTerminal, userdata: *mut c_voi
         s.signal_render();
     }
 }
+// The caller has bounded the borrowed source bytes. If that bound, rather
+// than the source, ended mid-scalar, omit only the incomplete UTF-8 prefix.
+// A complete scalar uses at most four bytes, so inspect at most three
+// suffix bytes; malformed complete input still uses normal lossy decoding.
+fn trim_truncated_utf8_tail(bytes:&[u8],truncated:bool)->&[u8]{
+    if truncated {
+        for length in 1..=bytes.len().min(3) {
+            let tail=&bytes[bytes.len()-length..];
+            if std::str::from_utf8(tail).is_err_and(|e|e.valid_up_to()==0&&e.error_len().is_none()) {
+                return &bytes[..bytes.len()-length];
+            }
+        }
+    }
+    bytes
+}
 // Copy borrowed notification text synchronously; strip controls and bound
 // malicious PTY output before passing anything to the desktop notification bus.
 unsafe fn notification_text(v: GhosttyString, max: usize) -> String {
@@ -215,6 +230,7 @@ unsafe fn notification_text(v: GhosttyString, max: usize) -> String {
         return String::new();
     }
     let bytes = unsafe { std::slice::from_raw_parts(v.ptr, v.len.min(max)) };
+    let bytes=trim_truncated_utf8_tail(bytes,v.len>max);
     let mut result = String::new();
     for ch in String::from_utf8_lossy(bytes).chars() {
         if (ch.is_control() && ch != '\n' && ch != '\t') || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
@@ -276,6 +292,7 @@ fn note_title(term:GhosttyTerminal,shared:&Shared){
     let mut clean=[0u8;256];let mut n=0;
     if raw.len>0&&!raw.ptr.is_null(){
         let bytes=unsafe{std::slice::from_raw_parts(raw.ptr,raw.len.min(256))};
+        let bytes=trim_truncated_utf8_tail(bytes,raw.len>256);
         for ch in String::from_utf8_lossy(bytes).chars(){
             if ch.is_control()||matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {continue;}
             let len=ch.len_utf8();if n+len>clean.len(){break;}
@@ -1899,6 +1916,89 @@ mod tests {
         assert_eq!(b.render.as_ref().unwrap().state,replacement);
         assert_eq!(b.render.as_ref().unwrap().boundary_state,BoundaryState::Ready);
     }
+    #[test]
+    fn native_osc_title_does_not_corrupt_utf8_at_bounded_prefix(){
+        let mut b=backend();
+        let title="x".repeat(253);
+        b.write(format!("\x1b]2;{title}😀\x07").as_bytes());
+        {
+            let mailbox=mutex(&b.shared.title);
+            assert!(mailbox.changed);
+            assert_eq!(mailbox.value,title,"bounded valid OSC title produced a partial scalar replacement");
+        }
+        // A whole 4-byte scalar at the edge must survive; title control
+        // filtering and same-value edge suppression remain in force.
+        let title=format!("{}😀","y".repeat(252));
+        {mutex(&b.shared.title).changed=false;}
+        b.write(format!("\x1b]2;{title}\x07").as_bytes());
+        {let m=mutex(&b.shared.title);assert!(m.changed);assert_eq!(m.value,title);}
+        {mutex(&b.shared.title).changed=false;}
+        b.write(format!("\x1b]2;{title}\x07").as_bytes());
+        assert!(!mutex(&b.shared.title).changed);
+    }
+
+    #[test]
+    fn native_osc_notice_does_not_corrupt_utf8_at_bounded_prefix(){
+        let mut b=backend();
+        let title="x".repeat(253);
+        b.write(format!("\x1b]777;notify;{title}😀;message\x07").as_bytes());
+        {
+            let mut notices=mutex(&b.shared.notices);
+            assert_eq!(notices.pending.len(),1);
+            let n=notices.pending.pop_front().unwrap();
+            assert_eq!(n.kind,1);
+            assert_eq!(n.body,"message");
+            assert_eq!(n.title,title,"bounded valid OSC notice produced a partial scalar replacement");
+        }
+        let full=format!("{}😀","y".repeat(252));
+        b.write(format!("\x1b]777;notify;{full};whole scalar\x07").as_bytes());
+        let mut notices=mutex(&b.shared.notices);
+        let n=notices.pending.pop_front().unwrap();
+        assert_eq!(n.title,full);assert_eq!(n.body,"whole scalar");
+    }
+
+    #[test]
+    fn native_notice_callback_body_does_not_corrupt_utf8_at_bounded_prefix(){
+        // OSC 9/777 parsers have a separate 2048-byte capture cap; exercise
+        // the same desktop callback with an owned synthetic long body.
+        let b=backend();
+        let body="b".repeat(2045);
+        let raw=format!("{body}😀");
+        let notice=GhosttyTerminalDesktopNotification{
+            title:GhosttyString{ptr:b"title".as_ptr(),len:5},
+            body:GhosttyString{ptr:raw.as_ptr(),len:raw.len()},
+        };
+        unsafe{desktop_notice(b.term,Arc::as_ptr(&b.shared).cast_mut().cast(),&notice);}
+        let mut notices=mutex(&b.shared.notices);
+        let n=notices.pending.pop_front().unwrap();
+        assert_eq!(n.kind,1);assert_eq!(n.title,"title");
+        assert_eq!(n.body,body,"bounded valid callback body produced a partial scalar replacement");
+    }
+
+    #[test]
+    fn notice_utf8_caps_preserve_true_malformed_text_and_filter_policy(){
+        let clean=|bytes:&[u8],max|unsafe{notification_text(
+            GhosttyString{ptr:bytes.as_ptr(),len:bytes.len()},max)};
+        for cap in [256,2048]{
+            let prefix="a".repeat(cap-3);
+            let valid=format!("{prefix}😀");
+            assert_eq!(clean(valid.as_bytes(),cap),prefix);
+            let full=format!("{}😀","a".repeat(cap-4));
+            assert_eq!(clean(full.as_bytes(),cap),full);
+        }
+        // 1/2/3-byte prefixes of valid multibyte scalars are omitted only
+        // when the source is known to extend beyond the byte cap.
+        for (value,caps) in [("é",&[1usize][..]),("€",&[1,2][..]),("😀",&[1,2,3][..])]{
+            for &cap in caps {assert_eq!(clean(value.as_bytes(),cap),"");}
+        }
+        assert_eq!(clean(b"abc\xf0\x9f\x92",6),"abc�");
+        assert_eq!(clean(b"abc\xffdef",7),"abc�d"); // replacement may fill earlier
+        assert_eq!(clean(b"a\0\0\xffzTAIL",5),"a�z");
+        assert_eq!(clean(b"\0\xf0\x80Z",3),"�"); // invalid prefix is not a split valid scalar
+        assert_eq!(clean(b"\xff\0\0x\xf0\x9f\x98\x80",7),"�x");
+        assert_eq!(clean("a\u{202e}b\u{2066}c\n\t\u{0001}d".as_bytes(),32),"abc\n\td");
+    }
+
     #[test]
     fn real_color_scheme_version_title_and_reset_callbacks(){
         let mut b=backend();
