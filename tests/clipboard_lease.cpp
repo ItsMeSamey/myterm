@@ -76,10 +76,25 @@ int main(int argc,char **argv) {
         pane.dropPeer();
         if(attempt<3)CHECK(waitFor([&]{return pane.opened==old+attempt+1;}));
     }
-    pump(1000);
+    pump(20);
+    lease.retryOnUserInput(&pane);
     CHECK(pane.opened==old+3);
+    // Cooldown alone must never create a connection. A new input edge
+    // from the exact active pane, not from another pane, can retry.
+    pump(1600);
+    CHECK(pane.opened==old+3);
+    replacement.pid=pane.pid;
+    lease.retryOnUserInput(&replacement);
+    CHECK(pane.opened==old+3&&replacement.opened==0);
+    lease.retryOnUserInput(&pane);
+    CHECK(pane.opened==old+4&&pane.ack());
+    pump(20);
+    lease.retryOnUserInput(&pane);
+    CHECK(pane.opened==old+4&&!pane.eof());
     lease.select(nullptr);
+    CHECK(pane.eof());pane.dropPeer();
     fprintf(stderr,"CLIPBOARD_LEASE rapid ACK/EOF three-attempt bound PASS\n");
+    fprintf(stderr,"CLIPBOARD_LEASE only eligible input after cooldown recovers exhausted lease PASS\n");
 
     // A silent peer must be closed after the actual ACK timeout, not
     // retained indefinitely or mistaken for a stable epoch. Release the
@@ -92,9 +107,20 @@ int main(int argc,char **argv) {
         pane.dropPeer();
         if(attempt<3)CHECK(waitFor([&]{return pane.opened==silent+attempt+1;}));
     }
-    pump(350);
+    pump(1600);
+    CHECK(pane.opened==silent+3);
+    // A now-retired or different PTY must not rearm the old lease, even
+    // after the elapsed cooldown and even for the same pane object.
+    pane.pid=0;
+    lease.retryOnUserInput(&pane);
+    CHECK(pane.opened==silent+3);
+    pane.pid=202;
+    lease.retryOnUserInput(&pane);
     CHECK(pane.opened==silent+3);
     lease.select(nullptr);
+    pane.pid=101;
+    lease.retryOnUserInput(&pane);
+    CHECK(pane.opened==silent+3);
     fprintf(stderr,"CLIPBOARD_LEASE no-ACK timeout closes peer and bounds three attempts PASS\n");
 
     // A pending ACK for an old identity cannot revive it or retry against a
