@@ -204,6 +204,9 @@ impl MytermPaneUi {
     fn drag_threshold(&self,e:&MytermPaneMouseEvent)->bool{
         self.pending_select.is_some_and(|(x,y)|(e.x-x).abs()+(e.y-y).abs()>=f64::from(e.drag_distance.max(1)))
     }
+    fn lost_local_drag(&self,e:&MytermPaneMouseEvent)->bool{
+        e.kind==MOUSE_MOVE&&self.dragging&&self.local_buttons&LEFT!=0&&e.buttons&LEFT==0
+    }
     // Qt sends a double-click in place of the second press. Its owner
     // must agree with the other buttons and the selection lock decision.
     fn app_owns_gesture(&self, e: &MytermPaneMouseEvent) -> bool {
@@ -285,6 +288,12 @@ impl MytermPaneUi {
                     }else if self.drag_threshold(e){
                         self.pending_select=None;self.dragging=true;op=SelectOp::BeginDrag(index_at(e));
                     }
+                    plan.handled=1;
+                } else if self.lost_local_drag(e) {
+                    // The release was missed. Keep the last actual
+                    // selected endpoint, but retire only LEFT capture.
+                    // A buttonless move must never extend/autoscroll it.
+                    self.dragging=false;self.local_buttons&=!LEFT;
                     plan.handled=1;
                 } else if self.dragging && self.local_buttons & LEFT != 0 && e.buttons & LEFT != 0 {
                     op = SelectOp::Extend(index_at(e), false);
@@ -557,7 +566,9 @@ pub unsafe extern "C" fn myterm_pane_mouse(
             return -1;
         }
         let cancel_pending=p.pending_select.is_some()&&((e.kind==MOUSE_MOVE&&e.buttons&LEFT==0)||(e.kind==MOUSE_RELEASE&&!p.drag_threshold(e)));
-        let endpoint_event = !cancel_pending && (
+        // Missing release cleanup has no cell endpoint. Stale viewport
+        // geometry/generation must not keep a dead local capture alive.
+        let endpoint_event = !cancel_pending && !p.lost_local_drag(e) && (
             (matches!(e.kind, MOUSE_PRESS | MOUSE_DOUBLE) && e.button == LEFT && !app)
                 || (matches!(e.kind, MOUSE_MOVE | MOUSE_RELEASE) && (p.dragging||p.pending_select.is_some())));
         let endpoint_after_scroll =
@@ -1331,6 +1342,111 @@ mod tests {
         e.kind=MOUSE_PRESS;e.buttons=LEFT;let(plan,op)=p.mouse(&e,true,&mut reports);assert_eq!((plan.reports,op),(1,SelectOp::Clear));
         e.kind=MOUSE_RELEASE;e.buttons=0;assert_eq!(p.mouse(&e,false,&mut reports).0.reports,1);
     }
+    #[test]
+    fn lost_local_drag_button_stops_autoscroll_and_releases_capture(){
+        let mut p=MytermPaneUi::default();
+        let mut reports=[MaybeUninit::<MytermPaneMouseReport>::uninit();64];
+        let mut e=MytermPaneMouseEvent{
+            kind:MOUSE_PRESS,button:LEFT,buttons:LEFT,mode:TRACKING,mods:CTRL|SHIFT,
+            cols:80,rows:24,cell_w:8,cell_h:16,drag_distance:8,x:8.,y:16.,..Default::default()
+        };
+        assert_eq!(p.mouse(&e,false,&mut reports).1,SelectOp::Arm(81));
+        e.kind=MOUSE_MOVE;e.button=0;e.x=40.;
+        assert_eq!(p.mouse(&e,false,&mut reports).1,SelectOp::BeginDrag(85));
+        assert!(p.dragging);
+        // Qt still delivers pointer motion after losing a release (e.g.
+        // capture loss). The buttons mask is authoritative, not the old
+        // local selection capture. Preserve the last actual selected cell.
+        e.buttons=0;e.mods=0;e.y=1000.;
+        let (plan,op)=p.mouse(&e,true,&mut reports);
+        assert_eq!((plan.autoscroll,p.dragging,p.local_buttons,op),
+                   (0,false,0,SelectOp::None),"buttonless move retained local drag capture");
+        e.kind=MOUSE_PRESS;e.button=LEFT;e.buttons=LEFT;e.y=16.;
+        let (plan,op)=p.mouse(&e,true,&mut reports);
+        assert_eq!((plan.reports,op),(1,SelectOp::Clear));
+        assert_eq!((p.app_buttons,p.local_buttons),(LEFT,0));
+        e.kind=MOUSE_RELEASE;e.buttons=0;
+        assert_eq!(p.mouse(&e,false,&mut reports).0.reports,1);
+        // A different captured button retains its owner until its own
+        // release; losing LEFT does not cancel the entire gesture.
+        e.kind=MOUSE_PRESS;e.button=LEFT;e.buttons=LEFT;e.mods=CTRL|SHIFT;e.x=8.;
+        assert!(matches!(p.mouse(&e,false,&mut reports).1,SelectOp::Arm(_)));
+        e.kind=MOUSE_MOVE;e.button=0;e.x=40.;
+        assert!(matches!(p.mouse(&e,false,&mut reports).1,SelectOp::BeginDrag(_)));
+        e.kind=MOUSE_PRESS;e.button=RIGHT;e.buttons=LEFT|RIGHT;
+        assert_eq!(p.mouse(&e,true,&mut reports).0.reports,0);
+        e.kind=MOUSE_MOVE;e.button=0;e.buttons=RIGHT;e.y=1000.;
+        let (plan,op)=p.mouse(&e,true,&mut reports);
+        assert_eq!((plan.autoscroll,p.dragging,p.local_buttons,op),(0,false,RIGHT,SelectOp::None));
+        e.kind=MOUSE_RELEASE;e.button=RIGHT;e.buttons=0;
+        p.mouse(&e,true,&mut reports);assert_eq!(p.local_buttons,0);
+    }
+
+    #[test]
+    fn lost_local_drag_cleanup_does_not_require_stale_endpoint_geometry(){
+        use crate::{Shared,Size,ghostty::Backend,MytermCell,MytermSnapshot};
+        use std::sync::{Arc,Mutex};
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let mut session=MytermSession{
+            terminal:Arc::new(Mutex::new(Backend::new(size,100,shared.clone()).unwrap())),
+            shared:shared.clone(),worker:None,shell_pid:0,clipboard_pty_verified:false,close_identity:None,
+        };
+        let mut pane=MytermPaneUi::default();
+        let mut plan=MytermPaneMousePlan::default();
+        let mut reports=[MaybeUninit::<MytermPaneMouseReport>::uninit();64];
+        let send=|p:&mut MytermPaneUi,s:&mut MytermSession,event:&MytermPaneMouseEvent,plan:&mut MytermPaneMousePlan,reports:&mut [MaybeUninit<MytermPaneMouseReport>;64]|unsafe{
+            myterm_pane_mouse(p,s,event,plan,reports.as_mut_ptr().cast(),64)
+        };
+        let snapshot=|s:&MytermSession|{
+            let mut t=mutex(&s.terminal);let size=t.viewport_size();
+            let mut cells=vec![MytermCell::default();(size.cols*size.rows) as usize];
+            let mut m=MytermSnapshot::default();
+            assert_eq!(unsafe{t.snapshot(cells.as_mut_ptr(),cells.len(),&mut m)},cells.len());
+            m
+        };
+        mutex(&session.terminal).write(b"\x1b[?1000h\x1b[?1006habcdefg");
+        let m=snapshot(&session);assert_ne!(m.generation,0);assert_ne!(m.mode&TRACKING,0);
+        let mut e=MytermPaneMouseEvent{
+            kind:MOUSE_PRESS,button:LEFT,buttons:LEFT,mode:m.mode,mods:CTRL|SHIFT,generation:m.generation,
+            cols:m.cols,rows:m.rows,cell_w:8,cell_h:16,drag_distance:8,x:8.,y:0.,..Default::default()
+        };
+        assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1);
+        e.kind=MOUSE_MOVE;e.button=0;e.x=40.;
+        assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1);
+        assert!(pane.dragging);assert_ne!(mutex(&session.terminal).selection_projection().visible,0);
+        // Native reflow invalidates presented dimensions, but cleanup is
+        // not a cell endpoint operation and must never be refused.
+        mutex(&session.terminal).resize(Size::new(9,4).unwrap()).unwrap();
+        let before=mutex(&session.terminal).selection_projection();
+        e.buttons=0;e.mods=0;e.y=1000.;
+        assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1,
+                   "stale-geometry buttonless move refused no-endpoint cleanup");
+        assert_eq!((pane.dragging,pane.local_buttons,plan.autoscroll,plan.reports),(false,0,0,0));
+        assert_eq!(mutex(&session.terminal).selection_projection(),before);
+        let m=snapshot(&session);assert_ne!(m.generation,e.generation);
+        assert_ne!(mutex(&session.terminal).selection_projection().visible,0);
+        e.kind=MOUSE_PRESS;e.button=LEFT;e.buttons=LEFT;e.x=8.;e.y=16.;
+        e.generation=m.generation;e.mode=m.mode;e.cols=m.cols;e.rows=m.rows;
+        assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1);
+        assert_eq!((pane.local_buttons,pane.app_buttons,plan.reports,plan.projection_valid,plan.selection.active),(0,LEFT,1,1,0));
+        assert!(!mutex(&session.terminal).selection_exists());
+        let report=unsafe{reports[0].assume_init()};
+        assert_eq!((report.action,report.button,report.pressed),(0,1,1));
+        // Actual live-mode encoder, with only an owned synthetic queue.
+        assert_eq!(unsafe{crate::myterm_mouse(&mut session,report.action,report.button,report.mods as u16,report.pressed!=0,report.x as f32,report.y as f32,8,16)},1);
+        let bytes:Vec<u8>=mutex(&shared.commands).input.drain(..).collect();
+        assert_eq!(bytes,b"\x1b[<0;2;2M");
+        e.kind=MOUSE_RELEASE;e.buttons=0;
+        assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1);
+        assert_eq!((pane.app_buttons,pane.local_buttons,plan.reports),(0,0,1));
+        let report=unsafe{reports[0].assume_init()};
+        assert_eq!((report.action,report.button,report.pressed),(1,1,0));
+        assert_eq!(unsafe{crate::myterm_mouse(&mut session,report.action,report.button,report.mods as u16,report.pressed!=0,report.x as f32,report.y as f32,8,16)},1);
+        let bytes:Vec<u8>=mutex(&shared.commands).input.drain(..).collect();
+        assert_eq!(bytes,b"\x1b[<0;2;2m");
+    }
+
     #[test]
     fn stale_new_mouse_gesture_does_not_steal_app_capture() {
         use crate::{Shared, Size, ghostty::Backend};
