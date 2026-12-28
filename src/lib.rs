@@ -599,6 +599,22 @@ fn compact_retained_history(
     }
 }
 
+// Close input admission before handing the retained terminal to the UI.
+// A pixel command accepted immediately before closure may never have been
+// consumed by the PTY loop, so reconcile the current intent in this
+// existing final model-lock scope. Later callers see the closed queue.
+fn close_worker_render(shared: &Shared, terminal: &Mutex<ghostty::Backend>) {
+    shared.close_commands();
+    let _snapshot_wake = SnapshotUnlockWake(shared);
+    let mut term = mutex(terminal);
+    term.release_hold();
+    if !shared.stop.load(Ordering::Acquire) {
+        let _ = term.refresh_cell_pixels();
+    }
+    let release = shared.pending_render_release();
+    if shared.consume_render_release(release) { term.release_render(); }
+}
+
 fn worker(
     mut master: File,
     mut child: Child,
@@ -774,14 +790,7 @@ fn worker(
             }
         }
     }
-    shared.close_commands();
-    {
-        let _snapshot_wake = SnapshotUnlockWake(&shared);
-        let mut term = mutex(&terminal);
-        term.release_hold();
-        let release = shared.pending_render_release();
-        if shared.consume_render_release(release) { term.release_render(); }
-    }
+    close_worker_render(&shared, &terminal);
     // Do not hold large history/images through child shutdown or an
     // unusually long kernel wait. Only a still-retained pane can upgrade
     // this weak reference during the final one-shot maintenance pass.
@@ -1428,23 +1437,31 @@ pub unsafe extern "C" fn myterm_set_cell_size(
     let Some(s) = (unsafe { session.as_ref() }) else {
         return 0;
     };
-    if width == 0 || height == 0 || width > 512 || height > 512 {
+    if width == 0 || height == 0 || width > 512 || height > 512
+        || s.shared.stop.load(Ordering::Acquire)
+    {
         return 0;
     }
     let value = (width << 16) | height;
     let old_pixels = s.shared.pixels.swap(value, Ordering::AcqRel);
     if old_pixels != value {
         let mut q = mutex(&s.shared.commands);
+        if s.shared.stop.load(Ordering::Acquire) {
+            let _ = s.shared.pixels.compare_exchange(value, old_pixels, Ordering::AcqRel, Ordering::Acquire);
+            return 0;
+        }
         if q.closed {
             drop(q);
-            if s.shared.exited.load(Ordering::Acquire) && !s.shared.stop.load(Ordering::Acquire) {
-                let size = *mutex(&s.shared.size);
-                if mutex(&s.terminal).resize(size).is_err() {
-                    let _ = s.shared.pixels.compare_exchange(value, old_pixels, Ordering::AcqRel, Ordering::Acquire);
-                    return 0;
-                }
-                s.shared.ready.signal();
+            // The active PTY loop is already retired even if the shell
+            // status has not yet been published. Never report success for
+            // an update that has no worker left to consume it.
+            let mut terminal = mutex(&s.terminal);
+            if s.shared.stop.load(Ordering::Acquire) || terminal.refresh_cell_pixels().is_err() {
+                let _ = s.shared.pixels.compare_exchange(value, old_pixels, Ordering::AcqRel, Ordering::Acquire);
+                return 0;
             }
+            drop(terminal);
+            s.shared.ready.signal();
         } else {
             q.pixels_changed = true;
             drop(q);

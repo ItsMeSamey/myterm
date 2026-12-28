@@ -656,6 +656,19 @@ impl Backend {
         self.account_images(false);
         Ok(())
     }
+    // Pixel intent can arrive as the PTY command queue retires. Use the
+    // actual retained grid, and do not reflow it again if the worker (or a
+    // concurrent late caller) already applied the current cell dimensions.
+    pub(super) fn refresh_cell_pixels(&mut self) -> io::Result<()> {
+        let size = self.viewport_size();
+        let (w, h) = self.shared.cell_pixels();
+        if term_get::<u32>(self.term, GHOSTTY_TERMINAL_DATA_WIDTH_PX) == Some(size.cols * w)
+            && term_get::<u32>(self.term, GHOSTTY_TERMINAL_DATA_HEIGHT_PX) == Some(size.rows * h)
+        {
+            return Ok(());
+        }
+        self.resize(size)
+    }
     pub fn deadline(&self) -> Option<Instant> {
         [
             *mutex(&self.shared.hold),
@@ -1836,6 +1849,54 @@ fn read_placement(i: GhosttyRenderStateImageIterator) -> Option<Placement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retiring_pty_preserves_pixel_intent_on_both_sides_of_queue_close() {
+        let size = Size::new(8, 4).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let session = crate::MytermSession {
+            terminal: Arc::new(std::sync::Mutex::new(Backend::new(size, 32, shared.clone()).unwrap())),
+            shared: shared.clone(), worker: None, shell_pid: 0,
+            clipboard_pty_verified: false, close_identity: None,
+        };
+        let ptr = (&session as *const crate::MytermSession).cast_mut();
+        let native = || {
+            let b = mutex(&session.terminal);
+            (
+                term_get::<u32>(b.term, GHOSTTY_TERMINAL_DATA_WIDTH_PX).unwrap(),
+                term_get::<u32>(b.term, GHOSTTY_TERMINAL_DATA_HEIGHT_PX).unwrap(),
+                b.viewport_size(),
+                b.generation,
+            )
+        };
+        assert_eq!((native().0, native().1), (64, 64));
+        // A real accepted command may be pending when the shell exits.
+        assert_eq!(unsafe { crate::myterm_set_cell_size(ptr, 10, 20) }, 1);
+        assert!(mutex(&shared.commands).pixels_changed);
+        assert_eq!((native().0, native().1), (64, 64));
+        crate::close_worker_render(&shared, &session.terminal);
+        assert!(mutex(&shared.commands).closed);
+        assert!(!shared.exited.load(Ordering::Acquire));
+        let first = native();
+        assert_eq!((first.0, first.1, first.2.cols, first.2.rows), (80, 80, 8, 4));
+        // The interval between queue closure and exit publication also
+        // admits new pixel intent synchronously on the retained backend.
+        assert_eq!(unsafe { crate::myterm_set_cell_size(ptr, 12, 24) }, 1);
+        let second = native();
+        assert_eq!((second.0, second.1, second.2.cols, second.2.rows), (96, 96, 8, 4));
+        assert_ne!(first.3, second.3);
+        // Exact current pixels are a no-op, not another native reflow.
+        mutex(&session.terminal).refresh_cell_pixels().unwrap();
+        assert_eq!(native().3, second.3);
+        crate::publish_exit(&shared, None);
+        assert_eq!(unsafe { crate::myterm_set_cell_size(ptr, 14, 28) }, 1);
+        assert_eq!((native().0, native().1), (112, 112));
+        // A logically retired pane must not accept a pixel mutation.
+        shared.stop.store(true, Ordering::Release);
+        let retired = native();
+        assert_eq!(unsafe { crate::myterm_set_cell_size(ptr, 16, 32) }, 0);
+        assert_eq!((native().0, native().1, native().3), (retired.0, retired.1, retired.3));
+        assert_eq!(shared.cell_pixels(), (14, 28));
+    }
     fn backend() -> Backend {
         let size = Size::new(80, 25).unwrap();
         let shared = Arc::new(Shared::new(size).unwrap());
