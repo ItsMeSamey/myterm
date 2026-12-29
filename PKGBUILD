@@ -112,7 +112,9 @@ package() {
     local shared_ui
     shared_ui=$(stage_shared_ui) || return 1
     install -Dm644 packaging/myterm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
-    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    if [[ "${MY_LOCAL_PACKAGE:-0}" != 1 ]]; then
+        install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    fi
     install -Dm644 packaging/THIRD_PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY.md"
     install -Dm644 "$shared_ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/native-ui-MyTed-MIT"
     install -Dm644 "$shared_ui/qt/licenses/MyVid-MIT.txt" "$pkgdir/usr/share/licenses/$pkgname/native-ui-MyVid-MIT"
@@ -142,4 +144,10 @@ package() {
         done
     done
     [ "$dep_notices" -gt 0 ] || return 1
+    if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
+        python3 packaging/local_notice_store.py \
+            --stage-root "$pkgdir" --notice-root "$pkgdir/usr/share/licenses/$pkgname" \
+            --external "$MY_LOCAL_NOTICE_DIR" --package "$pkgname" \
+            --exclude-root "$srcdir" --exclude-root "$HOME/.tmp" --exclude-root "$PWD/.tmp" || return 1
+    fi
 }
