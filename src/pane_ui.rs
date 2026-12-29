@@ -3,9 +3,11 @@
 use crate::ghostty_ffi::*;
 use crate::history_selection::SelectOp;
 use crate::{
-    MytermNotice, MytermSession, mutex, myterm_foreground_codex, myterm_input, myterm_key,
+    MytermNotice, MytermSession, mutex, myterm_foreground_codex, myterm_input,
     myterm_scroll_bottom, myterm_take_notification,
 };
+use crate::ghostty::KeyAdmission;
+#[cfg(test)] use crate::myterm_key;
 use std::mem::MaybeUninit;
 use std::time::{Duration, Instant};
 const SHIFT: u32 = 1;
@@ -87,8 +89,9 @@ pub struct MytermPaneMousePlan {
 }
 #[derive(Default)]
 struct KeyBits([u64; 3]);
+const _: () = assert!(KeyBits::LIMIT <= 192);
 impl KeyBits {
-    const LIMIT: usize = 176;
+    const LIMIT: usize = GHOSTTY_KEY_PASTE as usize + 1;
     fn get(&self, i: usize) -> bool {
         i < Self::LIMIT && self.0[i / 64] & (1 << (i % 64)) != 0
     }
@@ -101,9 +104,6 @@ impl KeyBits {
                 self.0[i / 64] &= !bit;
             }
         }
-    }
-    fn clear(&mut self) {
-        self.0.fill(0);
     }
 }
 pub struct MytermPaneUi {
@@ -123,7 +123,7 @@ pub struct MytermPaneUi {
     wheel_pixel: (i32, i32),
     keys_down: KeyBits,
     keys_reported: KeyBits,
-    key_bases: [u32; 176],
+    key_bases: [u32; KeyBits::LIMIT],
 }
 impl Default for MytermPaneUi {
     fn default() -> Self {
@@ -144,7 +144,7 @@ impl Default for MytermPaneUi {
             wheel_pixel: (0, 0),
             keys_down: KeyBits::default(),
             keys_reported: KeyBits::default(),
-            key_bases: [0; 176],
+            key_bases: [0; KeyBits::LIMIT],
         }
     }
 }
@@ -729,32 +729,26 @@ pub unsafe extern "C" fn myterm_pane_key_send(
     text: *const u8,
     len: usize,
 ) -> i32 {
-    let Some(p) = (unsafe { p.as_mut() }) else {
-        return -1;
-    };
+    let (Some(p),Some(s)) = (unsafe { p.as_mut() },unsafe { session.as_ref() }) else { return -1; };
+    if !(1..=2).contains(&action) || len > 1024 || len > 0 && text.is_null() { return -1; }
+    let text = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(text,len) } };
     let owner = held_key(p, key);
     let i = owner as usize;
     let reported = p.keys_reported.get(i);
-    // Only the changed-alias path needs an ownership decision. Check the
-    // live event mode and encode under the same terminal lock: a PTY mode
-    // transition must not race the decision. Legacy repeat keeps its current
-    // logical meaning; Kitty repeat keeps the original reported identity.
-    let rc = if reported && owner != key {
-        let Some(s) = (unsafe { session.as_ref() }) else { return -1; };
-        if len > 1024 || len > 0 && text.is_null() { return -1; }
-        let text = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(text,len) } };
+    let rc = {
         let mut term = mutex(&s.terminal);
-        if term.kitty_keyboard() & 2 != 0 {
-            // Validate the borrowed event even though the changed alias's
-            // text is not part of this held key's protocol identity.
+        // Mode and encoding are one terminal-lock decision. A held reported
+        // alias never acquires a second protocol identity or reservation.
+        if reported && owner != key && term.kitty_keyboard() & 2 != 0 {
             if std::str::from_utf8(text).is_err() || text.iter().any(|b| *b < 0x20 || *b == 0x7f)
                 || base != 0 && char::from_u32(base).is_none() { return -1; }
             term.key_input(action, owner, mods, consumed, p.key_bases[i], &[])
         } else {
-            term.key_input(action, key, mods, consumed, base, text)
+            let admission = if !reported && key > 0 && (key as usize) < KeyBits::LIMIT {
+                KeyAdmission::NewOwner
+            } else { KeyAdmission::Untracked };
+            term.key_input_admitted(action,key,mods,consumed,base,text,admission)
         }
-    } else {
-        unsafe { myterm_key(session, action, key, mods, consumed, base, text, len) }
     };
     if rc > 0 && key > 0 && (key as usize) < KeyBits::LIMIT && !reported {
         // Before event reporting is admitted the active logical key may
@@ -786,24 +780,24 @@ pub unsafe extern "C" fn myterm_pane_key_release(
     if i == 0 || i >= KeyBits::LIMIT || !p.keys_down.get(i) {
         return 0;
     }
+    release_key_owner(p, unsafe { session.as_ref() }, i, mods);
+    1
+}
+fn release_key_owner(p: &mut MytermPaneUi, session: Option<&MytermSession>, i:usize, mods:u16) {
     if p.keys_reported.get(i) {
-        unsafe {
-            myterm_key(
-                session,
-                0,
-                owner,
-                mods,
-                0,
-                p.key_bases[i],
-                std::ptr::null(),
-                0,
-            );
+        let Some(s) = session else { return; };
+        if !s.shared.stop.load(std::sync::atomic::Ordering::Acquire)
+            && !s.shared.exited.load(std::sync::atomic::Ordering::Acquire)
+            && mutex(&s.terminal).key_input_admitted(0,i as u32,mods,0,p.key_bases[i],&[],KeyAdmission::ReleaseOwner) <= 0 {
+            // An encoder/invariant failure must not silently forget the
+            // held recipient. Its next cleanup can retry; normal queue
+            // backpressure is handled by the admission-time reservation.
+            return;
         }
     }
     p.keys_down.set(i, false);
     p.keys_reported.set(i, false);
     p.key_bases[i] = 0;
-    1
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_release_keys(
@@ -813,25 +807,10 @@ pub unsafe extern "C" fn myterm_pane_release_keys(
     let Some(p) = (unsafe { p.as_mut() }) else {
         return;
     };
+    let session=unsafe{session.as_ref()};
     for i in 1..KeyBits::LIMIT {
-        if p.keys_reported.get(i) {
-            unsafe {
-                myterm_key(
-                    session,
-                    0,
-                    i as u32,
-                    0,
-                    0,
-                    p.key_bases[i],
-                    std::ptr::null(),
-                    0,
-                );
-            }
-        }
+        if p.keys_down.get(i) { release_key_owner(p,session,i,0); }
     }
-    p.keys_down.clear();
-    p.keys_reported.clear();
-    p.key_bases.fill(0);
 }
 // Local shortcut policy is keyed by normalized logical keys, not Qt enum values.
 pub const KEY_PROTOCOL: u32 = 0;
@@ -1409,6 +1388,62 @@ mod tests {
         e.kind=MOUSE_PRESS;e.buttons=LEFT;let(plan,op)=p.mouse(&e,true,&mut reports);assert_eq!((plan.reports,op),(1,SelectOp::Clear));
         e.kind=MOUSE_RELEASE;e.buttons=0;assert_eq!(p.mouse(&e,false,&mut reports).0.reports,1);
     }
+    #[test]
+    fn held_key_release_reservation_tracks_actual_pane_admission() {
+        use crate::{Shared,Size,ghostty::Backend,KEY_RELEASE_BYTES,INPUT_LIMIT,RESPONSE_LIMIT};
+        use std::sync::{Arc,Mutex};
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let mut session=MytermSession{
+            terminal:Arc::new(Mutex::new(Backend::new(size,100,shared.clone()).unwrap())),
+            shared:shared.clone(),worker:None,shell_pid:0,clipboard_pty_verified:false,close_identity:None,
+        };
+        let mut pane=MytermPaneUi::default();
+        let text=std::ptr::null();
+        let reserved=||mutex(&shared.commands).key_release_reserved;
+        let take=||mutex(&shared.commands).input.drain(..).collect::<Vec<u8>>();
+        mutex(&session.terminal).write(b"\x1b[>11u");
+        unsafe {
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,GHOSTTY_KEY_F1,0,0,0,text,0),2);
+            assert_eq!(reserved(),KEY_RELEASE_BYTES);
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,2,GHOSTTY_KEY_F1,0,0,0,text,0),2);
+            assert_eq!(reserved(),KEY_RELEASE_BYTES,"repeat double-reserved");
+            let first=take();
+            assert_eq!(first,b"\x1b[1;1:1P\x1b[1;1:2P");
+            assert!(shared.enqueue(&vec![b'x';INPUT_LIMIT],0));
+            assert!(shared.enqueue(&vec![b'r';RESPONSE_LIMIT],RESPONSE_LIMIT));
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,GHOSTTY_KEY_F2,0,0,0,text,0),0);
+            assert_eq!(reserved(),KEY_RELEASE_BYTES);
+            assert!(!pane.keys_down.get(GHOSTTY_KEY_F2 as usize));
+            assert_eq!(myterm_pane_key_release(&mut pane,&mut session,GHOSTTY_KEY_F1,0),1);
+            assert_eq!(reserved(),0);
+            let fifo=take();
+            assert_eq!(&fifo[INPUT_LIMIT+RESPONSE_LIMIT..],b"\x1b[1;1:3P");
+            assert_eq!(myterm_pane_key_release(&mut pane,&mut session,GHOSTTY_KEY_F1,0),0);
+            // Focus cleanup and protocol disable both consume exact owners.
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,GHOSTTY_KEY_F1,0,0,0,text,0),2);
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,GHOSTTY_KEY_F2,0,0,0,text,0),2);
+            assert_eq!(reserved(),2*KEY_RELEASE_BYTES);
+            let _=take();
+            mutex(&session.terminal).write(b"\x1b[<u");
+            myterm_pane_release_keys(&mut pane,&mut session);
+            assert_eq!(reserved(),0);assert!(take().is_empty());
+            // Force an invariant violation only in the owned test: a failed
+            // release must retain the recipient until the reservation is
+            // restored and cleanup can emit its original release.
+            mutex(&session.terminal).write(b"\x1b[>11u");
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,GHOSTTY_KEY_F1,0,0,0,text,0),2);
+            let _=take();
+            mutex(&shared.commands).key_release_reserved=0;
+            assert_eq!(myterm_pane_key_release(&mut pane,&mut session,GHOSTTY_KEY_F1,0),1);
+            assert!(pane.keys_reported.get(GHOSTTY_KEY_F1 as usize));assert!(take().is_empty());
+            mutex(&shared.commands).key_release_reserved=KEY_RELEASE_BYTES;
+            myterm_pane_release_keys(&mut pane,&mut session);
+            assert_eq!(reserved(),0);assert_eq!(take(),b"\x1b[1;1:3P");
+            assert!(!pane.keys_reported.get(GHOSTTY_KEY_F1 as usize));
+        }
+    }
+
     #[test]
     fn keypad_held_protocol_owner_survives_logical_transition() {
         use crate::{Shared,Size,ghostty::Backend};

@@ -2810,6 +2810,13 @@ impl Backend {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyAdmission {
+    Untracked,
+    NewOwner,
+    ReleaseOwner,
+}
+
 struct Keyboard {
     encoder: GhosttyKeyEncoder,
     event: GhosttyKeyEvent,
@@ -2950,7 +2957,21 @@ impl Backend {
         unshifted: u32,
         text: &[u8],
     ) -> i32 {
+        self.key_input_admitted(action,key,mods,consumed,unshifted,text,KeyAdmission::Untracked)
+    }
+    pub(super) fn key_input_admitted(
+        &mut self,
+        action: u32,
+        key: u32,
+        mods: u16,
+        consumed: u16,
+        unshifted: u32,
+        text: &[u8],
+        admission: KeyAdmission,
+    ) -> i32 {
         if action > 2
+            || (admission == KeyAdmission::ReleaseOwner && (action != GHOSTTY_KEY_ACTION_RELEASE || !text.is_empty()))
+            || (admission == KeyAdmission::NewOwner && action == GHOSTTY_KEY_ACTION_RELEASE)
             || key > GHOSTTY_KEY_PASTE as u32
             || text.len() > 1024
             || std::str::from_utf8(text).is_err()
@@ -2979,15 +3000,15 @@ impl Backend {
             text,
             |bytes| {
                 had_bytes = !bytes.is_empty();
-                bytes.is_empty()
-                    || shared.enqueue(
-                        bytes,
-                        if action == GHOSTTY_KEY_ACTION_RELEASE as u32 {
-                            RESPONSE_LIMIT
-                        } else {
-                            0
-                        },
-                    )
+                if admission == KeyAdmission::ReleaseOwner {
+                    shared.enqueue_held_key_release(bytes)
+                } else if bytes.is_empty() {
+                    true
+                } else if admission == KeyAdmission::NewOwner && kitty & 2 != 0 {
+                    shared.enqueue_reported_key(bytes)
+                } else {
+                    shared.enqueue(bytes, if action == GHOSTTY_KEY_ACTION_RELEASE as u32 { RESPONSE_LIMIT } else { 0 })
+                }
             },
         );
         let modifier = matches!(
@@ -3335,6 +3356,33 @@ mod keyboard_tests {
         b.write(b"\x1b[?1015l\x1b[?1005h");
         assert_eq!(event(&mut b, 0, 1, 0, true, 41., 101.), b"\x1b[M %&");
     }
+    #[test]
+    fn held_key_release_encoder_fits_reserved_slot() {
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let mut b=Backend::new(size,100,shared.clone()).unwrap();
+        let mut max=0;
+        // All event-report combinations, all physical enums, full modifier
+        // masks and maximum Unicode base. Releases have no associated text.
+        for flags in 1..32 {
+            if flags&2==0 { continue; }
+            b.write(format!("\x1b[>{flags}u").as_bytes());
+            for key in 1..=GHOSTTY_KEY_PASTE {
+                for mods in [0,1,2,4,8,16,32,63,1023] {
+                    for base in [0,'a' as u32,0x10ffff] {
+                        assert_eq!(b.key_input(0,key,mods,0,base,b""),1);
+                        let n=mutex(&shared.commands).input.drain(..).count();
+                        assert!(n<=crate::KEY_RELEASE_BYTES,"release exceeded bound: {key} {mods} {base} {flags} {n}");
+                        max=max.max(n);
+                    }
+                }
+            }
+            b.write(b"\x1b[<u");
+        }
+        assert!(max>0);
+        eprintln!("maximum observed release length: {max}");
+    }
+
     #[test]
     fn key_admission_does_not_republish_unchanged_active_viewport(){
         let size=Size::new(8,4).unwrap();

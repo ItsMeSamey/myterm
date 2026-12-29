@@ -47,6 +47,11 @@ const MAX_HISTORY: u32 = 10000;
 const HISTORY_CELLS: u32 = 2 * 1024 * 1024;
 const INPUT_LIMIT: usize = 64 * 1024;
 const RESPONSE_LIMIT: usize = 8 * 1024;
+// A held Kitty release has no associated text. The pinned encoder has at
+// most two u21 decimal fields, the modifiers, event type and CSI delimiters.
+// Reserve a conservative 32 bytes per admitted reportable physical key.
+const KEY_RELEASE_BYTES: usize = 32;
+const KEY_RELEASE_LIMIT: usize = ghostty_ffi::GHOSTTY_KEY_PASTE as usize * KEY_RELEASE_BYTES;
 const READ_CHUNK: usize = 16 * 1024;
 const UNKNOWN_EXIT: u32 = u32::MAX;
 
@@ -174,6 +179,7 @@ impl Wake {
 #[derive(Default)]
 struct Commands {
     input: VecDeque<u8>,
+    key_release_reserved: usize,
     input_epoch: u64, // each successful nonempty admission under the queue lock
     resize: Option<Size>,
     pixels_changed: bool,
@@ -334,6 +340,12 @@ impl Shared {
         (p >> 16, p & 65535)
     }
     fn enqueue(&self, bytes: &[u8], extra: usize) -> bool {
+        self.enqueue_reserving(bytes, extra, 0)
+    }
+    fn enqueue_reported_key(&self, bytes: &[u8]) -> bool {
+        self.enqueue_reserving(bytes, 0, KEY_RELEASE_BYTES)
+    }
+    fn enqueue_reserving(&self, bytes: &[u8], extra: usize, reserve: usize) -> bool {
         if self.stop.load(Ordering::Acquire) || self.exited.load(Ordering::Acquire) {
             return false;
         }
@@ -345,21 +357,50 @@ impl Shared {
         if queue.closed || bytes.len() > limit - queue.input.len().min(limit) {
             return false;
         }
-        // Amortize small writes while the PTY is backpressured. Grow only
-        // within the caller's bounded input/response budget, and reject
-        // allocation failure without aborting the terminal process.
-        let required = queue.input.len() + bytes.len();
+        let reserved = queue.key_release_reserved + reserve;
+        if reserved > KEY_RELEASE_LIMIT { return false; }
+        // Reserve storage at the first successful reported press, not at
+        // release time. Ordinary input and responses see only their own
+        // byte budget and must leave this capacity available to its owners.
+        let required = queue.input.len() + bytes.len() + reserved;
         if queue.input.capacity() < required {
             let target = required.max(queue.input.capacity().saturating_mul(2))
-                .max(1024).min(limit);
+                .max(1024).min(limit + reserved);
             let additional = target - queue.input.len();
             if queue.input.try_reserve_exact(additional).is_err() {
                 return false;
             }
         }
         queue.input.extend(bytes.iter().copied());
+        queue.key_release_reserved = reserved;
         // A wrapping counter invalidates an empty→admitted→drained ABA.
         // Equality could recur only after 2^64 admissions during one scan.
+        queue.input_epoch = queue.input_epoch.wrapping_add(1);
+        drop(queue);
+        self.command.signal();
+        true
+    }
+    fn enqueue_held_key_release(&self, bytes: &[u8]) -> bool {
+        if bytes.len() > KEY_RELEASE_BYTES { return false; }
+        let mut queue = mutex(&self.commands);
+        // Exit/stop retires the recipient and its queue; there is no key
+        // owner to notify. Otherwise only an admitted owner may consume a
+        // slot, even if the application's mode now encodes no release bytes.
+        if queue.closed || self.stop.load(Ordering::Acquire) || self.exited.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(reserved) = queue.key_release_reserved.checked_sub(KEY_RELEASE_BYTES) else { return false; };
+        if queue.input.len() + bytes.len() + reserved > queue.input.capacity() {
+            return false;
+        }
+        queue.key_release_reserved = reserved;
+        if bytes.is_empty() {
+            if reserved == 0 && queue.input.is_empty() && queue.input.capacity() > 4096 {
+                queue.input = VecDeque::new();
+            }
+            return true;
+        }
+        queue.input.extend(bytes.iter().copied());
         queue.input_epoch = queue.input_epoch.wrapping_add(1);
         drop(queue);
         self.command.signal();
@@ -762,7 +803,7 @@ fn worker(
             }
             // Free exceptionally large paste storage once drained, don't keep
             // per-pane high-water buffers indefinitely.
-            if queue.input.is_empty() && queue.input.capacity() > 4096 {
+            if queue.input.is_empty() && queue.key_release_reserved == 0 && queue.input.capacity() > 4096 {
                 queue.input = VecDeque::new();
             }
         }
@@ -1625,6 +1666,53 @@ mod native_key;
 #[cfg(test)]
 mod command_queue_tests {
     use super::*;
+
+    #[test]
+    fn held_key_release_reservation_is_bounded_fifo_and_preallocated() {
+        let shared=Shared::new(Size::new(8,4).unwrap()).unwrap();
+        let owners=KEY_RELEASE_LIMIT/KEY_RELEASE_BYTES;
+        assert_eq!(mutex(&shared.commands).input.capacity(),0);
+        assert!(!shared.enqueue_held_key_release(b"orphan"));
+        for _ in 0..owners { assert!(shared.enqueue_reported_key(b"p")); }
+        assert!(!shared.enqueue_reported_key(b"excess"));
+        assert!(shared.enqueue(&vec![b'x';INPUT_LIMIT-owners],0));
+        assert!(shared.enqueue(&vec![b'r';RESPONSE_LIMIT],RESPONSE_LIMIT));
+        assert!(!shared.enqueue(b"x",0));
+        assert!(!shared.enqueue(b"r",RESPONSE_LIMIT));
+        let capacity=mutex(&shared.commands).input.capacity();
+        assert_eq!(mutex(&shared.commands).key_release_reserved,KEY_RELEASE_LIMIT);
+        assert!(capacity<=INPUT_LIMIT+RESPONSE_LIMIT+KEY_RELEASE_LIMIT);
+        assert!(!shared.enqueue_held_key_release(&[b'o';KEY_RELEASE_BYTES+1]));
+        for i in 0..owners {
+            assert!(shared.enqueue_held_key_release(&[b'k';KEY_RELEASE_BYTES]));
+            let q=mutex(&shared.commands);
+            assert_eq!(q.input.capacity(),capacity,"release allocated after press");
+            assert_eq!(q.key_release_reserved,KEY_RELEASE_LIMIT-(i+1)*KEY_RELEASE_BYTES);
+        }
+        assert!(!shared.enqueue_held_key_release(b"orphan"));
+        let q=mutex(&shared.commands);
+        assert_eq!(q.input.len(),INPUT_LIMIT+RESPONSE_LIMIT+KEY_RELEASE_LIMIT);
+        assert!(q.input.iter().take(owners).all(|b|*b==b'p'));
+        assert!(q.input.iter().skip(owners).take(INPUT_LIMIT-owners).all(|b|*b==b'x'));
+        assert!(q.input.iter().skip(INPUT_LIMIT).take(RESPONSE_LIMIT).all(|b|*b==b'r'));
+        assert!(q.input.iter().skip(INPUT_LIMIT+RESPONSE_LIMIT).all(|b|*b==b'k'));
+        drop(q);
+        // A mode change may encode no release. It still retires its slot,
+        // doesn't wake the PTY, and can free a drained high-water queue.
+        let shared=Shared::new(Size::new(8,4).unwrap()).unwrap();
+        assert!(shared.enqueue_reported_key(b"p"));
+        assert!(shared.enqueue(&vec![b'x';INPUT_LIMIT-1],0));
+        shared.command.drain();
+        let epoch={let mut q=mutex(&shared.commands);q.input.clear();q.input_epoch};
+        assert!(shared.enqueue_held_key_release(b""));
+        let q=mutex(&shared.commands);
+        assert_eq!((q.key_release_reserved,q.input.capacity(),q.input_epoch),(0,0,epoch));
+        drop(q);
+        let mut fd=libc::pollfd{fd:shared.command.fd(),events:libc::POLLIN,revents:0};
+        assert_eq!(unsafe{libc::poll(&mut fd,1,0)},0);
+        shared.close_commands();
+        assert!(shared.enqueue_held_key_release(b"retired"));
+    }
 
     #[test]
     fn exit_snapshot_capacity_covers_failed_and_successful_reflow() {
