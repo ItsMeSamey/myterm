@@ -105,7 +105,7 @@ package() {
     install -Dm644 packaging/myterm.desktop "$pkgdir/usr/share/applications/myterm.desktop"
     local shared_ui
     shared_ui=$(stage_shared_ui) || return 1
-    install -Dm644 "$shared_ui/native/applications/myterm/myterm.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
+    install -Dm644 packaging/myterm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myterm.svg"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 packaging/THIRD_PARTY.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY.md"
     install -Dm644 "$shared_ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/native-ui-MyTed-MIT"
