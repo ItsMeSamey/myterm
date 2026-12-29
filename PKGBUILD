@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=60
+pkgrel=61
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
@@ -67,7 +67,7 @@ build() {
 check() {
     cd "$startdir"
     TMPDIR="$srcdir" SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper" python3 -I -B tests/stage_ui_selection.py
-    local shared_ui frontend run
+    local shared_ui frontend run qa
     shared_ui=$(stage_shared_ui) || return 1
     frontend="$shared_ui/native/applications/myterm"
     run=$(mktemp -d "$srcdir/myterm-check.XXXXXX")
@@ -82,24 +82,31 @@ check() {
     tests/run_codex_attachment_store.sh "$shared_ui"
     "${CXX:-c++}" -std=c++17 -O2 -I"$frontend" tests/frame_retirement.cpp -o "$run/frame-retirement"
     "$run/frame-retirement"
-    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_TEST_FRAME_RETIRE_ONLY=1 timeout 15s "$srcdir/build/myterm" --retire-test
-    "$srcdir/build/myterm" --protocol-test
-    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_DROP_TEST=1 timeout 15s "$srcdir/build/myterm" --file-drop-test --size 900x400
-    TMPDIR="$run" python3 -I -B tests/notification_receipt.py "$srcdir/build/myterm"
-    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh "$srcdir/build/myterm" --damage-test
+    # Private frontend fixtures use a separate executable and the same
+    # already-qualified normal Rust core. The installed target has no hooks.
+    sh scripts/build-qa.sh "$srcdir/target/release/libmyterm_core.a" "$shared_ui" "$srcdir/build-qa"
+    qa="$srcdir/build-qa/myterm-qa"
+    bash tests/release_fixture_separation.sh "$srcdir/build/myterm" "$qa"
+    mkdir -m700 "$run/release-cli"
+    bash tests/release_cli.sh "$srcdir/build/myterm" "$run/release-cli"
+    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_TEST_FRAME_RETIRE_ONLY=1 timeout 15s "$qa" --retire-test
+    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_DROP_TEST=1 timeout 15s "$qa" --file-drop-test --size 900x400
+    TMPDIR="$run" python3 -I -B tests/notification_receipt.py "$qa"
+    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh "$qa" --damage-test
     # Explicit system-style override must be honored, then live palette and
     # style transitions must repaint chrome without touching terminal ANSI.
-    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u QT_QPA_PLATFORMTHEME -u MYTERM_DESKTOP_THEME HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" MYTERM_PRIVATE_ICON_CONFIG="$run/config" QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=Fusion SHELL=/bin/sh "$srcdir/build/myterm" --theme-test
+    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u QT_QPA_PLATFORMTHEME -u MYTERM_DESKTOP_THEME HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" MYTERM_PRIVATE_ICON_CONFIG="$run/config" QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=Fusion SHELL=/bin/sh "$qa" --theme-test
     for panes in 1 4 5 16 17 30; do
-      env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh timeout 20s "$srcdir/build/myterm" --self-test --panes "$panes"
+      env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh timeout 20s "$qa" --self-test --panes "$panes"
     done
 }
 
 package() {
     cd "$startdir"
     install -Dm755 "$srcdir/build/myterm" "$pkgdir/usr/bin/myterm"
+    bash tests/release_fixture_separation.sh "$pkgdir/usr/bin/myterm"
     if [ -f "$srcdir/build/libmyterm-wayland-trim.so" ]; then
-        install -Dm755 "$srcdir/build/libmyterm-wayland-trim.so" "$pkgdir/usr/lib/myterm/libmyterm-wayland-trim.so"
+        install -Dm644 "$srcdir/build/libmyterm-wayland-trim.so" "$pkgdir/usr/lib/myterm/libmyterm-wayland-trim.so"
     fi
     install -Dm644 packaging/myterm.desktop "$pkgdir/usr/share/applications/myterm.desktop"
     local shared_ui

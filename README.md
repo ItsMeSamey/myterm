@@ -134,20 +134,39 @@ Arch package recipe is in `PKGBUILD`.
 ## Verification
 
 `GHOSTTY_VT_PREFIX=/path/to/prefix cargo test --offline` runs actual PTY,
-mode, image, PNG and converter regressions. `myterm --protocol-test` runs deterministic automatic checks without a display:
+mode, image, PNG and converter regressions. The test-only protocol assertions
+can also run directly without a display:
+
+```sh
+GHOSTTY_VT_PREFIX=/path/to/prefix cargo test --offline --lib protocol_test::protocol_assertions -- --exact --nocapture
+```
+
+The protocol test covers
 exact ANSI/truecolor, UTF-8 and combining/wide cells, replies, alternate
 screens, focus/paste/mouse toggles, chunked PNG, multiple image placements,
 image memory release, notification protocols, 1,000 malformed sequences,
 scrollback and resize.
 `myterm --emit-test` prints a visual gallery in the current terminal with
-color ramps, Unicode, styles and streamed Kitty PNG.
-`myterm --self-test` tests real shell output, the black background, rendered
+color ramps, Unicode, styles and streamed Kitty PNG. This ordinary user CLI
+does not run the private protocol assertions.
+
+The normal release has no private UI fixture dispatch or paint/drop
+measurement counters. For native fixture development, build the separate,
+never-installed QA executable against the already-built production Rust core
+and the same verified UI stage:
+
+```sh
+sh scripts/build-qa.sh /path/to/libmyterm_core.a /path/to/verified-ui-stage target/myterm-qa
+```
+
+`target/myterm-qa/myterm-qa --self-test` tests real shell output, the black background, rendered
 raw RGBA and PNG image pixels, hidden-group cycling and group focus/restoration.
-`myterm --theme-test` verifies live palette/style changes, native action icons,
+`myterm-qa --theme-test` verifies live palette/style changes, native action icons,
 unchanged pane geometry on palette changes, and the explicit black terminal.
-`myterm --selection-bench --size 3840x2160` measures full versus damaged-row
+`myterm-qa --selection-bench --size 3840x2160` measures full versus damaged-row
 raster work in an isolated visual fixture. Package checks use private D-Bus
-for actual desktop-message delivery assertions. `tests/ghostty_scrollback.c`
+for actual desktop-message delivery assertions and verify that the actual
+release rejects the former private CLI options. `tests/ghostty_scrollback.c`
 benchmarks exact retained cold-page data (sparse, dense, and mixed code/logs) and verifies
 readback hashes. `tests/bench_memory.py` is a private Wayland benchmark;
 RSS/PSS and GPU allocations are separate measurements.

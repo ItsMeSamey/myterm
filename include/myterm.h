@@ -82,7 +82,7 @@ uint32_t myterm_foreground_codex(MytermSession *);
 uint32_t myterm_clipboard_shell(const MytermSession *);
 bool myterm_worker_exited(const MytermSession *);
 int myterm_publish_clipboard_pane(const MytermSession *);
-int myterm_protocol_test(int visual);
+int myterm_emit_gallery(void);
 int myterm_word_range(MytermSession *, uint32_t index, uint32_t *first, uint32_t *last);
 typedef struct MytermNotice {
  uint32_t kind, title_len, body_len;

@@ -5,7 +5,7 @@ target=${CARGO_TARGET_DIR:-"$root/.tmp/cargo"}
 out=${MYTERM_BUILD_DIR:-"$root/.tmp/build"}
 case "$target" in /*) ;; *) target="$root/$target";; esac
 case "$out" in /*) ;; *) out="$root/$out";; esac
-mkdir -p "$target" "$out"
+mkdir -p "$target" "$out" "$root/.tmp"
 cd "$root"
 # The bootstrap checks the pinned archive, raw helper and exact manifest.
 # Direct builds must supply both public inputs (SMALLTHINGZ_UI_ARCHIVE and
@@ -21,7 +21,7 @@ fi
 printf '%s\n' "$prefix" > "$root/.tmp/ghostty-prefix-path"
 GHOSTTY_VT_PREFIX="$prefix" CARGO_TARGET_DIR="$target" cargo build --release --locked "$@"
 cd "$out"
-qmake6 "$root/myterm.pro" "MYTERM_RUST_LIB=$target/release/libmyterm_core.a" "SMALLTHINGZ_UI=$shared_ui"
+qmake6 "$root/myterm.pro" "MYTERM_QA=0" "MYTERM_RUST_LIB=$target/release/libmyterm_core.a" "SMALLTHINGZ_UI=$shared_ui"
 make -j"${MYTERM_JOBS:-2}"
 # Build the exact Qt private-ABI helper only where that version is available.
 # It is optional and dynamically loaded by the main application.

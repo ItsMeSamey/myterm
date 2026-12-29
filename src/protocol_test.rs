@@ -1,11 +1,9 @@
-//! Deterministic terminal torture CLI, using the same embedded VT and image decoder.
-//! --protocol-test validates exact state, --emit-test exercises a live terminal.
+//! User-facing visual gallery and test-only assertions using the embedded VT.
+#[cfg(test)]
 use super::{MytermCell, MytermSnapshot, Shared, Size, ghostty, mutex};
-use std::{
-    ffi::c_void,
-    io::{self, Write},
-    sync::Arc,
-};
+#[cfg(test)]
+use std::{ffi::c_void, sync::Arc};
+use std::io::{self, Write};
 
 fn b64(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -37,12 +35,14 @@ fn png_image() -> io::Result<Vec<u8>> {
     }
     Ok(png)
 }
+#[cfg(test)]
 fn image(id: u32, png: &[u8], row: u32, col: u32) -> String {
     format!(
         "\x1b[{row};{col}H\x1b_Ga=T,f=100,i={id},c=4,r=2,C=1,q=2;{}\x1b\\",
         b64(png)
     )
 }
+#[cfg(test)]
 fn snapshot(b: &mut ghostty::Backend) -> (MytermSnapshot, Vec<MytermCell>) {
     let mut m = MytermSnapshot::default();
     let n = unsafe { b.snapshot(std::ptr::null_mut(), 0, &mut m) };
@@ -52,6 +52,7 @@ fn snapshot(b: &mut ghostty::Backend) -> (MytermSnapshot, Vec<MytermCell>) {
     }
     (m, v)
 }
+#[cfg(test)]
 fn check(ok: bool, name: &str) -> Result<(), String> {
     if ok {
         println!("PASS {name}");
@@ -60,17 +61,20 @@ fn check(ok: bool, name: &str) -> Result<(), String> {
         Err(name.to_owned())
     }
 }
+#[cfg(test)]
 fn feed(b: &mut ghostty::Backend, data: &[u8]) {
     // Exercise split controls and UTF-8 at every boundary, including APC payload.
     for byte in data {
         b.write(std::slice::from_ref(byte));
     }
 }
+#[cfg(test)]
 #[derive(Default)]
 struct Images {
     count: usize,
     exact: bool,
 }
+#[cfg(test)]
 unsafe extern "C" fn capture(ctx: *mut c_void, img: *const ghostty::MytermImage) {
     let o = unsafe { &mut *ctx.cast::<Images>() };
     let i = unsafe { &*img };
@@ -82,6 +86,7 @@ unsafe extern "C" fn capture(ctx: *mut c_void, img: *const ghostty::MytermImage)
             ];
     }
 }
+#[cfg(test)]
 fn images(b: &mut ghostty::Backend) -> Images {
     let mut o = Images::default();
     for layer in 0..3 {
@@ -89,6 +94,7 @@ fn images(b: &mut ghostty::Backend) -> Images {
     }
     o
 }
+#[cfg(test)]
 fn run() -> Result<(), String> {
     let size = Size::new(80, 25).unwrap();
     let shared = Arc::new(Shared::new(size).map_err(|e| e.to_string())?);
@@ -256,23 +262,20 @@ fn emit() -> io::Result<()> {
         "\x1b_Ga=T,f=100,i=52991,c=12,r=4,q=2;{}\x1b\\\n",
         b64(&png)
     )?;
-    writeln!(
-        out,
-        "\x1b[0mGallery complete. Use --protocol-test for automatic assertions."
-    )?;
+    writeln!(out, "\x1b[0mGallery complete.")?;
     out.flush()
 }
+#[test]
+fn protocol_assertions() {
+    run().unwrap_or_else(|error| panic!("Terminal protocol assertion failed: {error}"));
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn myterm_protocol_test(visual: i32) -> i32 {
-    let result = if visual != 0 {
-        emit().map_err(|e| e.to_string())
-    } else {
-        run()
-    };
-    match result {
+pub extern "C" fn myterm_emit_gallery() -> i32 {
+    match emit() {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("FAIL {e}");
+            eprintln!("Cannot write terminal gallery: {e}");
             1
         }
     }

@@ -117,6 +117,41 @@ fn actual_pty_color_modes_resize_scroll_response_and_exit() {
     let (m, _) = s.wait("natural exit", |m, _| m.exited != 0);
     assert_eq!(m.exit_code, 7);
 }
+/// Real installed ncurses/less regression, not a simulated escape stream.
+/// Run in the private PTY harness on a host with infocmp, tput and less.
+#[test]
+#[ignore = "requires installed ncurses and less; run explicitly in the private PTY fixture"]
+fn actual_terminfo_and_less_interactive_pager() {
+    let s = Session::new(80, 25, 64);
+    s.ready();
+    s.input(b"if [ \"$TERM\" = xterm-256color ] && command -v infocmp >/dev/null && command -v tput >/dev/null && command -v less >/dev/null && infocmp \"$TERM\" >/dev/null 2>&1 && [ \"$(tput colors)\" = 256 ] && tput clear >/dev/null && tput el >/dev/null && tput cup 1 2 >/dev/null; then printf '\\nTERMINFO_OK\\n'; else printf '\\nTERMINFO_FAIL\\n'; fi\n");
+    let (m, v) = s.wait("real terminfo", |m, v| {
+        let screen = text(m, v);
+        screen.contains("TERMINFO_OK") || screen.contains("TERMINFO_FAIL")
+    });
+    assert!(text(&m, &v).contains("TERMINFO_OK"), "missing tools, terminfo or required capabilities");
+
+    // More than a full page, so less must take interactive input. Suppress
+    // inherited user key/history/open hooks; no user file or terminal is used.
+    s.input(b"i=0; while [ $i -lt 120 ]; do printf 'myterm-page-%03d\\n' \"$i\"; i=$((i+1)); done | env -u LESS -u LESSOPEN -u LESSCLOSE LESSSECURE=1 LESSHISTFILE=- LESSKEYIN=/dev/null LESSKEY=/dev/null less -X; rc=$?; printf '\\nPAGER_EXIT=%d\\n' \"$rc\"\n");
+    let (m, v) = s.wait("interactive less or terminal warning", |m, v| {
+        let screen = text(m, v);
+        screen.contains("myterm-page-000") || screen.contains("terminal is not fully functional")
+            || screen.contains("PAGER_EXIT=")
+    });
+    let screen = text(&m, &v);
+    assert!(!screen.contains("terminal is not fully functional"), "{screen}");
+    assert!(screen.contains("myterm-page-000") && !screen.contains("PAGER_EXIT="), "{screen}");
+    s.input(b" ");
+    s.wait("less page down", |m, v| text(m, v).contains("myterm-page-030"));
+    s.input(b"q");
+    let (m, v) = s.wait("less quit", |m, v| text(m, v).contains("PAGER_EXIT="));
+    assert!(text(&m, &v).contains("PAGER_EXIT=0"));
+    s.input(b"exit 0\n");
+    let (m, _) = s.wait("shell exit after pager", |m, _| m.exited != 0);
+    assert_eq!(m.exit_code, 0);
+}
+
 #[test]
 fn idle_and_interrupt_job_and_reap() {
     let s = Session::new(80, 25, 32);

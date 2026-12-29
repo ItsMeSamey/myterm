@@ -2,6 +2,7 @@
 // production changes; all widgets/PTYs belong to this disposable test.
 #define main myterm_original_main
 #define MYTERM_BUILD_VERSION "lifetime-test"
+#define MYTERM_QA_FIXTURES
 #include "main.cpp"
 #undef main
 #include <QTemporaryDir>
