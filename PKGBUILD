@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=58
+pkgrel=59
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
@@ -70,7 +70,7 @@ check() {
     local shared_ui frontend run
     shared_ui=$(stage_shared_ui) || return 1
     frontend="$shared_ui/native/applications/myterm"
-    run=$(mktemp -d "$srcdir/myterm-test.XXXXXX")
+    run=$(mktemp -d "$srcdir/myterm-check.XXXXXX")
     mkdir -m700 "$run/home" "$run/runtime" "$run/config" "$run/cache" "$run/data"
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" SHELL=/bin/sh CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" GHOSTTY_VT_PREFIX="$(cat .tmp/ghostty-prefix-path)" CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen -- --test-threads=1
     TMPDIR="$startdir/.tmp" SMALLTHINGZ_UI_TEST_HELPER="$srcdir/$_ui_test_helper" python3 -I -B tests/native_test_env_loader.py
@@ -98,7 +98,6 @@ check() {
 package() {
     cd "$startdir"
     install -Dm755 "$srcdir/build/myterm" "$pkgdir/usr/bin/myterm"
-    ln -s myterm "$pkgdir/usr/bin/myterm-test"
     if [ -f "$srcdir/build/libmyterm-wayland-trim.so" ]; then
         install -Dm755 "$srcdir/build/libmyterm-wayland-trim.so" "$pkgdir/usr/lib/myterm/libmyterm-wayland-trim.so"
     fi

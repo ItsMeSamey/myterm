@@ -134,12 +134,12 @@ Arch package recipe is in `PKGBUILD`.
 ## Verification
 
 `GHOSTTY_VT_PREFIX=/path/to/prefix cargo test --offline` runs actual PTY,
-mode, image, PNG and converter regressions. `myterm-test` (or `myterm --protocol-test`) runs deterministic automatic checks without a display:
+mode, image, PNG and converter regressions. `myterm --protocol-test` runs deterministic automatic checks without a display:
 exact ANSI/truecolor, UTF-8 and combining/wide cells, replies, alternate
 screens, focus/paste/mouse toggles, chunked PNG, multiple image placements,
 image memory release, notification protocols, 1,000 malformed sequences,
 scrollback and resize.
-`myterm-test --visual` (or `myterm --emit-test`) prints a visual gallery in the current terminal with
+`myterm --emit-test` prints a visual gallery in the current terminal with
 color ramps, Unicode, styles and streamed Kitty PNG.
 `myterm --self-test` tests real shell output, the black background, rendered
 raw RGBA and PNG image pixels, hidden-group cycling and group focus/restoration.
