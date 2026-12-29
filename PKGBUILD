@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=57
+pkgrel=58
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
@@ -111,9 +111,13 @@ package() {
     install -Dm644 "$shared_ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/native-ui-MyTed-MIT"
     install -Dm644 "$shared_ui/qt/licenses/MyVid-MIT.txt" "$pkgdir/usr/share/licenses/$pkgname/native-ui-MyVid-MIT"
     python3 scripts/collect-rust-notices.py "$pkgdir/usr/share/licenses/$pkgname/rust"
-    local prefix ghost_source dep
+    local prefix ghost_source ghost_deps dep dep_notices=0
     prefix=$(cat .tmp/ghostty-prefix-path)
     ghost_source="${prefix%/prefix}/libghostty-vt-1.1.0"
+    # The verified Ghostty work directory can be overridden. Follow the
+    # qualified build prefix, rather than silently dropping dependency notices.
+    ghost_deps="$(dirname "$(dirname "$prefix")")/libghostty-vt-1.1.0-deps"
+    [ -d "$ghost_deps" ] || return 1
     install -Dm644 "$ghost_source/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/ghostty-MIT"
     # libghostty-vt's pinned archive carries simdutf in its source tree.
     for notice in "$ghost_source"/pkg/simdutf/vendor/LICENSE*; do
@@ -124,10 +128,12 @@ package() {
     for notice in packaging/licenses/uucode/LICENSE*; do
         install -Dm644 "$notice" "$pkgdir/usr/share/licenses/$pkgname/uucode/${notice##*/}"
     done
-    for dep in .tmp/ghostty-bootstrap/libghostty-vt-1.1.0-deps/*; do
+    for dep in "$ghost_deps"/*; do
         for notice in "$dep"/LICENSE* "$dep"/NOTICE*; do
             [ -f "$notice" ] || continue
             install -Dm644 "$notice" "$pkgdir/usr/share/licenses/$pkgname/ghostty-deps/${dep##*/}/${notice##*/}"
+            dep_notices=$((dep_notices + 1))
         done
     done
+    [ "$dep_notices" -gt 0 ] || return 1
 }
