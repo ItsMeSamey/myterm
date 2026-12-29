@@ -286,6 +286,30 @@ unsafe extern "C" fn xtversion(_:GhosttyTerminal,_:*mut c_void)->GhosttyString{
     const VERSION:&str=concat!("MyTerm ",env!("CARGO_PKG_VERSION"));
     GhosttyString{ptr:VERSION.as_ptr(),len:VERSION.len()}
 }
+// Most PTY traffic is ordinary text. Rust's specialized byte slice
+// search handles the absent-ESC case without a branch at every byte.
+// The control-containing path retains the original raw marker semantics.
+fn output_markers(bytes: &[u8], previous_escape: bool) -> (bool, bool, bool) {
+    let mut command_finished = previous_escape && bytes.first() == Some(&b'\\');
+    let mut reset_seen = previous_escape && bytes.first() == Some(&b'c');
+    if bytes.contains(&0x1b) {
+        for (i, &v) in bytes.iter().enumerate() {
+            if v == 0x9c {
+                command_finished = true;
+            } else if v == 0x1b {
+                match bytes.get(i + 1) {
+                    Some(b'\\') => command_finished = true,
+                    Some(b'c') => reset_seen = true,
+                    _ => {}
+                }
+            }
+            if command_finished && reset_seen { break; }
+        }
+    } else {
+        command_finished |= bytes.contains(&0x9c);
+    }
+    (command_finished, reset_seen, bytes.last() == Some(&0x1b))
+}
 fn note_title(term:GhosttyTerminal,shared:&Shared){
     let Some(raw)=term_get::<GhosttyString>(term,GHOSTTY_TERMINAL_DATA_TITLE)else{return;};
     // Bounded plain display text, never interpreted as a command or local path.
@@ -622,18 +646,10 @@ impl Backend {
         // boundary snapshot must not certify their selection/image owner.
         self.dirty();
         self.observe_activity();
-        // One pass for both ST (image accounting) and RIS (title reset).
-        let mut command_finished=self.trailing_escape&&bytes.first()==Some(&b'\\');
-        let mut reset_seen=self.trailing_escape&&bytes.first()==Some(&b'c');
-        for (i,&v) in bytes.iter().enumerate(){
-            if v==0x9c{command_finished=true;}
-            else if v==0x1b {match bytes.get(i+1){
-                Some(b'\\')=>command_finished=true,Some(b'c')=>reset_seen=true,_=>{}
-            }}
-            if command_finished&&reset_seen{break;}
-        }
+        let (command_finished, reset_seen, trailing_escape) =
+            output_markers(bytes, self.trailing_escape);
         if reset_seen{note_title(self.term,&self.shared);}
-        self.trailing_escape = bytes.last() == Some(&0x1b);
+        self.trailing_escape = trailing_escape;
         self.account_images(command_finished);
         mutex(&self.shared.hold).is_none()
     }
@@ -1901,6 +1917,68 @@ mod tests {
         let size = Size::new(80, 25).unwrap();
         let shared = Arc::new(Shared::new(size).unwrap());
         Backend::new(size, 2000, shared).unwrap()
+    }
+    // Independent pre-change oracle for exact raw bytes, including C1
+    // ST as a UTF-8 continuation and ESC at a chunk boundary.
+    fn scalar_output_markers(bytes: &[u8], previous_escape: bool) -> (bool, bool, bool) {
+        let mut command_finished=previous_escape&&bytes.first()==Some(&b'\\');
+        let mut reset_seen=previous_escape&&bytes.first()==Some(&b'c');
+        for (i,&v) in bytes.iter().enumerate(){
+            if v==0x9c{command_finished=true;}
+            else if v==0x1b {match bytes.get(i+1){
+                Some(b'\\')=>command_finished=true,Some(b'c')=>reset_seen=true,_=>{}
+            }}
+            if command_finished&&reset_seen{break;}
+        }
+        (command_finished, reset_seen, bytes.last() == Some(&0x1b))
+    }
+    #[test]
+    fn fast_output_markers_match_scalar_and_split_state() {
+        const ALPHABET: [u8; 7] = [0x1b, 0x9c, b'\\', b'c', b'x', 0xc2, 0];
+        for len in 0..=5u32 {
+            for mut pattern in 0..ALPHABET.len().pow(len) {
+                let mut data = [0; 5];
+                for v in &mut data[..len as usize] {
+                    *v=ALPHABET[pattern%ALPHABET.len()];
+                    pattern/=ALPHABET.len();
+                }
+                let data=&data[..len as usize];
+                for prior in [false,true] {
+                    assert_eq!(output_markers(data,prior),scalar_output_markers(data,prior));
+                    for split in 0..=data.len() {
+                        let fast=output_markers(&data[..split],prior);
+                        let old=scalar_output_markers(&data[..split],prior);
+                        assert_eq!(fast,old);
+                        assert_eq!(output_markers(&data[split..],fast.2),scalar_output_markers(&data[split..],old.2));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "Explicit synthetic performance qualification only"]
+    fn benchmark_fast_output_markers() {
+        use std::hint::black_box;
+        let plain = vec![b'x'; 16 * 1024];
+        let mut sparse = plain.clone();
+        for i in (0..sparse.len()).step_by(128) { sparse[i]=0x1b; sparse[i+1]=b'['; }
+        let dense = [0x1b,b'[',b'0',b'm'].repeat(4096);
+        let c1 = [0xc2,0x9c,b'x',b' '].repeat(4096);
+        for (name, data) in [("plain",plain),("sparse ANSI",sparse),("dense ANSI",dense),("C1",c1)] {
+            assert_eq!(output_markers(&data,false),scalar_output_markers(&data,false));
+            let mut times=[Vec::new(),Vec::new()];
+            let cases: [fn(&[u8],bool)->(bool,bool,bool);2] = [scalar_output_markers,output_markers];
+            for trial in 0..7 {
+                for j in 0..2 {
+                    let method=(j+trial)%2;
+                    let start=Instant::now();
+                    for _ in 0..1024 { black_box(cases[method](black_box(&data),black_box(false))); }
+                    times[method].push(start.elapsed());
+                }
+            }
+            for v in &mut times { v.sort_unstable(); }
+            eprintln!("{name} scalar={:?} fast={:?}",times[0][3],times[1][3]);
+        }
     }
     #[test]
     fn synchronized_completed_boundaries_survive_same_read_without_hidden_render() {
