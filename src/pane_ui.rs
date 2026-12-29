@@ -680,6 +680,43 @@ pub unsafe extern "C" fn myterm_pane_pointer_local(
 pub unsafe extern "C" fn myterm_pane_right_mods(p: *const MytermPaneUi) -> u16 {
     unsafe { p.as_ref() }.map_or(0, |p| p.right_mods())
 }
+// One physical keypad key has two logical Ghostty identities, depending
+// on NumLock and Shift. Keep the emitted identity as the held owner, rather
+// than mistaking a changed logical release/repeat for a different key.
+fn keypad_partner(key: u32) -> u32 {
+    match key {
+        GHOSTTY_KEY_NUMPAD_0 => GHOSTTY_KEY_NUMPAD_INSERT,
+        GHOSTTY_KEY_NUMPAD_INSERT => GHOSTTY_KEY_NUMPAD_0,
+        GHOSTTY_KEY_NUMPAD_1 => GHOSTTY_KEY_NUMPAD_END,
+        GHOSTTY_KEY_NUMPAD_END => GHOSTTY_KEY_NUMPAD_1,
+        GHOSTTY_KEY_NUMPAD_2 => GHOSTTY_KEY_NUMPAD_DOWN,
+        GHOSTTY_KEY_NUMPAD_DOWN => GHOSTTY_KEY_NUMPAD_2,
+        GHOSTTY_KEY_NUMPAD_3 => GHOSTTY_KEY_NUMPAD_PAGE_DOWN,
+        GHOSTTY_KEY_NUMPAD_PAGE_DOWN => GHOSTTY_KEY_NUMPAD_3,
+        GHOSTTY_KEY_NUMPAD_4 => GHOSTTY_KEY_NUMPAD_LEFT,
+        GHOSTTY_KEY_NUMPAD_LEFT => GHOSTTY_KEY_NUMPAD_4,
+        GHOSTTY_KEY_NUMPAD_5 => GHOSTTY_KEY_NUMPAD_BEGIN,
+        GHOSTTY_KEY_NUMPAD_BEGIN => GHOSTTY_KEY_NUMPAD_5,
+        GHOSTTY_KEY_NUMPAD_6 => GHOSTTY_KEY_NUMPAD_RIGHT,
+        GHOSTTY_KEY_NUMPAD_RIGHT => GHOSTTY_KEY_NUMPAD_6,
+        GHOSTTY_KEY_NUMPAD_7 => GHOSTTY_KEY_NUMPAD_HOME,
+        GHOSTTY_KEY_NUMPAD_HOME => GHOSTTY_KEY_NUMPAD_7,
+        GHOSTTY_KEY_NUMPAD_8 => GHOSTTY_KEY_NUMPAD_UP,
+        GHOSTTY_KEY_NUMPAD_UP => GHOSTTY_KEY_NUMPAD_8,
+        GHOSTTY_KEY_NUMPAD_9 => GHOSTTY_KEY_NUMPAD_PAGE_UP,
+        GHOSTTY_KEY_NUMPAD_PAGE_UP => GHOSTTY_KEY_NUMPAD_9,
+        GHOSTTY_KEY_NUMPAD_DECIMAL => GHOSTTY_KEY_NUMPAD_DELETE,
+        GHOSTTY_KEY_NUMPAD_DELETE => GHOSTTY_KEY_NUMPAD_DECIMAL,
+        _ => key,
+    }
+}
+
+fn held_key(p: &MytermPaneUi, key: u32) -> u32 {
+    if p.keys_down.get(key as usize) { return key; }
+    let partner = keypad_partner(key);
+    if p.keys_down.get(partner as usize) { partner } else { key }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_key_send(
     p: *mut MytermPaneUi,
@@ -695,8 +732,37 @@ pub unsafe extern "C" fn myterm_pane_key_send(
     let Some(p) = (unsafe { p.as_mut() }) else {
         return -1;
     };
-    let rc = unsafe { myterm_key(session, action, key, mods, consumed, base, text, len) };
-    if rc > 0 && key > 0 && (key as usize) < KeyBits::LIMIT {
+    let owner = held_key(p, key);
+    let i = owner as usize;
+    let reported = p.keys_reported.get(i);
+    // Only the changed-alias path needs an ownership decision. Check the
+    // live event mode and encode under the same terminal lock: a PTY mode
+    // transition must not race the decision. Legacy repeat keeps its current
+    // logical meaning; Kitty repeat keeps the original reported identity.
+    let rc = if reported && owner != key {
+        let Some(s) = (unsafe { session.as_ref() }) else { return -1; };
+        if len > 1024 || len > 0 && text.is_null() { return -1; }
+        let text = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(text,len) } };
+        let mut term = mutex(&s.terminal);
+        if term.kitty_keyboard() & 2 != 0 {
+            // Validate the borrowed event even though the changed alias's
+            // text is not part of this held key's protocol identity.
+            if std::str::from_utf8(text).is_err() || text.iter().any(|b| *b < 0x20 || *b == 0x7f)
+                || base != 0 && char::from_u32(base).is_none() { return -1; }
+            term.key_input(action, owner, mods, consumed, p.key_bases[i], &[])
+        } else {
+            term.key_input(action, key, mods, consumed, base, text)
+        }
+    } else {
+        unsafe { myterm_key(session, action, key, mods, consumed, base, text, len) }
+    };
+    if rc > 0 && key > 0 && (key as usize) < KeyBits::LIMIT && !reported {
+        // Before event reporting is admitted the active logical key may
+        // change. Transfer the one physical owner; never leave both held.
+        if owner != key {
+            p.keys_down.set(i, false);
+            p.key_bases[i] = 0;
+        }
         p.keys_down.set(key as usize, true);
         p.key_bases[key as usize] = base;
         if rc == 2 {
@@ -715,7 +781,8 @@ pub unsafe extern "C" fn myterm_pane_key_release(
     let Some(p) = (unsafe { p.as_mut() }) else {
         return 0;
     };
-    let i = key as usize;
+    let owner = held_key(p, key);
+    let i = owner as usize;
     if i == 0 || i >= KeyBits::LIMIT || !p.keys_down.get(i) {
         return 0;
     }
@@ -724,7 +791,7 @@ pub unsafe extern "C" fn myterm_pane_key_release(
             myterm_key(
                 session,
                 0,
-                key,
+                owner,
                 mods,
                 0,
                 p.key_bases[i],
@@ -1342,6 +1409,99 @@ mod tests {
         e.kind=MOUSE_PRESS;e.buttons=LEFT;let(plan,op)=p.mouse(&e,true,&mut reports);assert_eq!((plan.reports,op),(1,SelectOp::Clear));
         e.kind=MOUSE_RELEASE;e.buttons=0;assert_eq!(p.mouse(&e,false,&mut reports).0.reports,1);
     }
+    #[test]
+    fn keypad_held_protocol_owner_survives_logical_transition() {
+        use crate::{Shared,Size,ghostty::Backend};
+        use std::sync::{Arc,Mutex};
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let mut session=MytermSession{
+            terminal:Arc::new(Mutex::new(Backend::new(size,100,shared.clone()).unwrap())),
+            shared:shared.clone(),worker:None,shell_pid:0,clipboard_pty_verified:false,close_identity:None,
+        };
+        let take=||mutex(&shared.commands).input.drain(..).collect::<Vec<u8>>();
+        let text=std::ptr::null();
+        mutex(&session.terminal).write(b"\x1b[>11u");
+        for (digit,nav,base) in [
+            (GHOSTTY_KEY_NUMPAD_0,GHOSTTY_KEY_NUMPAD_INSERT,'0'),
+            (GHOSTTY_KEY_NUMPAD_1,GHOSTTY_KEY_NUMPAD_END,'1'),
+            (GHOSTTY_KEY_NUMPAD_2,GHOSTTY_KEY_NUMPAD_DOWN,'2'),
+            (GHOSTTY_KEY_NUMPAD_3,GHOSTTY_KEY_NUMPAD_PAGE_DOWN,'3'),
+            (GHOSTTY_KEY_NUMPAD_4,GHOSTTY_KEY_NUMPAD_LEFT,'4'),
+            (GHOSTTY_KEY_NUMPAD_5,GHOSTTY_KEY_NUMPAD_BEGIN,'5'),
+            (GHOSTTY_KEY_NUMPAD_6,GHOSTTY_KEY_NUMPAD_RIGHT,'6'),
+            (GHOSTTY_KEY_NUMPAD_7,GHOSTTY_KEY_NUMPAD_HOME,'7'),
+            (GHOSTTY_KEY_NUMPAD_8,GHOSTTY_KEY_NUMPAD_UP,'8'),
+            (GHOSTTY_KEY_NUMPAD_9,GHOSTTY_KEY_NUMPAD_PAGE_UP,'9'),
+            (GHOSTTY_KEY_NUMPAD_DECIMAL,GHOSTTY_KEY_NUMPAD_DELETE,'.'),
+        ] {
+            for (key,alt,base,other_base) in [(digit,nav,base as u32,0),(nav,digit,0,base as u32)] {
+                let mut pane=MytermPaneUi::default();
+                assert_eq!(keypad_partner(key),alt);
+                assert_eq!(keypad_partner(alt),key);
+                unsafe {
+                    assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,key,0,0,base,text,0),2);
+                    assert!(!take().is_empty());
+                    assert_eq!(myterm_pane_key_send(&mut pane,&mut session,2,alt,0,0,other_base,text,0),2);
+                    let repeated=take();
+                    assert_eq!(myterm_key(&mut session,2,key,0,0,base,text,0),2);
+                    assert_eq!(repeated,take(),"changed logical keypad repeat");
+                    assert!(pane.keys_down.get(key as usize));
+                    assert!(!pane.keys_down.get(alt as usize));
+                    assert_eq!(myterm_pane_key_release(&mut pane,&mut session,alt,0),1);
+                    let released=take();
+                    assert_eq!(myterm_key(&mut session,0,key,0,0,base,text,0),1);
+                    assert_eq!(released,take(),"changed logical keypad release");
+                    assert_eq!(myterm_pane_key_release(&mut pane,&mut session,key,0),0);
+                    myterm_pane_release_keys(&mut pane,&mut session);
+                    assert!(take().is_empty(),"late duplicate release");
+                }
+            }
+        }
+        assert_eq!(keypad_partner(GHOSTTY_KEY_ARROW_LEFT),GHOSTTY_KEY_ARROW_LEFT);
+        assert_eq!(keypad_partner(GHOSTTY_KEY_DIGIT_4),GHOSTTY_KEY_DIGIT_4);
+        let mut pane=MytermPaneUi::default();
+        unsafe {
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,GHOSTTY_KEY_NUMPAD_4,0,0,'4' as u32,text,0),2);
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,GHOSTTY_KEY_ARROW_LEFT,0,0,0,text,0),2);
+            assert_eq!(myterm_pane_key_release(&mut pane,&mut session,GHOSTTY_KEY_ARROW_LEFT,0),1);
+            assert!(pane.keys_down.get(GHOSTTY_KEY_NUMPAD_4 as usize));
+            assert_eq!(myterm_pane_key_release(&mut pane,&mut session,GHOSTTY_KEY_NUMPAD_LEFT,0),1);
+            let _=take();
+            mutex(&session.terminal).write(b"\x1b[<u");
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,GHOSTTY_KEY_NUMPAD_4,32,0,'4' as u32,b"4".as_ptr(),1),1);
+            assert_eq!(take(),b"4");
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,2,GHOSTTY_KEY_NUMPAD_LEFT,0,0,0,text,0),1);
+            let legacy=take();
+            assert_eq!(myterm_key(&mut session,2,GHOSTTY_KEY_NUMPAD_LEFT,0,0,0,text,0),1);
+            assert_eq!(legacy,take());
+            assert!(!legacy.is_empty());
+            assert_eq!(myterm_pane_key_release(&mut pane,&mut session,GHOSTTY_KEY_NUMPAD_4,0),1);
+            assert!(!pane.keys_down.get(GHOSTTY_KEY_NUMPAD_LEFT as usize));
+            assert!(take().is_empty());
+            // Application toggles Kitty event reporting while the physical
+            // key stays down. Legacy meaning follows the live mode; the
+            // originally reported owner survives until its own release.
+            mutex(&session.terminal).write(b"\x1b[>11u");
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,1,GHOSTTY_KEY_NUMPAD_4,32,0,'4' as u32,text,0),2);
+            let _=take();
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,2,GHOSTTY_KEY_NUMPAD_LEFT,0,0,0,b"\xff".as_ptr(),1),-1);
+            assert!(take().is_empty());
+            mutex(&session.terminal).write(b"\x1b[<u");
+            assert_eq!(myterm_pane_key_send(&mut pane,&mut session,2,GHOSTTY_KEY_NUMPAD_LEFT,0,0,0,text,0),1);
+            assert_eq!(legacy,take());
+            assert!(pane.keys_reported.get(GHOSTTY_KEY_NUMPAD_4 as usize));
+            assert!(!pane.keys_down.get(GHOSTTY_KEY_NUMPAD_LEFT as usize));
+            mutex(&session.terminal).write(b"\x1b[>11u");
+            assert_eq!(myterm_pane_key_release(&mut pane,&mut session,GHOSTTY_KEY_NUMPAD_LEFT,0),1);
+            let released=take();
+            assert_eq!(myterm_key(&mut session,0,GHOSTTY_KEY_NUMPAD_4,0,0,'4' as u32,text,0),1);
+            assert_eq!(released,take());
+            myterm_pane_release_keys(&mut pane,&mut session);
+            assert!(take().is_empty());
+        }
+    }
+
     #[test]
     fn lost_local_drag_button_stops_autoscroll_and_releases_capture(){
         let mut p=MytermPaneUi::default();
