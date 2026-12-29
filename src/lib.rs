@@ -473,21 +473,31 @@ pub struct MytermSession {
     close_identity: Option<close_guard::Identity>,
 }
 
+// Preserve the OS error and attach the exact setup operation before it
+// crosses the C ABI as a user-facing error string. No checks or extra I/O on
+// a successful launch, and no allocation in the post-fork callback.
+fn pty_error(operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
+}
+
 fn spawn_pty(size: Size, cwd: Option<PathBuf>, shell: Option<String>) -> io::Result<(File, Child)> {
     let master_fd = unsafe {
         libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NONBLOCK)
     };
     if master_fd < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(pty_error("Open PTY master", io::Error::last_os_error()));
     }
     let master = unsafe { File::from_raw_fd(master_fd) };
-    if unsafe { libc::grantpt(master_fd) } != 0 || unsafe { libc::unlockpt(master_fd) } != 0 {
-        return Err(io::Error::last_os_error());
+    if unsafe { libc::grantpt(master_fd) } != 0 {
+        return Err(pty_error("Grant PTY slave access", io::Error::last_os_error()));
+    }
+    if unsafe { libc::unlockpt(master_fd) } != 0 {
+        return Err(pty_error("Unlock PTY slave", io::Error::last_os_error()));
     }
     let mut name = [0 as c_char; 128];
     let rc = unsafe { libc::ptsname_r(master_fd, name.as_mut_ptr(), name.len()) };
     if rc != 0 {
-        return Err(io::Error::from_raw_os_error(rc));
+        return Err(pty_error("Resolve PTY slave path", io::Error::from_raw_os_error(rc)));
     }
     let slave_fd = unsafe {
         libc::open(
@@ -496,26 +506,31 @@ fn spawn_pty(size: Size, cwd: Option<PathBuf>, shell: Option<String>) -> io::Res
         )
     };
     if slave_fd < 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        let name = unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy();
+        return Err(pty_error(&format!("Open PTY slave {name}"), error));
     }
     let slave = unsafe { File::from_raw_fd(slave_fd) };
     let winsize = size.winsize();
     if unsafe { libc::ioctl(master_fd, libc::TIOCSWINSZ, &winsize) } < 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        return Err(pty_error(&format!("Set initial PTY size {}x{}", size.cols, size.rows), error));
     }
     let shell = shell
         .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "/bin/sh".into());
-    let mut command = Command::new(shell);
+    let mut command = Command::new(&shell);
     command
-        .stdin(Stdio::from(slave.try_clone()?))
-        .stdout(Stdio::from(slave.try_clone()?))
+        .stdin(Stdio::from(slave.try_clone()
+            .map_err(|e| pty_error("Duplicate PTY slave for stdin", e))?))
+        .stdout(Stdio::from(slave.try_clone()
+            .map_err(|e| pty_error("Duplicate PTY slave for stdout", e))?))
         .stderr(Stdio::from(slave))
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("TERM_PROGRAM", "MyTerm")
         .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-    if let Some(cwd) = cwd {
+    if let Some(cwd) = cwd.as_ref() {
         command.current_dir(cwd);
     }
     // Only async-signal-safe syscalls after fork: no allocations or locks.
@@ -527,7 +542,38 @@ fn spawn_pty(size: Size, cwd: Option<PathBuf>, shell: Option<String>) -> io::Res
             Ok(())
         });
     }
-    Ok((master, command.spawn()?))
+    let child = command.spawn().map_err(|error| {
+        // Command's error can originate in exec, chdir or the controlling
+        // terminal setup. Do not guess a failing syscall from ENOENT.
+        let directory = cwd.as_deref().map_or_else(
+            || "the inherited working directory".to_owned(),
+            |path| format!("directory {}", path.display()),
+        );
+        pty_error(&format!("Launch shell {shell:?} in {directory}"), error)
+    })?;
+    Ok((master, child))
+}
+
+#[test]
+fn pty_launch_failure_identifies_shell_and_native_error() {
+    let size = Size::new(80, 24).unwrap();
+    let missing = "/proc/self/fd/-1";
+    // These synthetic paths cannot resolve, and no user file is touched.
+    let shell_error = spawn_pty(size, Some("/".into()), Some(missing.into())).unwrap_err();
+    let message = shell_error.to_string();
+    assert!(message.contains("Launch shell") && message.contains(missing)
+        && message.contains("directory /") && message.contains("(os error 2)"), "{message}");
+}
+
+#[test]
+fn pty_launch_failure_identifies_directory_and_native_error() {
+    let size = Size::new(80, 24).unwrap();
+    let missing = "/proc/self/fd/-1";
+    let cwd_error = spawn_pty(size, Some(missing.into()), Some("/bin/sh".into())).unwrap_err();
+    let message = cwd_error.to_string();
+    assert!(message.contains("Launch shell") && message.contains("/bin/sh")
+        && message.contains(&format!("directory {missing}")) && message.contains("(os error 2)"),
+        "{message}");
 }
 
 fn pidfd(child: &Child) -> Option<OwnedFd> {
