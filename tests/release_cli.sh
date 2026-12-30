@@ -19,6 +19,9 @@ timeout 5s "${private[@]}" "$app" --emit-test > "$work/gallery.out"
 grep -aFq 'MyTerm live protocol gallery' "$work/gallery.out"
 grep -aFq 'Gallery complete.' "$work/gallery.out"
 grep -aFq $'\e_Ga=T,f=100,' "$work/gallery.out"
+# The user-facing gallery is deliberately byte-stable, including its Kitty
+# payload. This detects a size optimization that changes its visual/protocol output.
+printf '%s  %s\n' 4d478e1ee572dcc006d04ff8bc50b51a8dc6960f4f23d6e8d257f2113dcd584c "$work/gallery.out" | sha256sum -c --quiet
 timeout 5s "${private[@]}" "$app" --help > "$work/help.out"
 grep -Fq -- '--emit-test' "$work/help.out"
 for flag in --protocol-test --self-test --self-test-notifications --close-confirmation-test --damage-test --theme-test --retire-test --file-drop-test --selection-bench; do

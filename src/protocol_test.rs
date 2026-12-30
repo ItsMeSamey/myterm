@@ -5,6 +5,12 @@ use super::{MytermCell, MytermSnapshot, Shared, Size, ghostty, mutex};
 use std::{ffi::c_void, sync::Arc};
 use std::io::{self, Write};
 
+// The gallery always displays the same four-color 2x2 PNG. Preserve the
+// exact bytes produced by the pinned encoder without linking its encoder
+// path into the normal executable. Real protocol tests still generate PNGs.
+const GALLERY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAF0lEQVR4nGMSfO75/z8Dw39GIP4PYgEASuAIPv5Xk4wAAAAASUVORK5CYII=";
+
+#[cfg(test)]
 fn b64(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -22,6 +28,7 @@ fn b64(bytes: &[u8]) -> String {
     }
     result
 }
+#[cfg(test)]
 fn png_image() -> io::Result<Vec<u8>> {
     let mut png = Vec::new();
     {
@@ -256,15 +263,30 @@ fn emit() -> io::Result<()> {
         write!(out, "\x1b[48;2;{i};{};128m ", 255 - i)?;
     }
     writeln!(out, "\x1b[0m\nKitty streamed PNG (four colored quadrants):")?;
-    let png = png_image()?;
     write!(
         out,
         "\x1b_Ga=T,f=100,i=52991,c=12,r=4,q=2;{}\x1b\\\n",
-        b64(&png)
+        GALLERY_PNG_BASE64
     )?;
     writeln!(out, "\x1b[0mGallery complete.")?;
     out.flush()
 }
+#[test]
+fn static_gallery_png_matches_pinned_encoder_and_pixels() {
+    let bytes = png_image().expect("generate the original gallery PNG");
+    assert_eq!(bytes.len(), 80);
+    // Base64 is lossless here: this checks every original compressed byte.
+    assert_eq!(b64(&bytes), GALLERY_PNG_BASE64);
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().expect("decode the gallery PNG");
+    let mut pixels = [0u8; 16];
+    let info = reader.next_frame(&mut pixels).expect("decode gallery pixels");
+    assert_eq!((info.width, info.height, info.bit_depth, info.color_type),
+        (2, 2, png::BitDepth::Eight, png::ColorType::Rgba));
+    assert_eq!(info.buffer_size(), pixels.len());
+    assert_eq!(pixels, [17, 231, 73, 255, 255, 0, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+}
+
 #[test]
 fn protocol_assertions() {
     run().unwrap_or_else(|error| panic!("Terminal protocol assertion failed: {error}"));
