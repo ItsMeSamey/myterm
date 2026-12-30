@@ -2,6 +2,13 @@
 //! QWidget and QSplitter are a projection, never the authority for pane order.
 use std::os::raw::c_int;
 
+// Test-only receipt: count actual active-owner lookups, not elapsed time.
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+
 
 const HORIZONTAL: u32 = 1;
 const VERTICAL: u32 = 2;
@@ -219,6 +226,8 @@ impl MytermUiModel {
         (ids, n)
     }
     fn active(&self) -> u32 {
+        #[cfg(test)]
+        ACTIVE_LOOKUPS.with(|n| n.set(n.get() + 1));
         if let Some(g) = self.group(self.current) {
             if self.group_of(g.focus) == g.id {
                 return g.focus;
@@ -692,9 +701,12 @@ impl MytermUiModel {
                 self.restore_zoom();
                 let (ids, n) = self.panes_in(self.current);
                 if n > 0 {
+                    // Topology and focus cannot change during this immutable
+                    // search; resolve the active owner only once.
+                    let active = self.active();
                     let i = ids[..n]
                         .iter()
-                        .position(|&p| p == self.active())
+                        .position(|&p| p == active)
                         .unwrap_or(0);
                     self.set_focus(ids[(i as i64 + arg as i64).rem_euclid(n as i64) as usize]);
                 }
@@ -916,6 +928,36 @@ pub unsafe extern "C" fn myterm_ui_hit_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cycle_pane_resolves_active_owner_once_for_large_group() {
+        let mut m=MytermUiModel::new(12);
+        // Group lookup is not a constant-offset array index. Make repeated
+        // lookups cross ordinary groups, and place the focus last in a wide group.
+        for _ in 0..128 { m.event(NEW_GROUP,0,1); }
+        m.event(NEW_GROUP,0,512);
+        let (ids,n)=m.panes_in(m.current);
+        assert_eq!(n,512);
+        m.event(FOCUS_INDEX,0,511);
+        assert_eq!(m.active(),ids[511]);
+        ACTIVE_LOOKUPS.with(|n| n.set(0));
+        m.event(CYCLE_PANE,0,1);
+        let calls=ACTIVE_LOOKUPS.with(|n| n.get());
+        eprintln!("MYTERM_CYCLE_OWNER_LOOKUPS actual={calls} panes={}",ids.len());
+        assert_eq!(calls,1);
+        assert_eq!(m.active(),ids[0]);
+        assert_eq!(m.actions,[MytermUiAction{kind:FOCUS,a:ids[0],b:0,c:0,d:0}]);
+        // Reverse and large signed deltas retain exact wrap semantics.
+        m.event(CYCLE_PANE,0,-1);
+        assert_eq!(m.active(),ids[511]);
+        let i=(511i64+i64::from(i32::MIN)).rem_euclid(n as i64) as usize;
+        m.event(CYCLE_PANE,0,i32::MIN);
+        assert_eq!(m.active(),ids[i]);
+        assert_invariants(&m);
+        let mut empty=MytermUiModel::new(12);
+        empty.event(CYCLE_PANE,0,1);
+        assert_eq!(empty.active(),0);
+        assert!(empty.actions.is_empty());
+    }
     #[test]
     fn notice_targets_stable_live_panes_only() {
         let mut m=MytermUiModel::new(12);
