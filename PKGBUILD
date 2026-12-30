@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=63
+pkgrel=64
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
@@ -92,6 +92,7 @@ check() {
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_TEST_FRAME_RETIRE_ONLY=1 timeout 15s "$qa" --retire-test
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_PRIVATE_DROP_TEST=1 timeout 15s "$qa" --file-drop-test --size 900x400
     TMPDIR="$run" python3 -I -B tests/notification_receipt.py "$qa"
+    env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh MYTERM_TEST_TEXT_SCRATCH_ONLY=1 "$qa" --damage-test --panes 1
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" QT_QPA_PLATFORM=offscreen SHELL=/bin/sh "$qa" --damage-test
     # Explicit system-style override must be honored, then live palette and
     # style transitions must repaint chrome without touching terminal ANSI.

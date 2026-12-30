@@ -23,7 +23,8 @@ markers = ("protocol-test", "self-test", "damage-test", "theme-test",
     "MYTERM_PRIVATE_TEST_BUS", "MYTERM_PRIVATE_CLOSE_TEST", "MYTERM_PRIVATE_DROP_TEST",
     "MYTERM_TEST_FRAME_RETIRE_ONLY", "MYTERM_TEST_EXITED_PANE_ONLY",
     "MYTERM_TEST_OVERVIEW_RETENTION_ONLY", "MYTERM_TEST_SCROLL_THUMB_ONLY",
-    "MYTERM_TEST_CURSOR_COLOR_ONLY", "MYTERM_NATIVE_FILE_DROP", "MYTERM_EXPECT_ICON_THEME",
+    "MYTERM_TEST_CURSOR_COLOR_ONLY", "MYTERM_TEST_TEXT_SCRATCH_ONLY", "MYTERM_TEXT_SCRATCH_REUSE",
+    "MYTERM_NATIVE_FILE_DROP", "MYTERM_EXPECT_ICON_THEME",
     "MYTERM_PRIVATE_ICON_CONFIG", "MYTERM_CHECK_DROP_SELECTION", "MYTERM_MOUSE_READY",
     "MYTERM_UI_PASS", "MYTERM_SELECTION_READY", "pure black and white defaults",
     "ANSI/truecolor and background", "myterm_protocol_test")
@@ -36,7 +37,8 @@ for marker in ("--emit-test", "MyTerm live protocol gallery"):
         raise SystemExit(f"MyTerm production gallery marker missing: {marker}")
 if len(sys.argv) == 3:
     qa = Path(sys.argv[2]).read_bytes()
-    for marker in ("self-test", "MYTERM_PRIVATE_TEST_BUS", "MYTERM_TEST_FRAME_RETIRE_ONLY"):
+    for marker in ("self-test", "MYTERM_PRIVATE_TEST_BUS", "MYTERM_TEST_FRAME_RETIRE_ONLY",
+                   "MYTERM_TEST_TEXT_SCRATCH_ONLY", "MYTERM_TEXT_SCRATCH_REUSE"):
         if not contains(qa, marker):
             raise SystemExit(f"MyTerm QA fixture marker missing: {marker}")
 PY

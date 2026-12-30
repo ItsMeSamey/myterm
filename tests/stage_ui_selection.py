@@ -35,7 +35,8 @@ assert len(helper_data) <= 128*1024 and sha(helper_data) == helper_digest
 manifest = (APP/'ui.headers.sha256').read_bytes()
 assert sha(manifest) == stage_pin['_ui_selection_sha256']
 names = {line.split('  ', 1)[1] for line in manifest.decode('ascii').splitlines()}
-assert len(names) == 29
+# Keep this exact fixture closure in sync with the pinned source manifest.
+assert len(names) == len(manifest.splitlines()) == 30
 
 with tempfile.TemporaryDirectory(prefix='myterm-ui-selection-') as tmp:
     root = Path(tmp)
