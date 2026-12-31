@@ -13,10 +13,10 @@ pressure:
 	$(LINK) $(LFLAGS) -Wl,--wrap=myterm_visit_images,--wrap=myterm_visit_images_at -o "$(OUT)/probe" "$(OUT)/probe.o" $(OBJECTS) $(OBJCOMP) $(LIBS)
 MAKE
 cd "$tmp"
-mkdir -m700 home runtime
+runs=single
 case ${2:-single} in
-    single) ;;
-    multi|large) touch "$2" ;;
+    single|multi|large) ;;
+    cache-pair) runs="fresh reused" ;;
     *) exit 2 ;;
 esac
 cat >producer <<'PY'
@@ -100,7 +100,14 @@ send(b'\x1b[?2026h\x1b[H\x1b[48;2;1;230;4m    ')
 os.read(0,1)
 PY
 chmod 700 producer
-timeout 20s env -i PATH=/usr/bin LC_ALL=C.UTF-8 HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" \
-    DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-bus" QT_QPA_PLATFORM=offscreen \
-    SHELL="$tmp/producer" "$tmp/probe" --shell "$tmp/producer" --cwd "$tmp"
-test -f done
+for run in $runs; do
+    mkdir -m700 "$tmp/$run"
+    cd "$tmp/$run"
+    mkdir -m700 home runtime
+    case ${2:-single} in multi|large) touch "$2" ;; esac
+    echo "PTY startup $run"
+    timeout 20s env -i PATH=/usr/bin LC_ALL=C.UTF-8 HOME="$PWD/home" XDG_RUNTIME_DIR="$PWD/runtime" \
+        XDG_CACHE_HOME="$tmp/cache" DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-bus" QT_QPA_PLATFORM=offscreen \
+        SHELL="$tmp/producer" "$tmp/probe" --shell "$tmp/producer" --cwd "$PWD"
+    test -f done
+done

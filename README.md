@@ -173,6 +173,12 @@ key-to-PTY-to-frame round trips. Each sample includes a paint notification,
 5 ms timer polling and pixel verification. These offscreen measurements
 have no machine-specific threshold.
 
+Use `tests/run_pty_pressure.sh .tmp/build cache-pair` to compare first
+paint, early input and peak startup RSS across two processes. Each gets
+a fresh home and PTY. Only the temporary XDG cache is shared and it is
+removed on exit. System Fontconfig caches remain available in both runs,
+so the first run can already be warm on a configured desktop.
+
 For native clipboard and keyboard checks, run
 `tests/run_display_pty.sh xcb /path/to/myterm` or
 `tests/run_display_pty.sh wayland /path/to/myterm`. Both start a private

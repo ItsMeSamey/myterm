@@ -15,6 +15,7 @@
 #include <vector>
 #include <future>
 #include <thread>
+#include <sys/resource.h>
 
 // Count visits at the public C ABI without adding production counters.
 static unsigned visits;
@@ -142,6 +143,9 @@ class Pressure final : public QObject {
             std::fprintf(stderr,"startup_to_first_paint_us=%lld early_key_to_dsr_us=%lld\n",
                          static_cast<long long>(firstPaint/1000),
                          static_cast<long long>((startup.nsecsElapsed()-earlyInput)/1000));
+            rusage usage{};
+            if(getrusage(RUSAGE_SELF,&usage)==0)
+                std::fprintf(stderr,"startup_peak_rss_kib=%ld\n",usage.ru_maxrss);
             if(QGuiApplication::applicationDisplayName()!="MyTerm" ||
                QCoreApplication::applicationName()!="myterm")qFatal("App name mismatch");
             pane=QApplication::focusWidget();
