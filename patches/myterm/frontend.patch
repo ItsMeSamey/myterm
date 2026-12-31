@@ -61,7 +61,18 @@
 +        }
          if(repaint)schedulePaint(damage);
      }
-@@ -5611,6 +5649,7 @@
+@@ -5047,5 +5085,10 @@
+         sendKey(views[1],Qt::Key_Escape);
+         if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
++        // Without procfs child lists an idle shell cannot be certified safe.
++        // Finish our own shell before closing, retaining the safe-close check.
++        if(!QFileInfo::exists("/proc/thread-self/children")){
++            if(!waitCloseRisk(views[0],MYTERM_CLOSE_UNKNOWN)||!finishTestShell(views[0]))return false;
++        }
+         if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
+         closeTab(tabs_->currentIndex());
+         if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
+@@ -5611,6 +5654,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));
