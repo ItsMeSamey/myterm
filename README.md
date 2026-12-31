@@ -159,6 +159,9 @@ offscreen driver uses a synthetic raw PTY and checks the exact focus
 and key reports while resizing a text-only alternate screen. A Kitty
 image stays on the primary screen. The test counts graphics calls at
 link time and fails if the inactive image causes paint-layer visits.
+The raw child stays silent until the focused widget receives a paint event
+and the child reads the exact early key. The probe times Qt startup to
+that paint event and early input to the child's confirmed status reply.
 The same run checks bracketed paste after Ctrl+Space, Kitty pixels in
 scrollback, and recovery when the producer leaves a synchronized frame open.
 With a helper holding the model lock during a Kitty visit, the probe compares

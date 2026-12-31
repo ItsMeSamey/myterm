@@ -82,7 +82,8 @@ void report(const char *name, Samples &values) {
 }
 class Pressure final : public QObject {
     QTimer timer;
-    QElapsedTimer clock;
+    QElapsedTimer clock,startup;
+    qint64 firstPaint=0,earlyInput=0;
     Samples keys,focus,resizes,paints,ticks,feedback;
     qint64 keyStart=0;
     void sendProbeKey(){
@@ -111,6 +112,8 @@ class Pressure final : public QObject {
         QApplication::sendEvent(focused,&up);
     }
     bool eventFilter(QObject *target,QEvent *event) override {
+        if(!firstPaint&&event->type()==QEvent::Paint&&target==QApplication::focusWidget())
+            firstPaint=startup.nsecsElapsed();
         if(target==pane && event->type()==QEvent::Paint) {
             if(static_cast<QPaintEvent *>(event)->region()==QRegion(pane->rect()))++full;
             if(stage==2)resumedPaint=true;
@@ -123,10 +126,26 @@ class Pressure final : public QObject {
     }
     void tick() {
         if(!pane){
-            if(!QFileInfo::exists("ready")||!QApplication::focusWidget())return;
+            auto *focused=QApplication::focusWidget();
+            if(!focused||!firstPaint)return;
+            // The raw child emits nothing until it receives this exact key.
+            if(!earlyInput){
+                if(!QFileInfo::exists("waiting"))return;
+                earlyInput=startup.nsecsElapsed();
+                QKeyEvent down(QEvent::KeyPress,Qt::Key_E,Qt::NoModifier,"e");
+                QKeyEvent up(QEvent::KeyRelease,Qt::Key_E,Qt::NoModifier,"e");
+                QApplication::sendEvent(focused,&down);
+                QApplication::sendEvent(focused,&up);
+                return;
+            }
+            if(!QFileInfo::exists("ready"))return;
+            std::fprintf(stderr,"startup_to_first_paint_us=%lld early_key_to_dsr_us=%lld\n",
+                         static_cast<long long>(firstPaint/1000),
+                         static_cast<long long>((startup.nsecsElapsed()-earlyInput)/1000));
             if(QGuiApplication::applicationDisplayName()!="MyTerm" ||
                QCoreApplication::applicationName()!="myterm")qFatal("App name mismatch");
             pane=QApplication::focusWidget();
+            qApp->removeEventFilter(this);
             pane->installEventFilter(this);
             visits=0;
             clock.start();
@@ -242,6 +261,8 @@ class Pressure final : public QObject {
     }
 public:
     Pressure():QObject(qApp) {
+        startup.start();
+        qApp->installEventFilter(this);
         timer.setTimerType(Qt::PreciseTimer);
         connect(&timer,&QTimer::timeout,this,[this]{tick();});
         timer.start(5);

@@ -23,6 +23,9 @@ cat >producer <<'PY'
 #!/usr/bin/python3 -I
 import os, select, tty, time
 tty.setraw(0)
+# Require a real frontend paint and keyboard input before any output.
+open('waiting','x').close()
+assert os.read(0,1)==b'e'
 def send(data):
     view=memoryview(data)
     while view:
