@@ -457,9 +457,13 @@ impl Shared {
         if queue.closed || self.stop.load(Ordering::Acquire) {
             return false;
         }
+        // The worker takes both fields in one critical section. Only the
+        // first pending request needs to wake it, even if the eventfd was
+        // already drained before the worker takes the latest geometry.
+        let wake = queue.resize.is_none() && !queue.pixels_changed;
         queue.resize = Some(size);
         drop(queue);
-        self.command.signal();
+        if wake { self.command.signal(); }
         true
     }
     fn close_input_epoch(&self)->Option<u64>{
@@ -1575,9 +1579,10 @@ pub unsafe extern "C" fn myterm_set_cell_size(
             drop(terminal);
             s.shared.ready.signal();
         } else {
+            let wake = q.resize.is_none() && !q.pixels_changed;
             q.pixels_changed = true;
             drop(q);
-            s.shared.command.signal();
+            if wake { s.shared.command.signal(); }
         }
     }
     1
@@ -2537,3 +2542,6 @@ mod exited_history_tests {
         assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
     }
 }
+
+#[cfg(test)]
+mod burst_test;

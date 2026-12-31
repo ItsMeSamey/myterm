@@ -358,6 +358,22 @@ unsafe extern "C" fn clipboard_write(
                 if c.data.len>crate::CLIPBOARD_WRITE_LIMIT||c.data.len!=0&&c.data.ptr.is_null(){return GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;}
                 let text=if c.data.len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(c.data.ptr,c.data.len)}};
                 if std::str::from_utf8(text).is_err(){return GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;}
+                // The GUI takes ownership under this same lock. Reuse only
+                // unread, short, equal-sized buffers. Keep large copies and
+                // allocations outside the lock and never retain a large paste
+                // for a subsequent small write.
+                if !text.is_empty() && text.len() <= 4096 {
+                    let mut pending = mutex(&shared.clipboard);
+                    if let Some(item) = &mut pending[i] {
+                        if item.bytes.len() == text.len() {
+                            item.bytes.copy_from_slice(text);
+                            item.serial = crate::next_clipboard_serial();
+                            drop(pending);
+                            shared.ready.signal();
+                            return GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+                        }
+                    }
+                }
                 let mut bytes=Vec::new();
                 if bytes.try_reserve_exact(text.len()).is_err(){return GHOSTTY_CLIPBOARD_WRITE_RESULT_IO_ERROR;}
                 bytes.extend_from_slice(text);bytes
@@ -365,8 +381,10 @@ unsafe extern "C" fn clipboard_write(
             _=>return GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED,
         };
         let mut pending=mutex(&shared.clipboard);
-        pending[i]=Some(crate::PendingClipboard{serial:crate::next_clipboard_serial(),bytes});
-        drop(pending);shared.ready.signal();
+        let old = pending[i].replace(crate::PendingClipboard{serial:crate::next_clipboard_serial(),bytes});
+        drop(pending);
+        shared.ready.signal();
+        drop(old);
         GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
     })();
     if let Some(reply)=write.reply{unsafe{reply(request,&GhosttyClipboardWriteReply{size:size_of::<GhosttyClipboardWriteReply>(),result,remember:false})};}
@@ -2166,6 +2184,29 @@ mod tests {
         {let mut title=mutex(&b.shared.title);assert!(title.changed);assert_eq!(title.value,"active title");title.changed=false;}
         b.write(b"\x1b]2;active title\x07");assert!(!mutex(&b.shared.title).changed);
         b.write(b"\x1b");b.write(b"c");let title=mutex(&b.shared.title);assert!(title.changed&&title.value.is_empty());
+    }
+    #[test]
+    fn osc52_replacements_reuse_storage_and_advance_serial() {
+        let mut b = backend();
+        b.write(b"\x1b]52;c;YWJj\x07");
+        let state = |b: &Backend| {
+            let pending = mutex(&b.shared.clipboard);
+            let item = pending[0].as_ref().unwrap();
+            (item.bytes.as_ptr(), item.serial)
+        };
+        let (mut ptr, mut serial) = state(&b);
+        let mut replacements = 0;
+        for _ in 0..256 {
+            for msg in [b"\x1b]52;c;ZGVm\x07", b"\x1b]52;c;YWJj\x07"] {
+                b.write(msg);
+                let (next, id) = state(&b);
+                assert!(id > serial);
+                replacements += usize::from(next != ptr);
+                (ptr, serial) = (next, id);
+            }
+        }
+        assert_eq!(mutex(&b.shared.clipboard)[0].as_ref().unwrap().bytes, b"abc");
+        assert_eq!(replacements, 0);
     }
     #[test]
     fn osc52_primary_support_applies_to_first_write() {
