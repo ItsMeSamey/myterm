@@ -415,6 +415,13 @@ struct Render {
     snapshot_colors: Option<GhosttyRenderStateColors>,
 }
 impl Render {
+    fn clear_placements(&mut self) {
+        for buffer in [&mut self.placements, &mut self.placements_next] {
+            buffer.clear();
+            if buffer.capacity() > 64 { *buffer = Vec::new(); }
+        }
+        self.placement_layers = LayerOffsets::default();
+    }
     fn new() -> io::Result<Self> {
         let mut r = Self {
             state: ptr::null_mut(),
@@ -1049,10 +1056,7 @@ impl Backend {
                 if m.has_images==0&&r.image_key.take().is_some(){
                     // Release large image-placement high-water allocations
                     // once the graphics store is empty; small buffers are reused.
-                    r.placements.clear();r.placements_next.clear();
-                    r.placement_layers=LayerOffsets::default();
-                    if r.placements.capacity()>64{r.placements=Vec::new();}
-                    if r.placements_next.capacity()>64{r.placements_next=Vec::new();}
+                    r.clear_placements();
                     r.placements_revision=0;r.image_complete=false;
                 } else if prepared.is_some() && r.image_complete && r.placements.is_empty() {
                     // A complete empty iterator proves this displayed frame
@@ -1364,6 +1368,15 @@ impl Backend {
             }
             std::mem::swap(&mut r.placements,&mut r.placements_next);
             r.placement_layers=layers.offsets();
+            // Lowercase Kitty deletes can retire placements while keeping
+            // reusable pixels. Finish damage accounting before reclaiming
+            // scratch storage. Scrolling alone does not change the Kitty
+            // storage generation and must not churn the viewport buffers.
+            if complete && r.placements.is_empty() && r.generation == self.generation
+                && r.image_key.is_some_and(|old| old.1 == key.1 && old.0 != key.0)
+            {
+                r.clear_placements();
+            }
             r.image_key=Some(key);
             r.image_complete=complete;
             r.placements_revision=r.generation;
@@ -2516,6 +2529,37 @@ mod tests {
         let r = b.render.as_ref().unwrap();
         assert!(r.placements.is_empty() && r.placements_next.is_empty());
         for layer in 0..3 { assert_eq!(r.placement_layers.range(layer), 0..0); }
+    }
+    #[test]
+    fn deleting_placements_keeps_pixels_but_releases_large_viewport_buffers() {
+        let mut b = backend();
+        b.write(b"\x1b_Ga=t,f=32,s=1,v=1,i=42,q=2;/wAA/w==\x1b\\");
+        for id in 1..=1024 {
+            b.write(format!("\x1b_Ga=p,i=42,p={id},c=1,r=1,C=1,q=2;\x1b\\").as_bytes());
+        }
+        assert_ne!(b.prepare_images().unwrap(), 0);
+        assert_eq!(b.render.as_ref().unwrap().placements.len(), 1024);
+        b.write(b"text");
+        b.prepare_images().unwrap();
+        b.write(b"\x1b[25;1H\n");
+        b.prepare_images().unwrap();
+        let r = b.render.as_ref().unwrap();
+        assert!(r.placements.is_empty());
+        assert!(r.placements.capacity() >= 1024 && r.placements_next.capacity() >= 1024);
+        b.scroll(Some(1));
+        let old = b.prepare_images().unwrap();
+        assert_eq!(b.render.as_ref().unwrap().placements.len(), 1024);
+        b.write(b"\x1b_Ga=d,d=i,i=42,q=2;\x1b\\");
+        assert_ne!(b.prepare_images().unwrap(), 0);
+        assert_eq!(b.image_bytes, 4);
+        let r = b.render.as_ref().unwrap();
+        assert!(r.placements.is_empty());
+        let retained = (r.placements.capacity()+r.placements_next.capacity()) * size_of::<Placement>();
+        assert_eq!(retained,0,"retained obsolete placement bytes");
+        assert_eq!(b.image_damage(old,b.image_revision).kind,1);
+        b.scroll(None);
+        b.write(b"\x1b[H\x1b_Ga=p,i=42,p=12,c=1,r=1,C=1,q=2;\x1b\\");
+        assert_eq!(images(&mut b).pixels, [255,0,0,255]);
     }
     #[test]
     fn retained_kitty_pixels_do_not_block_text_paints_after_scrolling() {

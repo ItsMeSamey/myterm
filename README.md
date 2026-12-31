@@ -156,7 +156,19 @@ offscreen driver uses a synthetic raw PTY and checks the exact focus
 and key reports while resizing a text-only alternate screen. A Kitty
 image stays on the primary screen. The test counts graphics calls at
 link time and fails if the inactive image causes paint-layer visits.
+The same run checks bracketed paste after Ctrl+Space, Kitty pixels in
+scrollback, and recovery when the producer leaves a synchronized frame open.
 Timing samples are diagnostic and have no machine-specific threshold.
+
+For native clipboard and keyboard checks, run
+`tests/run_display_pty.sh xcb /path/to/myterm` or
+`tests/run_display_pty.sh wayland /path/to/myterm`. Both start a private
+Xvfb server with `xvfb-run`, `xauth`, and `xdotool`. The X11 test uses
+`xclip`. The Wayland test runs Weston’s X11 backend and kiosk shell inside
+that server and needs `xwininfo`, `wl-clipboard`, and the Qt Wayland plugin.
+Each test uses a synthetic raw PTY, checks UTF-8 clipboard bytes in both
+directions, verifies OSC 52 read privacy, and checks that resizing during
+synchronized output changes the child's terminal geometry.
 
 The normal release has no private UI fixture dispatch or paint/drop
 measurement counters. For native fixture development, build the separate,
