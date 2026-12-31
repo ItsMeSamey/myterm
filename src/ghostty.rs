@@ -365,14 +365,16 @@ unsafe extern "C" fn clipboard_write(
                 let text=if c.data.len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(c.data.ptr,c.data.len)}};
                 if std::str::from_utf8(text).is_err(){return GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;}
                 // The GUI takes ownership under this same lock. Reuse only
-                // unread, short, equal-sized buffers. Keep large copies and
+                // unread, short buffers with enough space. Keep large copies and
                 // allocations outside the lock and never retain a large paste
                 // for a subsequent small write.
-                if !text.is_empty() && text.len() <= 4096 {
+                const REUSE_LIMIT: usize = 4096;
+                if !text.is_empty() && text.len() <= REUSE_LIMIT {
                     let mut pending = mutex(&shared.clipboard);
                     if let Some(item) = &mut pending[i] {
-                        if item.bytes.len() == text.len() {
-                            item.bytes.copy_from_slice(text);
+                        if (text.len()..=REUSE_LIMIT).contains(&item.bytes.capacity()) {
+                            item.bytes.clear();
+                            item.bytes.extend_from_slice(text);
                             item.serial = crate::next_clipboard_serial();
                             drop(pending);
                             shared.ready.signal();
@@ -2207,16 +2209,32 @@ mod tests {
         let (mut ptr, mut serial) = state(&b);
         let mut replacements = 0;
         for _ in 0..256 {
-            for msg in [b"\x1b]52;c;ZGVm\x07", b"\x1b]52;c;YWJj\x07"] {
+            for (msg, expected) in [
+                (b"\x1b]52;c;ZGVm\x07", &b"def"[..]),
+                (b"\x1b]52;c;YQ==\x07", &b"a"[..]),
+                (b"\x1b]52;c;w6k=\x07", "é".as_bytes()),
+                (b"\x1b]52;c;YWJj\x07", &b"abc"[..]),
+            ] {
                 b.write(msg);
                 let (next, id) = state(&b);
                 assert!(id > serial);
+                assert_eq!(mutex(&b.shared.clipboard)[0].as_ref().unwrap().bytes, expected);
                 replacements += usize::from(next != ptr);
                 (ptr, serial) = (next, id);
             }
         }
         assert_eq!(mutex(&b.shared.clipboard)[0].as_ref().unwrap().bytes, b"abc");
         assert_eq!(replacements, 0);
+
+        // A small replacement must release a large unread paste.
+        let large = base64(&[b'x'; 8192]);
+        b.write(format!("\x1b]52;c;{large}\x07").as_bytes());
+        assert_eq!(mutex(&b.shared.clipboard)[0].as_ref().unwrap().bytes.len(), 8192);
+        b.write(b"\x1b]52;c;YQ==\x07");
+        let pending = mutex(&b.shared.clipboard);
+        let item = pending[0].as_ref().unwrap();
+        assert_eq!(item.bytes, b"a");
+        assert!(item.bytes.capacity() <= 4096);
     }
     #[test]
     fn osc52_primary_support_applies_to_first_write() {
