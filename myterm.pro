@@ -9,6 +9,20 @@ equals(MYTERM_QA, 1) {
 HEADERS += $$PWD/include/myterm.h $$PWD/include/myterm_ui.h
 isEmpty(SMALLTHINGZ_UI): error("Set SMALLTHINGZ_UI to the verified pinned UI source stage")
 !include($$quote($$SMALLTHINGZ_UI/native/applications/myterm/myterm.pri)): error("Missing authoritative MyTerm UI module")
+# Keep the pinned source cache immutable. Production and QA compile the
+# same build-local correction until it is part of the shared UI revision.
+MYTERM_FRONTEND = $$SMALLTHINGZ_UI/native/applications/myterm
+MYTERM_MAIN = $$MYTERM_FRONTEND/main.cpp
+SOURCES -= $$MYTERM_MAIN
+INCLUDEPATH += $$MYTERM_FRONTEND
+frontend_patch.input = MYTERM_MAIN
+frontend_patch.output = patched/main.cpp
+MYTERM_PATCH = $$PWD/patches/myterm/frontend.patch
+frontend_patch.depends = $$MYTERM_PATCH $$HEADERS
+frontend_patch.commands = patch --batch --forward --fuzz=0 -o ${QMAKE_FILE_OUT}.tmp ${QMAKE_FILE_IN} $$shell_quote($$MYTERM_PATCH) && mv ${QMAKE_FILE_OUT}.tmp ${QMAKE_FILE_OUT}
+frontend_patch.variable_out = SOURCES
+frontend_patch.CONFIG += target_predeps
+QMAKE_EXTRA_COMPILERS += frontend_patch
 INCLUDEPATH += $$PWD/include $$SMALLTHINGZ_UI/qt/include
 isEmpty(MYTERM_RUST_LIB): MYTERM_RUST_LIB = $$PWD/target/release/libmyterm_core.a
 isEmpty(MYTERM_BUILD_VERSION): MYTERM_BUILD_VERSION = 0.1.0

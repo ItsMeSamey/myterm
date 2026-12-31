@@ -1,0 +1,71 @@
+--- a/main.cpp
++++ b/main.cpp
+@@ -1681,6 +1681,34 @@
+         const auto green=replaced.pixelColor(pixel);
+         const bool exact=full==replaced&&green.green()>200&&green.red()<30;
+         fprintf(stderr,"Changed image bounds parity=%d dirty=%dx%d / %dx%d, bg=%zu/%zu fg=%zu/%zu\n",int(exact),dirty.boundingRect().width(),dirty.boundingRect().height(),width(),height(),replacedPartial.bgCells,replacedFull.bgCells,replacedPartial.fgCells,replacedFull.fgCells);
++        // Force the real stale-layer path while the producer is waiting.
++        // A partial redraw cannot repair an interrupted paint. A fresh
++        // full snapshot, however, must supersede the queued recovery.
++        for(bool fullSnapshot : {false,true}){
++            const auto current=imageRevision_;
++            imageRevision_=revision;
++            QPainter painter(&replaced);
++            const bool stale=!drawImages(painter,0,QRegion(rect()),nullptr);
++            painter.end();
++            imageRevision_=current;
++            if(!stale||!imageRecoveryQueued_)return false;
++            auto handler=std::move(damageCallback_);
++            int fullRequests=0;
++            damageCallback_=[&](const QRegion &r){if(r==QRegion(rect()))++fullRequests;};
++            if(fullSnapshot){
++                imageRevision_=0; // No prior graphics identity: full snapshot damage.
++                refresh();
++            }else schedulePaint(QRegion(QRect(0,0,1,1)));
++            const int before=fullRequests;
++            QCoreApplication::sendPostedEvents(this,QEvent::MetaCall);
++            damageCallback_=std::move(handler);
++            if(before!=int(fullSnapshot)||fullRequests!=1||imageRecoveryQueued_){
++                fprintf(stderr,"Stale image recovery full=%d before=%d requests=%d queued=%d\n",
++                        int(fullSnapshot),before,fullRequests,int(imageRecoveryQueued_));
++                return false;
++            }
++        }
++        fprintf(stderr,"Stale image recovery survives partial damage and retires on full snapshot PASS\n");
+         sendInput("\n",false);
+         return exact&&replacedPartial.bgCells<replacedFull.bgCells&&replacedPartial.fgCells<replacedFull.fgCells;
+     }
+@@ -2613,8 +2641,11 @@
+             if(!imageRecoveryQueued_){
+                 imageRecoveryQueued_=true;
+                 QTimer::singleShot(0,this,[this]{
+-                    imageRecoveryQueued_=false;
+-                    if(isVisible()&&ready()&&!visualSuspended_){refresh();schedulePaint();}
++                    // A newer successful snapshot may have repaired this
++                    // paint already. Busy snapshots retry on the unlock edge.
++                    if(!imageRecoveryQueued_)return;
++                    if(isVisible()&&ready()&&!visualSuspended_)refresh(true,true);
++                    else imageRecoveryQueued_=false;
+                 });
+             }
+         }
+@@ -2754,4 +2785,11 @@
+         }
+         if(scrollThumbVisible_&&(current.history_size!=previous.history_size||moved||geometry)){damage+=scrollThumbStrip();if(!current.history_size)hideScrollThumb();}
++        // A stale layer aborted paintContents before it could draw all
++        // layers and the cursor. Repair exactly once with the first complete
++        // snapshot, even if a notifier beats the queued recovery callback.
++        if(repaint&&imageRecoveryQueued_){
++            imageRecoveryQueued_=false;
++            damage=rect();
++        }
+         if(repaint)schedulePaint(damage);
+     }
+@@ -5611,6 +5649,7 @@
+         desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
+     }else smallthingz::refreshTooltipPalette(app.palette());
+     QCoreApplication::setApplicationName(QStringLiteral("myterm"));
++    QGuiApplication::setApplicationDisplayName(QStringLiteral("MyTerm"));
+ #ifdef MYTERM_BUILD_VERSION
+     QCoreApplication::setApplicationVersion(QStringLiteral(MYTERM_BUILD_VERSION));
+ #else

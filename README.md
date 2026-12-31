@@ -150,6 +150,14 @@ scrollback and resize.
 color ramps, Unicode, styles and streamed Kitty PNG. This ordinary user CLI
 does not run the private protocol assertions.
 
+Run `tests/run_pty_pressure.sh .tmp/build` against a completed release
+build to measure Qt event, paint, focus, resize and key timings. The
+offscreen driver uses a synthetic raw PTY and checks the exact focus
+and key reports while resizing a text-only alternate screen. A Kitty
+image stays on the primary screen. The test counts graphics calls at
+link time and fails if the inactive image causes paint-layer visits.
+Timing samples are diagnostic and have no machine-specific threshold.
+
 The normal release has no private UI fixture dispatch or paint/drop
 measurement counters. For native fixture development, build the separate,
 never-installed QA executable against the already-built production Rust core
@@ -185,7 +193,12 @@ Bundled and linked third-party components retain their own licenses; see
 ### Shared desktop frontend
 
 The exact SmallThingz/ui revision and archive digest live in `ui.lock`;
-`ui.headers.sha256` names the exact authoritative MyTerm Qt frontend, icon, required common headers and MIT notices. The frontend is maintained in `SmallThingz/ui/native/applications/myterm`; this repository retains the Rust core and its C ABI.
+`ui.headers.sha256` names the exact authoritative MyTerm Qt frontend, icon, required common headers and MIT notices. The frontend is maintained in `SmallThingz/ui/native/applications/myterm`. This repository retains the Rust core and its C ABI.
+Both qmake targets apply `patches/myterm/frontend.patch` to a build-local
+copy of the verified source. This keeps the shared cache unchanged.
+The patch handles stale image recovery, adds its damage regression and
+sets the Qt display name. Retire the corresponding hunks when updating
+to a shared revision that includes them.
 `ui.stage.lock` separately pins the SHA-256 of the exact manifest and the
 shared Python staging helper. A normal package build obtains both public
 inputs through makepkg. For a direct local build, supply the pinned archive

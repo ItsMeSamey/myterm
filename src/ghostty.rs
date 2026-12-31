@@ -476,7 +476,7 @@ pub(super) struct Backend {
     size: Size,
     activity: u64,
     compression_due: Option<Instant>,
-    last_image_generation: u64,
+    last_image_generation: Option<u64>,
     image_revision: u64,
     last_graphics_damage: crate::MytermImageDamage,
     last_image_screen: Option<GhosttyTerminalScreen>,
@@ -513,7 +513,7 @@ impl Backend {
             size,
             activity: 0,
             compression_due: None,
-            last_image_generation: 0,
+            last_image_generation: None,
             image_revision: 0,
             last_graphics_damage: Default::default(),
             last_image_screen: None,
@@ -1012,7 +1012,11 @@ impl Backend {
             mode: self.modes(),
             exited: self.shared.exited.load(Ordering::Acquire) as u32,
             exit_code: self.shared.exit_code.load(Ordering::Acquire),
-            has_images: (self.image_bytes != 0) as u32,
+            // Accounting includes both screens. Ghostty generation zero
+            // proves the active storage is empty. Requesting image layers
+            // then would yield revision zero and force full damage on every
+            // text frame. Keep the conservative path on query failure.
+            has_images: (self.image_bytes != 0 && self.last_image_generation != Some(0)) as u32,
             mouse_shape: term_get::<GhosttyMouseShape>(
                 self.term,
                 GHOSTTY_TERMINAL_DATA_MOUSE_SHAPE,
@@ -1310,7 +1314,7 @@ impl Backend {
     // image generations, storage, active screen and cell pixel geometry.
     // Cache the image list once per render generation, sharing it with paint.
     fn prepare_images(&mut self)->Option<u64>{
-        let storage_generation=self.storage_generation();
+        let storage_generation=self.storage_generation()?;
         if storage_generation==0 || self.update_render().is_err(){return None;}
         let key=(storage_generation,term_get::<GhosttyTerminalScreen>(self.term,GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN),self.shared.cell_pixels());
         let r=self.render.as_mut().unwrap();
@@ -1552,14 +1556,13 @@ impl Backend {
         term_get::<GhosttyKittyGraphics>(self.term, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS)
             .filter(|p| !p.is_null())
     }
-    fn storage_generation(&self) -> u64 {
+    fn storage_generation(&self) -> Option<u64> {
         self.storage()
             .and_then(|s| {
                 out::<u64>(|v| unsafe {
                     ghostty_kitty_graphics_get(s, GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION, v)
                 })
             })
-            .unwrap_or(0)
     }
     fn raw_memory(&self) -> Option<GhosttyTerminalMemoryUsage> {
         #[cfg(test)]
@@ -2489,6 +2492,41 @@ mod tests {
         let r = b.render.as_ref().unwrap();
         assert!(r.placements.is_empty() && r.placements_next.is_empty());
         for layer in 0..3 { assert_eq!(r.placement_layers.range(layer), 0..0); }
+    }
+    #[test]
+    fn inactive_kitty_storage_does_not_request_visible_layers() {
+        let mut b = backend();
+        let mut cells = vec![MytermCell::default(); 80 * 25];
+        let mut meta = MytermSnapshot::default();
+        let mut revision = 0;
+        let mut damage = [0u64; 4];
+        let mut spans = [MytermDamageSpan::default(); 256];
+        let mut snap = |b: &mut Backend| {
+            let previous = revision;
+            unsafe {
+                b.snapshot_detail_images(cells.as_mut_ptr(), cells.len(), &mut meta,
+                    damage.as_mut_ptr(), spans.as_mut_ptr(), previous == 0, previous, &mut revision);
+            }
+            (meta.has_images, revision)
+        };
+        b.write(b"\x1b_Ga=T,t=d,f=32,s=1,v=1,i=42,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        let (visible, primary) = snap(&mut b);
+        assert_eq!(visible, 1);
+        assert_ne!(primary,0);
+        b.write(b"\x1b[?1049honly text");
+        let (visible, alternate) = snap(&mut b);
+        assert_eq!(b.image_bytes, 4);
+        assert_ne!(primary, alternate);
+        assert_eq!(visible, 0, "primary image must not trigger alternate-screen paint locks");
+        b.write(b"more text");
+        assert_eq!(snap(&mut b), (0, alternate));
+        b.write(b"\x1b[?1049l");
+        let (visible, restored) = snap(&mut b);
+        assert_eq!(visible, 1);
+        assert_ne!(restored, alternate);
+        let mut o = Observed::default();
+        assert!(b.visit_images_at(2, restored, capture, (&mut o as *mut Observed).cast()));
+        assert_eq!(o.pixels, [255, 0, 0, 255]);
     }
     #[test]
     fn versioned_images_preserve_static_damage_and_reject_stale_paints(){
