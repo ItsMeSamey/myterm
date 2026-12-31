@@ -1,3 +1,6 @@
+#[path = "image_layers.rs"]
+mod image_layers;
+use image_layers::{LayerCounts, LayerOffsets, MAX_PLACEMENTS};
 use super::{
     MytermCell, MytermDamageSpan, MytermSnapshot, RESPONSE_LIMIT, Shared, Size, default_color, dim,
     history_cap, mutex,
@@ -379,6 +382,7 @@ struct Render {
     boundary_state: BoundaryState,
     placements: Vec<Placement>,
     placements_next: Vec<Placement>,
+    placement_layers: LayerOffsets,
     placements_revision: u64,
     image_key: Option<(u64, Option<GhosttyTerminalScreen>, (u32,u32))>,
     image_complete: bool,
@@ -395,6 +399,7 @@ impl Render {
             boundary_state: BoundaryState::Ready,
             placements: vec![],
             placements_next: vec![],
+            placement_layers: LayerOffsets::default(),
             placements_revision: 0,
             image_key: None,
             image_complete: false,
@@ -1013,6 +1018,7 @@ impl Backend {
                     // Release large image-placement high-water allocations
                     // once the graphics store is empty; small buffers are reused.
                     r.placements.clear();r.placements_next.clear();
+                    r.placement_layers=LayerOffsets::default();
                     if r.placements.capacity()>64{r.placements=Vec::new();}
                     if r.placements_next.capacity()>64{r.placements_next=Vec::new();}
                     r.placements_revision=0;r.image_complete=false;
@@ -1288,9 +1294,11 @@ impl Backend {
             if r.images.is_null() && unsafe {ghostty_render_state_image_iterator_new(ptr::null(),&mut r.images)}!=GHOSTTY_SUCCESS{return None;}
             if unsafe {ghostty_render_state_get(r.state,GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR,(&mut r.images as *mut GhosttyRenderStateImageIterator).cast())}!=GHOSTTY_SUCCESS{return None;}
             let mut complete=true;
+            let mut layers=LayerCounts::default();
             while unsafe{ghostty_render_state_image_iterator_next(r.images)}{
                 if let Some(p)=read_placement(r.images){
-                    if r.placements_next.len()>=4096{complete=false;break;}
+                    if r.placements_next.len()>=MAX_PLACEMENTS{complete=false;break;}
+                    layers.record(p.layer);
                     r.placements_next.push(p);
                 }else{complete=false;}
             }
@@ -1318,6 +1326,7 @@ impl Backend {
                 self.last_graphics_damage=damage;
             }
             std::mem::swap(&mut r.placements,&mut r.placements_next);
+            r.placement_layers=layers.offsets();
             r.image_key=Some(key);
             r.image_complete=complete;
             r.placements_revision=r.generation;
@@ -1350,7 +1359,9 @@ impl Backend {
         let storage=self.storage()?;
         let r=self.render.as_mut().unwrap();
         let mut n = 0;
-        for p in r.placements.iter().filter(|p| p.layer == layer) {
+        // prepare_images sorted by layer first and committed matching
+        // bounds with the same vector. Visit only this layer's exact slice.
+        for p in &r.placements[r.placement_layers.range(layer as usize)] {
             let image = unsafe { ghostty_kitty_graphics_image(storage, p.id) };
             if image.is_null() {
                 if expected.is_some(){r.image_complete=false;return None;}
@@ -2377,6 +2388,59 @@ mod tests {
         let mut o = Observed::default();
         b.visit_images(2, capture, (&mut o as *mut Observed).cast());
         o
+    }
+    #[test]
+    fn actual_kitty_layer_offsets_keep_callback_order_and_retire_with_vector() {
+        let mut b = backend();
+        // Kitty z ranges place images below background, below text, and above text.
+        // Use distinct colors/positions so filtering/order cannot pass on counts alone.
+        b.write(b"\x1b[3;2H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=71,c=1,r=1,C=1,z=-2000000000,q=2;/wAA/w==\x1b\\");
+        b.write(b"\x1b[4;2H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=72,c=1,r=1,C=1,z=-1,q=2;AP8A/w==\x1b\\");
+        b.write(b"\x1b[5;2H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=73,c=1,r=1,C=1,z=2,q=2;AAD//w==\x1b\\");
+        b.write(b"\x1b[6;2H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=74,c=1,r=1,C=1,z=1,q=2;/wAA/w==\x1b\\");
+        let revision = b.prepare_images().expect("native image preparation");
+        assert_ne!(revision, 0);
+        for _ in 0..3 {
+            for (layer, expected) in [
+                (0, &[255, 0, 0, 255][..]),
+                (1, &[0, 255, 0, 255][..]),
+                (2, &[255, 0, 0, 255, 0, 0, 255, 255][..]),
+            ] {
+                let r = b.render.as_ref().unwrap();
+                let old = r.placements.iter().filter(|p| p.layer == layer)
+                    .cloned().collect::<Vec<_>>();
+                assert_eq!(&r.placements[r.placement_layers.range(layer as usize)], old.as_slice());
+                let mut observed = Observed::default();
+                assert!(b.visit_images_at(layer, revision, capture, (&mut observed as *mut Observed).cast()));
+                assert_eq!(observed.count, expected.len() / 4);
+                assert_eq!(observed.pixels, expected);
+            }
+        }
+        let mut invalid = Observed::default();
+        for layer in [3, u32::MAX] {
+            assert!(!b.visit_images_at(layer, revision, capture, (&mut invalid as *mut Observed).cast()));
+        }
+        assert_eq!(invalid.count, 0);
+
+        b.write(b"\x1b_Ga=d,d=I,i=72,q=2;\x1b\\");
+        let changed = b.prepare_images().expect("deleted layer preparation");
+        assert_ne!(changed, 0);
+        assert_ne!(changed, revision);
+        assert!(!b.visit_images_at(1, revision, capture, (&mut invalid as *mut Observed).cast()));
+        let r = b.render.as_ref().unwrap();
+        assert_eq!(r.placement_layers.range(1).len(), 0);
+        let mut observed = Observed::default();
+        assert!(b.visit_images_at(1, changed, capture, (&mut observed as *mut Observed).cast()));
+        assert_eq!(observed.count, 0);
+
+        b.write(b"\x1b_Ga=d,d=I,i=71,q=2;\x1b\\\x1b_Ga=d,d=I,i=73,q=2;\x1b\\\x1b_Ga=d,d=I,i=74,q=2;\x1b\\");
+        let mut cells = vec![MytermCell::default(); 80 * 25];
+        let mut meta = MytermSnapshot::default();
+        unsafe { b.snapshot(cells.as_mut_ptr(), cells.len(), &mut meta) };
+        assert_eq!(meta.has_images, 0);
+        let r = b.render.as_ref().unwrap();
+        assert!(r.placements.is_empty() && r.placements_next.is_empty());
+        for layer in 0..3 { assert_eq!(r.placement_layers.range(layer), 0..0); }
     }
     #[test]
     fn versioned_images_preserve_static_damage_and_reject_stale_paints(){
