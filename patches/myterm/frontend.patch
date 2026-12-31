@@ -141,7 +141,39 @@
          run_.clear();glyph_.clear();
          graphemes_.reset();
          meta_ = {};exitFooterRetry_.clear();
-@@ -2304,6 +2359,7 @@
+@@ -2294,23 +2349,43 @@
+         refresh();
+     }
+ 
++    QRect cursorDamage(const MytermSnapshot &m) const {
++        if(!m.cursor_shape||m.cursor_row>=meta_.rows||m.cursor_col>=meta_.cols)return {};
++        if(!fontSet_||size_t(m.cursor_row)*meta_.cols+m.cursor_col>=cells_.size())return rect();
++        const auto &cell=cells_[size_t(m.cursor_row)*meta_.cols+m.cursor_col];
++        // A block cursor redraws its glyph without a cell clip.
++        // Keep the prior whole-row damage for complex fallback
++        // glyphs, but narrow ordinary cursor motion and blanks.
++        if(m.cursor_shape==MYTERM_CURSOR_BLOCK && cell.ch && cell.ch!=' ' && !asciiCell(cell)) {
++            return QRect(0,margin+int(m.cursor_row)*cellHeight_,width(),cellHeight_);
++        }
++        const int span=(cell.flags&MYTERM_WIDE)&&m.cursor_col+1<meta_.cols?2:1;
++        const int x=margin+int(m.cursor_col)*cellWidth_,y=margin+int(m.cursor_row)*cellHeight_;
++        const int bleed=m.cursor_shape==MYTERM_CURSOR_BLOCK?int(fontSet_->horizontalBleed)*cellWidth_:0;
++        return QRect(x-bleed,y,span*cellWidth_+2*bleed,cellHeight_).intersected(rect());
++    }
++    void repaintFocusCursor() {
++        if(!meta_.exited&&!meta_.display_offset&&meta_.cursor_shape!=MYTERM_CURSOR_HOLLOW)
++            schedulePaint(cursorDamage(meta_));
++    }
++
+     void focusInEvent(QFocusEvent *event) override {
+         if(retired_){QWidget::focusInEvent(event);return;}
+         syncPending();
+-        QWidget::focusInEvent(event);
++        // QWidget defaults to update() on focus changes. Only our cursor uses focus.
+         if(focusCallback_)focusCallback_();
+         myterm_pane_focus_report(session_.get(),1);
+-        schedulePaint();
++        repaintFocusCursor();
      }
  
      void focusOutEvent(QFocusEvent *event) override {
@@ -149,7 +181,15 @@
          if(retired_){QWidget::focusOutEvent(event);return;}
          syncPending();
          if(scrollDragging_)hideScrollThumb();finishMouseGesture();
-@@ -2502,6 +2558,21 @@
+         myterm_pane_release_keys(paneUi_.get(),session_.get());
+         myterm_pane_focus_report(session_.get(),0);
+-        QWidget::focusOutEvent(event);
+-        schedulePaint();
++        repaintFocusCursor();
+     }
+ 
+     bool focusNextPrevChild(bool) override { return false; }
+@@ -2502,6 +2577,21 @@
          baseline_ = fontSet_->baseline;
      }
  
@@ -171,7 +211,7 @@
      struct ImageContext {
          QPainter &painter;
          QRectF grid;
-@@ -2511,6 +2582,8 @@
+@@ -2511,6 +2601,8 @@
  #ifdef MYTERM_QA_FIXTURES
          PaintWork *work=nullptr;
  #endif
@@ -180,7 +220,7 @@
      };
      static void visitImage(void *opaque, const MytermImage *image) noexcept {
          if (!opaque || !image || !image->pixels || !image->width || !image->height
-@@ -2538,6 +2611,19 @@
+@@ -2538,6 +2630,19 @@
                            image->dest_w * ctx.logicalPerPixelX, image->dest_h * ctx.logicalPerPixelY);
          const QRectF gridVisible=dest.intersected(ctx.grid);
          if(gridVisible.isEmpty())return;
@@ -200,7 +240,7 @@
          // Keep the original image origin and scaling. A logical-pixel fringe
          // is conservative at fractional DPR and nearest-sample boundaries.
          QRectF visible=gridVisible;
-@@ -2593,6 +2679,18 @@
+@@ -2593,6 +2698,18 @@
  #endif
      ) {
          if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return true;
@@ -219,7 +259,7 @@
          const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
          painter.save();
          painter.setClipRect(grid, Qt::IntersectClip);
-@@ -2603,9 +2701,26 @@
+@@ -2603,9 +2720,26 @@
                               ,work
  #endif
          };
@@ -246,7 +286,7 @@
          if(!stable){
              // A PTY mutation between snapshot and a paint layer must never
              // leave partial pixels from an unexpected image generation.
-@@ -2613,8 +2728,11 @@
+@@ -2613,8 +2747,11 @@
              if(!imageRecoveryQueued_){
                  imageRecoveryQueued_=true;
                  QTimer::singleShot(0,this,[this]{
@@ -260,15 +300,38 @@
                  });
              }
          }
-@@ -2712,6 +2830,7 @@
+@@ -2712,9 +2849,9 @@
          cells_.resize(required);
          if(cells_.capacity()>8192 && cells_.capacity()>required*3)std::vector<MytermCell>(cells_).swap(cells_);
          const auto imageRevision=graphics.revision;
 +        if(coverage_.revision&&coverage_.revision!=imageRevision)coverage_={};
          meta_=current;imageRevision_=imageRevision;updatePointer(QApplication::keyboardModifiers());
          QRegion damage=selectionDamage;
-         const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
-@@ -2753,6 +2872,13 @@
+-        const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
+         const auto oldBg=defaultBg_;defaultBg_=rgb(current.default_bg);
+         const bool imagesChanged=(current.has_images||previous.has_images)&&
+             (current.has_images!=previous.has_images||!imageRevision||imageRevision!=previousImage);
+@@ -2735,24 +2872,18 @@
+                           "cursor color snapshot ABI");
+             if(current.cursor_row!=previous.cursor_row||current.cursor_col!=previous.cursor_col||current.cursor_shape!=previous.cursor_shape
+                     ||current.cursor_color!=previous.cursor_color){
+-                const auto cursorDamage=[&](const MytermSnapshot &m) {
+-                    if(!m.cursor_shape||m.cursor_row>=current.rows||m.cursor_col>=current.cols)return;
+-                    const auto &cell=cells_[size_t(m.cursor_row)*current.cols+m.cursor_col];
+-                    // A block cursor redraws its glyph without a cell clip.
+-                    // Keep the prior whole-row damage for complex fallback
+-                    // glyphs, but narrow ordinary cursor motion and blanks.
+-                    if(m.cursor_shape==MYTERM_CURSOR_BLOCK && cell.ch && cell.ch!=' ' && !asciiCell(cell)) {
+-                        rowDamage(m.cursor_row);return;
+-                    }
+-                    const int span=(cell.flags&MYTERM_WIDE)&&m.cursor_col+1<current.cols?2:1;
+-                    const int x=margin+int(m.cursor_col)*cellWidth_,y=margin+int(m.cursor_row)*cellHeight_;
+-                    const int bleed=m.cursor_shape==MYTERM_CURSOR_BLOCK?int(fontSet_->horizontalBleed)*cellWidth_:0;
+-                    damage+=QRect(x-bleed,y,span*cellWidth_+2*bleed,cellHeight_).intersected(rect());
+-                };
+-                cursorDamage(previous);cursorDamage(current);
++                damage+=cursorDamage(previous);
++                damage+=cursorDamage(current);
              }
          }
          if(scrollThumbVisible_&&(current.history_size!=previous.history_size||moved||geometry)){damage+=scrollThumbStrip();if(!current.history_size)hideScrollThumb();}
@@ -282,7 +345,34 @@
          if(repaint)schedulePaint(damage);
      }
  
-@@ -2933,7 +3059,11 @@
+@@ -2817,6 +2948,26 @@
+     QRegion rangeRows(std::pair<size_t,size_t> range) const {
+         if(!meta_.cols)return {};
+         const int first=int(range.first/meta_.cols),last=int(range.second/meta_.cols);
++        // Narrow single-row edits only when each changed glyph has bounded
++        // horizontal bleed. Preserve whole rows for fallback fonts and wide cells.
++        if(first==last && fontSet_ && range.first<=range.second && range.second<cells_.size()){
++            const auto simple=[](const MytermCell &cell){
++                return asciiCell(cell)||(!cell.ch&&!(cell.flags&(MYTERM_WIDE|MYTERM_SPACER)));
++            };
++            if(std::all_of(cells_.begin()+range.first,cells_.begin()+range.second+1,simple)){
++                const int halo=int(fontSet_->horizontalBleed)+1;
++                // Selection changes foreground run boundaries. Include adjacent
++                // ASCII text so ligatures and fractional advances reshape fully.
++                const size_t row=range.first-range.first%meta_.cols;
++                int lo=int(range.first-row),hi=int(range.second-row)+1;
++                while(lo>0 && asciiCell(cells_[row+lo-1]))--lo;
++                while(hi<int(meta_.cols) && row+hi<cells_.size() && asciiCell(cells_[row+hi]))++hi;
++                lo=std::max(0,lo-halo);
++                hi=std::min(int(meta_.cols),hi+halo);
++                return QRect(margin+lo*cellWidth_,margin+first*cellHeight_,
++                             (hi-lo)*cellWidth_,cellHeight_);
++            }
++        }
+         return QRegion(QRect(0,margin+first*cellHeight_,width(),(last-first+1)*cellHeight_));
+     }
+ #ifdef MYTERM_QA_FIXTURES
+@@ -2933,7 +3084,11 @@
          if(plan.autoscroll){if(!selectionScrollTimer_.isActive())selectionScrollTimer_.start(30,this);}
          else selectionScrollTimer_.stop();
          if(plan.focus)setFocus(Qt::MouseFocusReason);
@@ -295,7 +385,7 @@
          if(plan.zoom)changeFont(plan.zoom);
          const auto beforeScroll=meta_.display_offset;
          if((plan.scroll||plan.refresh_required)&&session_)refresh();
-@@ -2960,6 +3090,9 @@
+@@ -2960,6 +3115,9 @@
      QPointer<QMenu> contextMenu_;
      std::function<void()> clipboardRetired_,clipboardInput_;
      bool clipboardRetirementReported_=false,renderExitReported_=false;
@@ -305,7 +395,7 @@
      bool retired_=false;
      QString error_;
      std::shared_ptr<const FontSet> fontSet_;
-@@ -4068,7 +4201,9 @@
+@@ -4068,7 +4226,9 @@
              if(original!=styles.end()&&alternative!=styles.end()){
                  if(QApplication::setStyle(*alternative)==nullptr)return false;
                  settleChrome();
@@ -316,7 +406,7 @@
                      &&overview_->selected()==selected&&activeView()==view;
                  if(QApplication::setStyle(*original)==nullptr)return false;
                  settleChrome();if(!switched)return false;
-@@ -5046,6 +5181,11 @@
+@@ -5046,6 +5206,11 @@
          if(views.size()!=2 || !finishTestShell(views[1]))return false;
          sendKey(views[1],Qt::Key_Escape);
          if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
@@ -328,7 +418,7 @@
          if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
          closeTab(tabs_->currentIndex());
          if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
-@@ -5190,10 +5330,18 @@
+@@ -5190,10 +5355,18 @@
          return QMainWindow::eventFilter(object,event);
      }
  private:
@@ -348,7 +438,7 @@
              action->setIconVisibleInMenu(true);
          };
          icon(newTabAction_,"tab-new",QStyle::SP_FileIcon);
-@@ -5335,8 +5483,8 @@
+@@ -5335,8 +5508,8 @@
              auto *view=livePane(id);if(!view)return;
              view->setFocus();
              TerminalContextMenu menu(this,terminalChromeTone);menu.setObjectName(QStringLiteral("terminalContextMenu"));menu.setSeparatorsCollapsible(true);
@@ -359,7 +449,7 @@
              copy->setIconVisibleInMenu(true);paste->setIconVisibleInMenu(true);
              menu.addSeparator();
              for(auto *action:{newTabAction_,hSplitAction_,vSplitAction_,zoomAction_,closeAction_})menu.addAction(action);
-@@ -5611,6 +5759,7 @@
+@@ -5611,6 +5784,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));

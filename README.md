@@ -162,6 +162,12 @@ reuse a visible character's resolved style within the same row and style
 ID. Grapheme clusters, wide styled cells and background-only cells still
 use the full converter.
 
+Run `tests/run_focus_damage.sh .tmp/build` with the production Qt objects
+to check focus and short selection drags. A private PTY receives a status
+reply before the driver compares each partial repaint with a full render.
+Selection damage includes adjacent ASCII runs for shaping. Complex glyphs
+keep the whole-row fallback.
+
 Run `tests/run_pty_pressure.sh .tmp/build` against a completed release
 build to measure Qt event, paint, focus, resize and key timings. The
 offscreen driver uses a synthetic raw PTY and checks the exact focus
