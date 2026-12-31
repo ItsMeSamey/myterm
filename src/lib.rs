@@ -371,13 +371,17 @@ impl Shared {
                 return false;
             }
         }
+        // The sole PTY consumer subscribes to POLLOUT whenever this
+        // FIFO is nonempty. Only a first byte needs a command edge to
+        // interrupt a poll whose input-interest snapshot was empty.
+        let needs_wake = queue.input.is_empty();
         queue.input.extend(bytes.iter().copied());
         queue.key_release_reserved = reserved;
         // A wrapping counter invalidates an empty→admitted→drained ABA.
         // Equality could recur only after 2^64 admissions during one scan.
         queue.input_epoch = queue.input_epoch.wrapping_add(1);
         drop(queue);
-        self.command.signal();
+        if needs_wake { self.command.signal(); }
         true
     }
     fn enqueue_held_key_release(&self, bytes: &[u8]) -> bool {
@@ -400,10 +404,11 @@ impl Shared {
             }
             return true;
         }
+        let needs_wake = queue.input.is_empty();
         queue.input.extend(bytes.iter().copied());
         queue.input_epoch = queue.input_epoch.wrapping_add(1);
         drop(queue);
-        self.command.signal();
+        if needs_wake { self.command.signal(); }
         true
     }
     fn queue_resize(&self, size: Size) -> bool {
@@ -1712,6 +1717,176 @@ mod native_key;
 #[cfg(test)]
 mod command_queue_tests {
     use super::*;
+
+    #[test]
+    fn input_queue_edge_only_counts_real_eventfd_and_preserves_fifo() {
+        fn count(w: &Wake) -> u64 {
+            let mut value=0u64;
+            let n=unsafe{libc::read(w.fd(),(&mut value as *mut u64).cast(),8)};
+            if n==8 {value} else {
+                assert_eq!(n,-1);
+                assert_eq!(io::Error::last_os_error().kind(),io::ErrorKind::WouldBlock);
+                0
+            }
+        }
+        let expected=std::env::var("MYTERM_INPUT_EDGE_EXPECT").ok()
+            .map(|v|v.parse::<u64>().unwrap()).unwrap_or(1);
+        assert!(expected==1||expected==512);
+        let shared=Shared::new(Size::new(8,4).unwrap()).unwrap();
+        for _ in 0..128 {
+            assert!(shared.enqueue(b"x",0));
+            assert!(shared.enqueue_reported_key(b"P"));
+            assert!(shared.enqueue_held_key_release(b"R"));
+            assert!(shared.enqueue(b"y",0));
+        }
+        let wakes=count(&shared.command);
+        assert_eq!(wakes,expected);
+        {
+            let mut q=mutex(&shared.commands);
+            assert_eq!(q.input.iter().copied().collect::<Vec<_>>(),b"xPRy".repeat(128));
+            assert_eq!(q.input_epoch,512);
+            assert_eq!(q.key_release_reserved,0);
+            q.input.drain(..256);
+        }
+        // A partial drain leaves the worker subscribed to POLLOUT on its
+        // next pass. The later byte must be admitted, not lose its epoch.
+        assert!(shared.enqueue(b"z",0));
+        assert_eq!(count(&shared.command),u64::from(expected==512));
+        {
+            let mut q=mutex(&shared.commands);
+            let mut want=b"xPRy".repeat(64);want.push(b'z');
+            assert_eq!(q.input.iter().copied().collect::<Vec<_>>(),want);
+            assert_eq!(q.input_epoch,513);q.input.clear();
+        }
+        // A completely drained queue must always get a new edge.
+        assert!(shared.enqueue(b"n",0));assert_eq!(count(&shared.command),1);
+        // Independent resize wake is not suppressed by the nonempty input.
+        assert!(shared.queue_resize(Size::new(9,4).unwrap()));assert_eq!(count(&shared.command),1);
+        // Model the worker's exact write/interest branch against a real
+        // saturated kernel stream. A failed write owns no bytes; the
+        // pending FIFO remains subscribed to POLLOUT without another edge.
+        let (mut writer,mut reader)=std::os::unix::net::UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();reader.set_nonblocking(true).unwrap();
+        let filler=[0u8;4096];let mut filled=0;
+        loop {
+            match writer.write(&filler) {
+                Ok(n)=>{assert!(n>0);filled+=n;assert!(filled<16*1024*1024);}
+                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
+                Err(e)=>panic!("owned stream fill: {e}"),
+            }
+        }
+        let mut pollfd=libc::pollfd{fd:writer.as_raw_fd(),events:libc::POLLOUT,revents:0};
+        assert_eq!(unsafe{libc::poll(&mut pollfd,1,0)},0);
+        {
+            let q=mutex(&shared.commands);
+            let (a,b)=q.input.as_slices();
+            let bytes=if a.is_empty(){b}else{a};
+            assert_eq!(writer.write(bytes).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+            assert_eq!(q.input.iter().copied().collect::<Vec<_>>(),b"n");
+        }
+        assert!(shared.enqueue(b"m",0));
+        assert_eq!(count(&shared.command),u64::from(expected==512));
+        let mut buffer=[0u8;4096];let mut drained=0;
+        while drained<filled {
+            let n=reader.read(&mut buffer).unwrap();assert!(n>0);
+            assert!(buffer[..n].iter().all(|b|*b==0));drained+=n;
+        }
+        assert_eq!(drained,filled);
+        assert_eq!(unsafe{libc::poll(&mut pollfd,1,1000)},1);
+        assert_ne!(pollfd.revents&libc::POLLOUT,0);
+        {
+            let mut q=mutex(&shared.commands);
+            while !q.input.is_empty() {
+                let (a,b)=q.input.as_slices();let bytes=if a.is_empty(){b}else{a};
+                let n=writer.write(bytes).unwrap();assert!(n>0);q.input.drain(..n);
+            }
+        }
+        let mut delivered=[0u8;2];reader.read_exact(&mut delivered).unwrap();
+        assert_eq!(&delivered,b"nm");
+        assert!(shared.enqueue(b"stop-pending",0));assert_eq!(count(&shared.command),1);
+        let shared=Arc::new(shared);let size=Size::new(8,4).unwrap();
+        let session=MytermSession{terminal:Arc::new(Mutex::new(ghostty::Backend::new(size,10,shared.clone()).unwrap())),
+            shared:shared.clone(),worker:None,shell_pid:123,clipboard_pty_verified:false,close_identity:None};
+        shared.command.drain();
+        session.request_stop();assert_eq!(count(&shared.command),1);
+        assert!(!shared.enqueue(b"late",0));assert_eq!(count(&shared.command),0);
+        let other=Shared::new(Size::new(8,4).unwrap()).unwrap();
+        assert!(other.enqueue_reported_key(b"P"));assert_eq!(count(&other.command),1);
+        {
+            let mut q=mutex(&other.commands);q.input.clear();
+            assert_eq!(q.key_release_reserved,KEY_RELEASE_BYTES);
+        }
+        // A held release may be the first byte after its press drained.
+        assert!(other.enqueue_held_key_release(b"R"));assert_eq!(count(&other.command),1);
+        {
+            let q=mutex(&other.commands);
+            assert_eq!(q.input.iter().copied().collect::<Vec<_>>(),b"R");
+            assert_eq!(q.input_epoch,2);assert_eq!(q.key_release_reserved,0);
+        }
+        assert!(!other.enqueue_held_key_release(b"orphan"));
+        assert!(other.enqueue(b"",0));assert_eq!(count(&other.command),0);
+        println!("ACTUAL_MYTERM_INPUT_BURST_WAKE_COUNT admissions=512 command={wakes}");
+        println!("ACTUAL_MYTERM_INPUT_PARTIAL_DRAIN_EAGAIN_POLLOUT_FIFO_EPOCH_RESERVED_RELEASE_RESIZE_STOP_FRESH_EDGE_PASS");
+    }
+
+    #[test]
+    fn input_queue_real_pty_paused_reader_burst_then_idle_tail() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!("myterm-input-edge-{}-{stamp}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let root=Scratch(root);let script=root.0.join("owned-reader");
+        std::fs::write(&script,r#"#!/usr/bin/python3
+import os,pathlib,time,tty
+p=pathlib.Path(".")
+tty.setraw(0)
+(p/"ready").write_text(str(os.getpid()))
+end=time.monotonic()+8
+while not (p/"release").exists():
+    assert time.monotonic()<end
+    time.sleep(.005)
+out=bytearray()
+while len(out)<61440:
+    b=os.read(0,61440-len(out))
+    assert b
+    out.extend(b)
+(p/"bulk").write_bytes(out)
+(p/"bulk-ready").touch()
+tail=os.read(0,1)
+assert tail==b"\xa5"
+(p/"tail").write_bytes(tail)
+"#).unwrap();
+        std::fs::set_permissions(&script,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let s=MytermSession::new(Size::new(80,24).unwrap(),100,Some(root.0.clone()),Some(script.to_string_lossy().into_owned()),false).unwrap();
+        let wait=|label:&str,ok:&dyn Fn()->bool| {
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while !ok(){assert!(Instant::now()<deadline,"timeout {label}");thread::sleep(Duration::from_millis(2));}
+        };
+        wait("owned raw PTY ready",&||std::fs::read_to_string(root.0.join("ready")).ok().as_deref()==Some(s.shell_pid.to_string().as_str()));
+        assert_eq!(std::fs::read_to_string(root.0.join("ready")).unwrap(),s.shell_pid.to_string());
+        let mut expected=Vec::with_capacity(61440);
+        for i in 0..512u32 {
+            let chunk:Vec<u8>=(0..120u32).map(|j|((i*120+j)%251) as u8).collect();
+            expected.extend_from_slice(&chunk);
+            assert!(s.shared.enqueue(&chunk,0));
+        }
+        let backlog=mutex(&s.shared.commands).input.len();
+        assert!(backlog>0,"paused synthetic PTY did not establish real backlog");
+        std::fs::write(root.0.join("release"),b"").unwrap();
+        wait("owned bulk read after backpressure",&||root.0.join("bulk-ready").is_file());
+        assert_eq!(std::fs::read(root.0.join("bulk")).unwrap(),expected);
+        wait("exact queue drained",&||mutex(&s.shared.commands).input.is_empty());
+        // No PTY output in this fixture. Allow the actual worker to return
+        // to its ordinary idle poll before a new empty→nonempty admission.
+        thread::sleep(Duration::from_millis(120));
+        assert!(s.shared.enqueue(b"\xa5",0));
+        wait("owned tail after idle",&||root.0.join("tail").is_file()&&s.shared.exited.load(Ordering::Acquire));
+        assert_eq!(std::fs::read(root.0.join("tail")).unwrap(),b"\xa5");
+        assert_eq!(s.shared.exit_code.load(Ordering::Acquire),0);
+        println!("ACTUAL_MYTERM_PTY_PAUSED_READER_BACKLOG={backlog} exact_bulk_bytes=61440 idle_tail_bytes=1");
+    }
 
     #[test]
     fn held_key_release_reservation_is_bounded_fifo_and_preallocated() {
