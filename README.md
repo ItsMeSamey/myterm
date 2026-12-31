@@ -173,7 +173,9 @@ With a helper holding the model lock during a Kitty visit, the probe compares
 an unrelated text repaint against a full render and requires zero image calls.
 An overlapping repaint of the small overlay must also match with zero calls.
 Pass `multi` or `large` after the build directory to check the borrowed
-path with two placements or a 65×64 RGBA image. Each run also times 20
+path with 258 placements of two images or a 65×64 RGBA image. The
+multi-image probe counts both native source lookups and Qt callbacks
+to catch dropped placements and redundant image queries. Each run also times 20
 key-to-PTY-to-frame round trips. Each sample includes a paint notification,
 5 ms timer polling and pixel verification. These offscreen measurements
 have no machine-specific threshold.

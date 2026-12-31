@@ -20,6 +20,17 @@
 
 // Count visits at the public C ABI without adding production counters.
 static unsigned visits;
+static thread_local unsigned lookups;
+static unsigned placements;
+struct GhosttyKittyGraphicsImpl;
+struct GhosttyKittyGraphicsImageImpl;
+extern "C" const GhosttyKittyGraphicsImageImpl *__real_ghostty_kitty_graphics_image(
+    GhosttyKittyGraphicsImpl *,uint32_t);
+extern "C" const GhosttyKittyGraphicsImageImpl *__wrap_ghostty_kitty_graphics_image(
+    GhosttyKittyGraphicsImpl *storage,uint32_t id){
+    ++lookups;
+    return __real_ghostty_kitty_graphics_image(storage,id);
+}
 static MytermSession *paintSession;
 extern "C" size_t __real_myterm_visit_images(MytermSession*,uint32_t,MytermImageFn,void*);
 extern "C" int __real_myterm_visit_images_at(MytermSession*,uint32_t,uint64_t,MytermImageFn,void*);
@@ -31,7 +42,12 @@ extern "C" size_t __wrap_myterm_visit_images(MytermSession *s,uint32_t layer,Myt
 extern "C" int __wrap_myterm_visit_images_at(MytermSession *s,uint32_t layer,uint64_t rev,MytermImageFn cb,void *p) {
     paintSession=s;
     ++visits;
-    return __real_myterm_visit_images_at(s,layer,rev,cb,p);
+    struct Forward { MytermImageFn cb; void *context; } forward{cb,p};
+    return __real_myterm_visit_images_at(s,layer,rev,[](void *opaque,const MytermImage *image){
+        auto &target=*static_cast<Forward *>(opaque);
+        ++placements;
+        target.cb(target.context,image);
+    },&forward);
 }
 
 namespace {
@@ -248,8 +264,12 @@ class Pressure final : public QObject {
                     if(!hasColor(top,Qt::red))qFatal("Missing red Kitty pixel in scrollback");
                     if(QFileInfo::exists("multi")||QFileInfo::exists("large")){
                         if(QFileInfo::exists("multi")&&!hasColor(top,Qt::blue))qFatal("Missing second placement");
-                        visits=0;
+                        visits=lookups=placements=0;
                         if(pane->grab().toImage()!=top||visits!=1)qFatal("Borrowed layer parity failed");
+                        const bool multi=QFileInfo::exists("multi");
+                        if(placements!=(multi?258u:1u))qFatal("Lost placements, painted %u",placements);
+                        const unsigned expected=multi?2:1;
+                        if(lookups!=expected)qFatal("Expected %u image lookups, got %u",expected,lookups);
                     }else if(!cycle)verifyTextPaint(pane,top);
                     page(Qt::Key_PageDown);
                     visits=0;

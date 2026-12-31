@@ -1411,7 +1411,12 @@ impl Backend {
         let mut n = 0;
         // prepare_images sorted by layer first and committed matching
         // bounds with the same vector. Visit only this layer's exact slice.
-        for p in &r.placements[r.placement_layers.range(layer as usize)] {
+        let placements = &r.placements[r.placement_layers.range(layer as usize)];
+        // Resolve each consecutive run once, only during this locked visit.
+        // The key includes the animation frame generation. Each placement
+        // still has its own crop, coordinates and callback in painter order.
+        for run in placements.chunk_by(|a,b| a.id == b.id && a.generation == b.generation) {
+            let p = &run[0];
             let image = unsafe { ghostty_kitty_graphics_image(storage, p.id) };
             if image.is_null() {
                 if expected.is_some(){r.image_complete=false;return None;}
@@ -1464,35 +1469,37 @@ impl Backend {
                 if expected.is_some(){r.image_complete=false;return None;}
                 continue;
             }
-            if p.src_x.checked_add(p.src_w).is_none_or(|x| x > width)
-                || p.src_y.checked_add(p.src_h).is_none_or(|y| y > height)
-                || p.dest_w == 0
-                || p.dest_h == 0
-            {
-                if expected.is_some(){r.image_complete=false;return None;}
-                continue;
+            for p in run {
+                if p.src_x.checked_add(p.src_w).is_none_or(|x| x > width)
+                    || p.src_y.checked_add(p.src_h).is_none_or(|y| y > height)
+                    || p.dest_w == 0
+                    || p.dest_h == 0
+                {
+                    if expected.is_some(){r.image_complete=false;return None;}
+                    continue;
+                }
+                let view = MytermImage {
+                    pixels: pixels.ptr,
+                    len: pixels.len,
+                    width,
+                    height,
+                    format,
+                    layer: p.layer,
+                    z: p.z,
+                    col: p.col,
+                    row: p.row,
+                    offset_x: p.offset_x,
+                    offset_y: p.offset_y,
+                    dest_w: p.dest_w,
+                    dest_h: p.dest_h,
+                    src_x: p.src_x,
+                    src_y: p.src_y,
+                    src_w: p.src_w,
+                    src_h: p.src_h,
+                };
+                unsafe { callback(userdata, &view) };
+                n += 1;
             }
-            let view = MytermImage {
-                pixels: pixels.ptr,
-                len: pixels.len,
-                width,
-                height,
-                format,
-                layer: p.layer,
-                z: p.z,
-                col: p.col,
-                row: p.row,
-                offset_x: p.offset_x,
-                offset_y: p.offset_y,
-                dest_w: p.dest_w,
-                dest_h: p.dest_h,
-                src_x: p.src_x,
-                src_y: p.src_y,
-                src_w: p.src_w,
-                src_h: p.src_h,
-            };
-            unsafe { callback(userdata, &view) };
-            n += 1;
         }
         Some(n)
     }
@@ -2547,14 +2554,51 @@ mod tests {
         assert!(r.placements.is_empty() && r.placements_next.is_empty());
         for layer in 0..3 { assert_eq!(r.placement_layers.range(layer), 0..0); }
     }
-    #[test]
-    fn deleting_placements_keeps_pixels_but_releases_large_viewport_buffers() {
+    fn repeated_image(count: usize) -> Backend {
         let mut b = backend();
         b.write(b"\x1b_Ga=t,f=32,s=1,v=1,i=42,q=2;/wAA/w==\x1b\\");
-        for id in 1..=1024 {
+        for id in 1..=count {
             b.write(format!("\x1b_Ga=p,i=42,p={id},c=1,r=1,C=1,q=2;\x1b\\").as_bytes());
         }
         assert_ne!(b.prepare_images().unwrap(), 0);
+        b
+    }
+    #[test]
+    fn repeated_image_checks_each_crop_and_generation() {
+        let mut b = repeated_image(4);
+        let revision = b.image_revision;
+        let placements = &mut b.render.as_mut().unwrap().placements;
+        placements[1].src_x = u32::MAX;
+        placements[2].generation ^= 1;
+        let seen = images(&mut b);
+        assert_eq!(seen.count, 2);
+        assert_eq!(seen.pixels, [255,0,0,255].repeat(2));
+        let mut exact = Observed::default();
+        assert!(!b.visit_images_at(2, revision, capture, (&mut exact as *mut Observed).cast()));
+        assert_eq!(exact.count, 1);
+        b.write(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2;AP8A/w==\x1b\\");
+        assert_eq!(images(&mut b).pixels, [0,255,0,255]);
+    }
+
+    #[test]
+    #[ignore = "diagnostic release benchmark"]
+    fn benchmark_repeated_image_visits() {
+        unsafe extern "C" fn consume(_: *mut c_void, image: *const MytermImage) {
+            std::hint::black_box(unsafe { *(*image).pixels });
+        }
+        for count in [1, 1024] {
+            let mut b = repeated_image(count);
+            let start = Instant::now();
+            let rounds = 4_194_304 / count;
+            for _ in 0..rounds {
+                assert_eq!(b.visit_images(2, consume, ptr::null_mut()), count);
+            }
+            eprintln!("{count} placements: {} us for {} visits", start.elapsed().as_micros(), rounds);
+        }
+    }
+    #[test]
+    fn deleting_placements_keeps_pixels_but_releases_large_viewport_buffers() {
+        let mut b = repeated_image(1024);
         assert_eq!(b.render.as_ref().unwrap().placements.len(), 1024);
         b.write(b"text");
         b.prepare_images().unwrap();

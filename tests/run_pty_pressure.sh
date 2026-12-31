@@ -10,7 +10,7 @@ make -s -C "$build" -f Makefile -f - PROBE="$src" OUT="$tmp" pressure <<'MAKE'
 .PHONY: pressure
 pressure:
 	$(CXX) $(CXXFLAGS) $(INCPATH) -c "$(PROBE)" -o "$(OUT)/probe.o"
-	$(LINK) $(LFLAGS) -Wl,--wrap=myterm_visit_images,--wrap=myterm_visit_images_at -o "$(OUT)/probe" "$(OUT)/probe.o" $(OBJECTS) $(OBJCOMP) $(LIBS)
+	$(LINK) $(LFLAGS) -Wl,--wrap=myterm_visit_images,--wrap=myterm_visit_images_at,--wrap=ghostty_kitty_graphics_image -o "$(OUT)/probe" "$(OUT)/probe.o" $(OBJECTS) $(OBJCOMP) $(LIBS)
 MAKE
 cd "$tmp"
 runs=single
@@ -98,6 +98,8 @@ if os.path.exists('large'):
 else:
     send(b'\x1b_Ga=T,t=d,f=32,s=1,v=1,i=43,c=1,r=1,C=1,q=2;/wAA/w==\x1b\\')
     if os.path.exists('multi'):
+        for i in range(1,257):
+            send(b'\x1b[1;%dH\x1b_Ga=p,i=43,p=%d,c=1,r=1,C=1,q=2;\x1b\\' % (5+i%40,i))
         send(b'\x1b[1;3H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=44,c=1,r=1,C=1,q=2;AAD//w==\x1b\\')
 send(b'\x1b[999;1H'+b'\r\n'*7+b'COMPLETE\x1b]52;c;c2Nyb2xs\x07')
 open('done','x').close()
