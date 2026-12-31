@@ -13,21 +13,62 @@
 #include <algorithm>
 #include <cstdio>
 #include <vector>
+#include <future>
+#include <thread>
 
 // Count visits at the public C ABI without adding production counters.
 static unsigned visits;
+static MytermSession *paintSession;
 extern "C" size_t __real_myterm_visit_images(MytermSession*,uint32_t,MytermImageFn,void*);
 extern "C" int __real_myterm_visit_images_at(MytermSession*,uint32_t,uint64_t,MytermImageFn,void*);
 extern "C" size_t __wrap_myterm_visit_images(MytermSession *s,uint32_t layer,MytermImageFn cb,void *p) {
+    paintSession=s;
     ++visits;
     return __real_myterm_visit_images(s,layer,cb,p);
 }
 extern "C" int __wrap_myterm_visit_images_at(MytermSession *s,uint32_t layer,uint64_t rev,MytermImageFn cb,void *p) {
+    paintSession=s;
     ++visits;
     return __real_myterm_visit_images_at(s,layer,rev,cb,p);
 }
 
 namespace {
+// The image visitor borrows model pixels under the same mutex as PTY
+// parsing. Hold that mutex on a helper thread, then paint unrelated text
+// without processing any further GUI events or changing the viewport.
+struct BusyImage {
+    std::promise<void> entered,release;
+    static void hold(void *opaque,const MytermImage *) {
+        auto &state=*static_cast<BusyImage *>(opaque);
+        state.entered.set_value();
+        state.release.get_future().wait_for(std::chrono::milliseconds(150));
+    }
+};
+void verifyTextPaint(QWidget *pane,const QImage &full) {
+    BusyImage gate;
+    auto entered=gate.entered.get_future();
+    auto *session=paintSession;
+    std::thread owner([&]{
+        for(unsigned layer=0;layer<3;++layer)
+            if(__real_myterm_visit_images(session,layer,BusyImage::hold,&gate))return;
+    });
+    if(entered.wait_for(std::chrono::seconds(2))!=std::future_status::ready)
+        qFatal("No image to hold for contention check");
+    const QRect text(100,100,96,40);
+    visits=0;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const auto partial=pane->grab(text).toImage();
+    const auto ns=elapsed.nsecsElapsed();
+    gate.release.set_value();
+    owner.join();
+    std::fprintf(stderr,"unrelated_text_us=%lld visits=%u\n",static_cast<long long>(ns/1000),visits);
+    if(visits||partial!=full.copy(text))qFatal("Unrelated text locked Kitty or rendered incorrectly");
+    const QRect image(0,0,40,60);
+    const auto overlap=pane->grab(image).toImage();
+    if(visits!=1||overlap!=full.copy(image))qFatal("Expected exactly one matching Kitty layer");
+}
+
 using Samples = std::vector<qint64>;
 void report(const char *name, Samples &values) {
     if (values.empty()) qFatal("Missing latency samples");
@@ -132,6 +173,7 @@ class Pressure final : public QObject {
                     const auto top=pane->grab().toImage();
                     if(!visits||top.isNull())qFatal("Scrollback did not restore Kitty layers");
                     if(!hasColor(top,Qt::red))qFatal("Missing red Kitty pixel in scrollback");
+                    if(!cycle)verifyTextPaint(pane,top);
                     page(Qt::Key_PageDown);
                     visits=0;
                     const auto bottom=pane->grab().toImage();

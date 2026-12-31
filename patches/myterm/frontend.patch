@@ -1,6 +1,18 @@
 --- a/main.cpp
 +++ b/main.cpp
-@@ -1681,6 +1681,34 @@
+@@ -1652,6 +1652,11 @@
+         if(!wait(u"IMG_READY")){fprintf(stderr,"static image fixture not ready: image=%u revision=%llu text=%s\n",meta_.has_images,(unsigned long long)imageRevision_,visibleText().toUtf8().constData());return false;}
+         const auto revision=imageRevision_;
+         QImage old(size(),QImage::Format_ARGB32_Premultiplied);old.fill(Qt::black);
++        // A first partial paint must record placements outside its own clip.
++        coverage_={};
++        const QRect corner(width()-2,height()-2,2,2);
++        {QPainter p(&old);p.setClipRect(corner);paintContents(p,QRegion(corner));}
++        if(coverage_.known!=7||coverage_.revision!=revision)return false;
+         {QPainter p(&old);paintContents(p,QRegion(rect()));}
+         const QPoint pixel(margin+cellWidth_+cellWidth_/2,margin+2*cellHeight_+cellHeight_/2);
+         auto red=old.pixelColor(pixel);
+@@ -1681,6 +1686,34 @@
          const auto green=replaced.pixelColor(pixel);
          const bool exact=full==replaced&&green.green()>200&&green.red()<30;
          fprintf(stderr,"Changed image bounds parity=%d dirty=%dx%d / %dx%d, bg=%zu/%zu fg=%zu/%zu\n",int(exact),dirty.boundingRect().width(),dirty.boundingRect().height(),width(),height(),replacedPartial.bgCells,replacedFull.bgCells,replacedPartial.fgCells,replacedFull.fgCells);
@@ -35,7 +47,73 @@
          sendInput("\n",false);
          return exact&&replacedPartial.bgCells<replacedFull.bgCells&&replacedPartial.fgCells<replacedFull.fgCells;
      }
-@@ -2613,8 +2641,11 @@
+@@ -2502,6 +2535,14 @@
+         baseline_ = fontSet_->baseline;
+     }
+ 
++    // Only successful exact visits populate these bounds. A new revision,
++    // grid or cell scale invalidates them before another layer can use them.
++    struct ImageCoverage {
++        uint64_t revision=0;
++        std::array<int,6> geometry{};
++        std::array<QRect,3> bounds{};
++        unsigned known=0;
++    } coverage_;
+     struct ImageContext {
+         QPainter &painter;
+         QRectF grid;
+@@ -2511,6 +2552,7 @@
+ #ifdef MYTERM_QA_FIXTURES
+         PaintWork *work=nullptr;
+ #endif
++        QRect *coverage=nullptr;
+     };
+     static void visitImage(void *opaque, const MytermImage *image) noexcept {
+         if (!opaque || !image || !image->pixels || !image->width || !image->height
+@@ -2538,6 +2580,8 @@
+                           image->dest_w * ctx.logicalPerPixelX, image->dest_h * ctx.logicalPerPixelY);
+         const QRectF gridVisible=dest.intersected(ctx.grid);
+         if(gridVisible.isEmpty())return;
++        // Include every placement, even outside this paint's damage clip.
++        if(ctx.coverage)*ctx.coverage|=gridVisible.adjusted(-1,-1,1,1).toAlignedRect();
+         // Keep the original image origin and scaling. A logical-pixel fringe
+         // is conservative at fractional DPR and nearest-sample boundaries.
+         QRectF visible=gridVisible;
+@@ -2593,6 +2637,17 @@
+ #endif
+     ) {
+         if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return true;
++        const unsigned bit=1u<<layer; // drawImages receives layers 0..2
++        if(imageRevision_){
++            const std::array<int,6> geometry{int(meta_.cols),int(meta_.rows),
++                cellWidth_,cellHeight_,sentCellWidth_,sentCellHeight_};
++            if(coverage_.revision!=imageRevision_||coverage_.geometry!=geometry){
++                coverage_.revision=imageRevision_;
++                coverage_.geometry=geometry;
++                coverage_.known=0;
++            }
++            if((coverage_.known&bit)&&!damage.intersects(coverage_.bounds[layer]))return true;
++        }
+         const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
+         painter.save();
+         painter.setClipRect(grid, Qt::IntersectClip);
+@@ -2603,9 +2658,15 @@
+                              ,work
+ #endif
+         };
++        QRect bounds;
++        if(imageRevision_&&!(coverage_.known&bit))context.coverage=&bounds;
+         const bool stable=imageRevision_?myterm_visit_images_at(session_.get(),layer,imageRevision_,visitImage,&context)!=0:
+             (myterm_visit_images(session_.get(),layer,visitImage,&context),true);
+         painter.restore();
++        if(stable&&context.coverage){
++            coverage_.bounds[layer]=bounds;
++            coverage_.known|=bit;
++        }
+         if(!stable){
+             // A PTY mutation between snapshot and a paint layer must never
+             // leave partial pixels from an unexpected image generation.
+@@ -2613,8 +2674,11 @@
              if(!imageRecoveryQueued_){
                  imageRecoveryQueued_=true;
                  QTimer::singleShot(0,this,[this]{
@@ -49,7 +127,8 @@
                  });
              }
          }
-@@ -2754,4 +2785,11 @@
+@@ -2753,6 +2817,13 @@
+             }
          }
          if(scrollThumbVisible_&&(current.history_size!=previous.history_size||moved||geometry)){damage+=scrollThumbStrip();if(!current.history_size)hideScrollThumb();}
 +        // A stale layer aborted paintContents before it could draw all
@@ -61,7 +140,9 @@
 +        }
          if(repaint)schedulePaint(damage);
      }
-@@ -5047,5 +5085,10 @@
+ 
+@@ -5046,6 +5117,11 @@
+         if(views.size()!=2 || !finishTestShell(views[1]))return false;
          sendKey(views[1],Qt::Key_Escape);
          if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
 +        // Without procfs child lists an idle shell cannot be certified safe.
@@ -72,7 +153,7 @@
          if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
          closeTab(tabs_->currentIndex());
          if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
-@@ -5611,6 +5654,7 @@
+@@ -5611,6 +5687,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));

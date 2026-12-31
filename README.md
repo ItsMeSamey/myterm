@@ -158,6 +158,9 @@ image stays on the primary screen. The test counts graphics calls at
 link time and fails if the inactive image causes paint-layer visits.
 The same run checks bracketed paste after Ctrl+Space, Kitty pixels in
 scrollback, and recovery when the producer leaves a synchronized frame open.
+With a helper holding the model lock during a Kitty visit, the probe compares
+an unrelated text repaint against a full render and requires zero image calls.
+An overlapping repaint must visit the occupied layer and match the same pixels.
 Timing samples are diagnostic and have no machine-specific threshold.
 
 For native clipboard and keyboard checks, run
