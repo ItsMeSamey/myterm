@@ -1038,9 +1038,10 @@ impl Backend {
             if self.update_render().is_ok() {
                 // Text and graphics share a render snapshot, but graphics
                 // placement mutations need not mark text rows dirty.
-                let revision=if exact&&!image.is_null()&&m.has_images!=0 {
-                    self.prepare_images().unwrap_or(0)
-                }else{0};
+                let prepared=if exact&&!image.is_null()&&m.has_images!=0 {
+                    self.prepare_images()
+                }else{None};
+                let revision=prepared.unwrap_or(0);
                 if !image.is_null(){unsafe{image.write(revision)};}
                 let stable_images=revision!=0&&revision==previous_image;
                 let r = self.render.as_mut().unwrap();
@@ -1053,6 +1054,11 @@ impl Backend {
                     if r.placements.capacity()>64{r.placements=Vec::new();}
                     if r.placements_next.capacity()>64{r.placements_next=Vec::new();}
                     r.placements_revision=0;r.image_complete=false;
+                } else if prepared.is_some() && r.image_complete && r.placements.is_empty() {
+                    // A complete empty iterator proves this displayed frame
+                    // needs no paint locks, even while a synchronized write
+                    // withholds its revision. Preserve backing pixels for scrollback.
+                    m.has_images = 0;
                 }
                 let mut cursor: GhosttyRenderStateCursor = unsafe { std::mem::zeroed() };
                 cursor.size = size_of::<GhosttyRenderStateCursor>();
@@ -2510,6 +2516,42 @@ mod tests {
         let r = b.render.as_ref().unwrap();
         assert!(r.placements.is_empty() && r.placements_next.is_empty());
         for layer in 0..3 { assert_eq!(r.placement_layers.range(layer), 0..0); }
+    }
+    #[test]
+    fn retained_kitty_pixels_do_not_block_text_paints_after_scrolling() {
+        let mut b = backend();
+        let mut cells = vec![MytermCell::default(); 80 * 25];
+        let mut meta = MytermSnapshot::default();
+        let mut revision = 0;
+        let mut damage = [0u64; 4];
+        let mut spans = [MytermDamageSpan::default(); 256];
+        let mut snap = |b: &mut Backend| {
+            let previous = revision;
+            unsafe {
+                b.snapshot_detail_images(cells.as_mut_ptr(), cells.len(), &mut meta,
+                    damage.as_mut_ptr(), spans.as_mut_ptr(), previous == 0, previous, &mut revision);
+            }
+            (meta.has_images, revision)
+        };
+        b.write(b"\x1b[3;2H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=42,c=1,r=1,C=1,q=2;/wAA/w==\x1b\\");
+        assert_eq!(snap(&mut b).0, 1);
+        b.write(&b"next\r\n".repeat(40));
+        assert_eq!(b.image_bytes, 4);
+        let (visible, text) = snap(&mut b);
+        assert!(b.render.as_ref().unwrap().placements.is_empty());
+        assert_ne!(text, 0);
+        assert_eq!(visible, 0, "offscreen Kitty image triggered paint locks");
+        b.write(b"cursor");
+        assert_eq!(snap(&mut b), (0, text));
+        b.write(b"\x1b[?2026hheld");
+        assert_eq!(snap(&mut b), (0, 0), "held text frame requested image layers");
+        b.release_hold();
+        assert_eq!(snap(&mut b), (0, text));
+        b.scroll(Some(18));
+        assert_eq!(snap(&mut b).0, 1);
+        assert_eq!(images(&mut b).pixels, [255,0,0,255]);
+        b.scroll(None);
+        assert_eq!(snap(&mut b).0, 0);
     }
     #[test]
     fn inactive_kitty_storage_does_not_request_visible_layers() {

@@ -42,7 +42,13 @@ class Pressure final : public QObject {
     Samples keys,focus,resizes,paints,ticks;
     qint64 lastPaint=0,lastTick=0;
     QWidget *pane=nullptr;
-    bool resumedPaint=false;
+    bool resumedPaint=false,heldPaint=false;
+    static bool hasColor(const QImage &image,QColor color){
+        for(int y=0;y<std::min(60,image.height());++y)
+            for(int x=0;x<std::min(32,image.width());++x)
+                if(image.pixelColor(x,y)==color)return true;
+        return false;
+    }
     int sent=0,full=0,stage=0;
     static void overviewKey(QWidget *target,bool repeat=false) {
         QKeyEvent down(QEvent::KeyPress,Qt::Key_Space,Qt::ControlModifier," ",repeat);
@@ -56,6 +62,7 @@ class Pressure final : public QObject {
         if(target==pane && event->type()==QEvent::Paint) {
             if(static_cast<QPaintEvent *>(event)->region()==QRegion(pane->rect()))++full;
             if(stage==2)resumedPaint=true;
+            if(stage==3)heldPaint=true;
             const auto now=clock.nsecsElapsed();
             if(lastPaint) paints.push_back(now-lastPaint);
             lastPaint=now;
@@ -110,7 +117,41 @@ class Pressure final : public QObject {
                 stage=2;
                 return;
             }
-            if(!QFileInfo::exists("done")||!resumedPaint)return;
+            if(stage==2){
+                if(!QFileInfo::exists("done")||!resumedPaint)return;
+                if(QApplication::clipboard()->text()!="scroll")return;
+                const auto page=[this](int key){
+                    QKeyEvent down(QEvent::KeyPress,key,Qt::ShiftModifier);
+                    QKeyEvent up(QEvent::KeyRelease,key,Qt::ShiftModifier);
+                    QApplication::sendEvent(pane,&down);
+                    QApplication::sendEvent(pane,&up);
+                };
+                for(int cycle=0;cycle<4;++cycle){
+                    page(Qt::Key_PageUp);
+                    visits=0;
+                    const auto top=pane->grab().toImage();
+                    if(!visits||top.isNull())qFatal("Scrollback did not restore Kitty layers");
+                    if(!hasColor(top,Qt::red))qFatal("Missing red Kitty pixel in scrollback");
+                    page(Qt::Key_PageDown);
+                    visits=0;
+                    const auto bottom=pane->grab().toImage();
+                    if(hasColor(bottom,Qt::red))qFatal("Stale image after scrolling down");
+                    if(bottom.isNull()||visits)qFatal("Scrolled-out Kitty image requested %u paint locks",visits);
+                }
+                stage=3;
+                QKeyEvent down(QEvent::KeyPress,Qt::Key_Q,Qt::NoModifier,"q");
+                QKeyEvent up(QEvent::KeyRelease,Qt::Key_Q,Qt::NoModifier,"q");
+                QApplication::sendEvent(pane,&down);
+                QApplication::sendEvent(pane,&up);
+                return;
+            }
+            // Inspect only after a real paint event. A grab alone can
+            // trigger a refresh and conceal a missed timeout notification.
+            if(!heldPaint)return;
+            const auto recovered=pane->grab().toImage();
+            heldPaint=false;
+            if(!hasColor(recovered,QColor(1,230,4)))return;
+            if(visits)qFatal("History-only image locked during timeout recovery");
             timer.stop();
             report("key",keys);report("focus_pair",focus);report("resize",resizes);
             report("paint_gap",paints);report("event_gap",ticks);

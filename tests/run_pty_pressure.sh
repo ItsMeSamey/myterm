@@ -62,8 +62,18 @@ while len(reply)<len(expected) and not reply.endswith(b'z'):
 if reply!=expected:
     open('failed','x').close()
     raise SystemExit(1)
-send(b'\x1b[2J\x1b[HCOMPLETE')
+# Return to primary, place an opaque red pixel on the top row and
+# scroll exactly seven lines beyond it regardless of current geometry.
+send(b'\x1b[?1049l\x1b[3J\x1b[2J\x1b[H\x1b_Ga=d,d=A,q=2;\x1b\\'
+     b'\x1b_Ga=T,t=d,f=32,s=1,v=1,i=43,c=1,r=1,C=1,q=2;/wAA/w==\x1b\\'
+     b'\x1b[999;1H'+b'\r\n'*7+b'COMPLETE\x1b]52;c;c2Nyb2xs\x07')
 open('done','x').close()
+if os.read(0,1)!=b'q':
+    open('failed','x').close()
+    raise SystemExit(1)
+# An interrupted synchronized frame must become visible even if the
+# application stops producing output altogether.
+send(b'\x1b[?2026h\x1b[H\x1b[48;2;1;230;4m    ')
 os.read(0,1)
 PY
 chmod 700 producer
