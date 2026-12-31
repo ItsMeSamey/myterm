@@ -761,14 +761,18 @@ impl Backend {
     }
     // Map a thumb fraction to the current retained history under the terminal
     // lock. Concurrent PTY output or eviction cannot stale the target range.
-    pub fn scroll_fraction(&mut self, numerator:u32, denominator:u32) {
-        if denominator==0 { return; }
-        let Some(sb)=term_get::<GhosttyTerminalScrollbar>(self.term,GHOSTTY_TERMINAL_DATA_SCROLLBAR) else{return;};
+    pub fn scroll_fraction(&mut self, numerator:u32, denominator:u32) -> bool {
+        if denominator==0 { return false; }
+        let Some(sb)=term_get::<GhosttyTerminalScrollbar>(self.term,GHOSTTY_TERMINAL_DATA_SCROLLBAR) else{return false;};
         let history=sb.total.saturating_sub(sb.len);
         let target=(u128::from(history)*u128::from(numerator.min(denominator))/u128::from(denominator)) as u64;
         let delta=i128::from(sb.offset)-i128::from(target);
+        // Preserve explicit bottom admission even at the current end. Only
+        // the existing no-operation branches suppress the caller's wakes.
         if numerator>=denominator {self.scroll(None);}
         else if delta!=0 {self.scroll(Some(delta.clamp(i128::from(i32::MIN)+1,i128::from(i32::MAX)) as i32));}
+        else {return false;}
+        true
     }
     pub(super) fn selection_generation(&self)->u64{self.generation}
     pub(super) fn selection_geometry(&self)->(u32,u32){(self.size.cols,self.size.rows)}

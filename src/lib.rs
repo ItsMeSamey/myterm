@@ -1294,8 +1294,8 @@ pub unsafe extern "C" fn myterm_scroll(session: *mut MytermSession, lines: i32) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_scroll_fraction(session:*mut MytermSession,numerator:u32,denominator:u32) {
     if let Some(s)=unsafe{session.as_ref()} {
-        mutex(&s.terminal).scroll_fraction(numerator,denominator);
-        s.shared.command.signal();s.shared.ready.signal();
+        let applied=mutex(&s.terminal).scroll_fraction(numerator,denominator);
+        if applied {s.shared.command.signal();s.shared.ready.signal();}
     }
 }
 #[unsafe(no_mangle)]
@@ -2128,6 +2128,80 @@ mod exited_history_tests {
         assert_eq!(unsafe { myterm_clipboard_shell(&s) }, 0);
         assert_eq!(unsafe { myterm_clipboard_shell(std::ptr::null()) }, 0);
         s.worker.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn fractional_scroll_noop_preserves_view_and_counts_real_wakes() {
+        fn count(wake:&Wake)->u64 {
+            loop {
+                let mut v=0u64;
+                let n=unsafe{libc::read(wake.fd(),(&mut v as *mut u64).cast(),8)};
+                if n==8{return v;}
+                assert_eq!(n,-1);
+                let error=io::Error::last_os_error().kind();
+                if error==io::ErrorKind::Interrupted{continue;}
+                assert_eq!(error,io::ErrorKind::WouldBlock);
+                return 0;
+            }
+        }
+        let (shared,terminal)=synthetic_history();
+        let mut session=MytermSession{shared:shared.clone(),terminal:terminal.clone(),worker:None,
+            shell_pid:0,clipboard_pty_verified:false,close_identity:None};
+        let ptr=&mut session as *mut MytermSession;
+        // Exact original viewport transition and selected synthetic text.
+        unsafe{myterm_scroll_fraction(ptr,0,1);}
+        let (cells,meta,generation,offset,due)={
+            let mut b=mutex(&terminal);
+            assert!(b.selection_apply(SelectOp::Start(0,0)));
+            assert!(b.selection_apply(SelectOp::Extend(6,false)));
+            assert_eq!(b.selection_copy().unwrap(),b"history");
+            let (cells,meta)=snapshot(&mut b);
+            assert!(meta.history_size>=2900);
+            assert_eq!(meta.display_offset,meta.history_size);
+            assert_eq!(b.selection_scroll_offset(),0);
+            (cells,meta,b.selection_generation(),b.display_offset(),b.retained_compression_deadline())
+        };
+        let _=count(&shared.command);let _=count(&shared.ready);
+        // Top edge repeats and sub-row rounding can produce the same target
+        // through real scrollbar motion; invalid denominator was a no-op too.
+        for _ in 0..256{unsafe{myterm_scroll_fraction(ptr,0,1);}}
+        for _ in 0..128{unsafe{myterm_scroll_fraction(ptr,1,u32::MAX);}}
+        for _ in 0..128{unsafe{myterm_scroll_fraction(ptr,1,0);}}
+        let (commands,ready)=(count(&shared.command),count(&shared.ready));
+        eprintln!("ACTUAL_MYTERM_FRACTION_NOOP_WAKES calls=512 command={commands} ready={ready}");
+        assert_eq!((commands,ready),(0,0));
+        {
+            let mut b=mutex(&terminal);
+            assert_eq!(b.selection_generation(),generation);
+            assert_eq!(b.display_offset(),offset);
+            assert_eq!(b.retained_compression_deadline(),due);
+            let (after,actual)=snapshot(&mut b);
+            assert_eq!(after,cells);
+            assert_eq!((actual.cols,actual.rows,actual.history_size,actual.display_offset),
+                (meta.cols,meta.rows,meta.history_size,meta.display_offset));
+            assert_eq!(b.selection_copy().unwrap(),b"history");
+        }
+        let _=count(&shared.command);let _=count(&shared.ready);
+        unsafe{myterm_scroll_fraction(ptr,1,2);}
+        assert!(count(&shared.command)>=1);assert_eq!(count(&shared.ready),1);
+        {
+            let mut b=mutex(&terminal);
+            assert_ne!(b.selection_generation(),generation);
+            assert_eq!(b.selection_scroll_offset(),u64::from(meta.history_size)/2);
+            assert_eq!(b.display_offset(),u64::from(meta.history_size)-u64::from(meta.history_size)/2);
+            let (middle,_)=snapshot(&mut b);assert_ne!(middle,cells);
+            assert_eq!(b.selection_copy().unwrap(),b"history");
+        }
+        let _=count(&shared.command);let _=count(&shared.ready);
+        for _ in 0..2{
+            // Explicit bottom (including an already-bottom repeat) retains
+            // the original scroll admission and both readiness signals.
+            unsafe{myterm_scroll_fraction(ptr,1,1);}
+            assert!(count(&shared.command)>=1);assert_eq!(count(&shared.ready),1);
+            assert_eq!(mutex(&terminal).display_offset(),0);
+        }
+        assert_eq!(mutex(&terminal).selection_copy().unwrap(),b"history");
+        eprintln!("ACTUAL_MYTERM_FRACTION_PRESENTATION_SELECTION_AND_EXPLICIT_BOTTOM_PASS");
     }
 
     #[test]
