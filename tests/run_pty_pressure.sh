@@ -14,6 +14,11 @@ pressure:
 MAKE
 cd "$tmp"
 mkdir -m700 home runtime
+case ${2:-single} in
+    single) ;;
+    multi|large) touch "$2" ;;
+    *) exit 2 ;;
+esac
 cat >producer <<'PY'
 #!/usr/bin/python3 -I
 import os, select, tty, time
@@ -64,10 +69,25 @@ if reply!=expected:
     raise SystemExit(1)
 # Return to primary, place an opaque red pixel on the top row and
 # scroll exactly seven lines beyond it regardless of current geometry.
-send(b'\x1b[?1049l\x1b[3J\x1b[2J\x1b[H\x1b_Ga=d,d=A,q=2;\x1b\\'
-     b'\x1b_Ga=T,t=d,f=32,s=1,v=1,i=43,c=1,r=1,C=1,q=2;/wAA/w==\x1b\\'
-     b'\x1b[999;1H'+b'\r\n'*7+b'COMPLETE\x1b]52;c;c2Nyb2xs\x07')
+send(b'\x1b[?1049l\x1b[3J\x1b[2J\x1b[H\x1b_Ga=d,d=A,q=2;\x1b\\')
+if os.path.exists('large'):
+    import base64
+    payload=base64.b64encode(b'\xff\0\0\xff'*(65*64))
+    header=b'a=T,t=d,f=32,s=65,v=64,i=43,c=1,r=1,C=1,q=2,'
+    for start in range(0,len(payload),4096):
+        flag=b'1' if start+4096<len(payload) else b'0'
+        send(b'\x1b_G'+header+b'm='+flag+b';'+payload[start:start+4096]+b'\x1b\\')
+        header=b''
+else:
+    send(b'\x1b_Ga=T,t=d,f=32,s=1,v=1,i=43,c=1,r=1,C=1,q=2;/wAA/w==\x1b\\')
+    if os.path.exists('multi'):
+        send(b'\x1b[1;3H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=44,c=1,r=1,C=1,q=2;AAD//w==\x1b\\')
+send(b'\x1b[999;1H'+b'\r\n'*7+b'COMPLETE\x1b]52;c;c2Nyb2xs\x07')
 open('done','x').close()
+for n in range(20):
+    if os.read(0,1)!=b'q':
+        raise SystemExit(1)
+    send(b'\x1b[H\x1b[48;2;90;40;%dm    ' % (100+n))
 if os.read(0,1)!=b'q':
     open('failed','x').close()
     raise SystemExit(1)

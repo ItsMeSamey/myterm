@@ -1,5 +1,23 @@
 --- a/main.cpp
 +++ b/main.cpp
+@@ -442,7 +442,7 @@
+         if(session_){myterm_set_render_interest(session_.get(),false);myterm_stop(session_.get());}
+         snapshotDirty_=false;
+         graphemes_.reset();livePreview_=false;
+-        std::vector<MytermCell>().swap(cells_);fontSet_.reset();
++        std::vector<MytermCell>().swap(cells_);coverage_={};fontSet_.reset();
+         run_.clear();glyph_.clear();
+         attachmentStore_.close();
+         if(contextMenu_)contextMenu_->close();
+@@ -542,7 +542,7 @@
+         if(suspended){
+             finishMouseGesture();selectionScrollTimer_.stop();hideScrollThumb();
+             // Keep logical selection and PTY state. Only release GUI data.
+-            std::vector<MytermCell>().swap(cells_);graphemes_.reset();fontSet_.reset();
++            std::vector<MytermCell>().swap(cells_);coverage_={};graphemes_.reset();fontSet_.reset();
+             run_.clear();glyph_.clear();
+             pruneFontSets();imageRevision_=0;snapshotDirty_=true;
+             if(session_)requestRenderRelease();
 @@ -1652,6 +1652,11 @@
          if(!wait(u"IMG_READY")){fprintf(stderr,"static image fixture not ready: image=%u revision=%llu text=%s\n",meta_.has_images,(unsigned long long)imageRevision_,visibleText().toUtf8().constData());return false;}
          const auto revision=imageRevision_;
@@ -47,13 +65,29 @@
          sendInput("\n",false);
          return exact&&replacedPartial.bgCells<replacedFull.bgCells&&replacedPartial.fgCells<replacedFull.fgCells;
      }
-@@ -2502,6 +2535,14 @@
+@@ -2275,7 +2308,7 @@
+         hideScrollThumb();QWidget::hideEvent(event);
+         if(session_)myterm_set_render_interest(session_.get(),!retired_&&!visualSuspended_&&livePreview_);
+         // Hidden tabs retain only the Rust model, not a duplicate visual grid.
+-        std::vector<MytermCell>().swap(cells_);
++        std::vector<MytermCell>().swap(cells_);coverage_={};
+         run_.clear();glyph_.clear();
+         graphemes_.reset();
+         meta_ = {};exitFooterRetry_.clear();
+@@ -2502,6 +2535,21 @@
          baseline_ = fontSet_->baseline;
      }
  
 +    // Only successful exact visits populate these bounds. A new revision,
 +    // grid or cell scale invalidates them before another layer can use them.
++    // Replay a single small visible placement per layer without borrowing
++    // model pixels again. Cap owned RGBA data at one 64x64 icon per layer.
++    struct SmallOverlay {
++        MytermImage view{};
++        QByteArray pixels;
++    };
 +    struct ImageCoverage {
++        std::array<SmallOverlay,3> overlays{};
 +        uint64_t revision=0;
 +        std::array<int,6> geometry{};
 +        std::array<QRect,3> bounds{};
@@ -62,24 +96,36 @@
      struct ImageContext {
          QPainter &painter;
          QRectF grid;
-@@ -2511,6 +2552,7 @@
+@@ -2511,6 +2559,8 @@
  #ifdef MYTERM_QA_FIXTURES
          PaintWork *work=nullptr;
  #endif
 +        QRect *coverage=nullptr;
++        SmallOverlay *candidate=nullptr;
      };
      static void visitImage(void *opaque, const MytermImage *image) noexcept {
          if (!opaque || !image || !image->pixels || !image->width || !image->height
-@@ -2538,6 +2580,8 @@
+@@ -2538,6 +2588,19 @@
                            image->dest_w * ctx.logicalPerPixelX, image->dest_h * ctx.logicalPerPixelY);
          const QRectF gridVisible=dest.intersected(ctx.grid);
          if(gridVisible.isEmpty())return;
 +        // Include every placement, even outside this paint's damage clip.
++        if(ctx.candidate){
++            auto &overlay=*ctx.candidate;
++            if(!ctx.coverage->isEmpty()||image->len>64*64*4){
++                overlay={};
++                ctx.candidate=nullptr; // Larger or composed layers keep the borrowed path.
++            }else{
++                overlay.view=*image;
++                overlay.view.pixels=nullptr;
++                overlay.pixels=QByteArray(reinterpret_cast<const char *>(image->pixels),qsizetype(image->len));
++            }
++        }
 +        if(ctx.coverage)*ctx.coverage|=gridVisible.adjusted(-1,-1,1,1).toAlignedRect();
          // Keep the original image origin and scaling. A logical-pixel fringe
          // is conservative at fractional DPR and nearest-sample boundaries.
          QRectF visible=gridVisible;
-@@ -2593,6 +2637,17 @@
+@@ -2593,6 +2656,18 @@
  #endif
      ) {
          if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return true;
@@ -91,21 +137,33 @@
 +                coverage_.revision=imageRevision_;
 +                coverage_.geometry=geometry;
 +                coverage_.known=0;
++                coverage_.overlays={};
 +            }
 +            if((coverage_.known&bit)&&!damage.intersects(coverage_.bounds[layer]))return true;
 +        }
          const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
          painter.save();
          painter.setClipRect(grid, Qt::IntersectClip);
-@@ -2603,9 +2658,15 @@
+@@ -2603,9 +2678,26 @@
                               ,work
  #endif
          };
 +        QRect bounds;
-+        if(imageRevision_&&!(coverage_.known&bit))context.coverage=&bounds;
++        auto &overlay=coverage_.overlays[layer];
++        if(imageRevision_&&!(coverage_.known&bit)){
++            context.coverage=&bounds;
++            context.candidate=&overlay;
++        }else if(imageRevision_&&!overlay.pixels.isEmpty()){
++            auto view=overlay.view;
++            view.pixels=reinterpret_cast<const uint8_t *>(overlay.pixels.constData());
++            visitImage(&context,&view);
++            painter.restore();
++            return true;
++        }
          const bool stable=imageRevision_?myterm_visit_images_at(session_.get(),layer,imageRevision_,visitImage,&context)!=0:
              (myterm_visit_images(session_.get(),layer,visitImage,&context),true);
          painter.restore();
++        if(!stable)overlay={};
 +        if(stable&&context.coverage){
 +            coverage_.bounds[layer]=bounds;
 +            coverage_.known|=bit;
@@ -113,7 +171,7 @@
          if(!stable){
              // A PTY mutation between snapshot and a paint layer must never
              // leave partial pixels from an unexpected image generation.
-@@ -2613,8 +2674,11 @@
+@@ -2613,8 +2705,11 @@
              if(!imageRecoveryQueued_){
                  imageRecoveryQueued_=true;
                  QTimer::singleShot(0,this,[this]{
@@ -127,7 +185,15 @@
                  });
              }
          }
-@@ -2753,6 +2817,13 @@
+@@ -2712,6 +2807,7 @@
+         cells_.resize(required);
+         if(cells_.capacity()>8192 && cells_.capacity()>required*3)std::vector<MytermCell>(cells_).swap(cells_);
+         const auto imageRevision=graphics.revision;
++        if(coverage_.revision&&coverage_.revision!=imageRevision)coverage_={};
+         meta_=current;imageRevision_=imageRevision;updatePointer(QApplication::keyboardModifiers());
+         QRegion damage=selectionDamage;
+         const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
+@@ -2753,6 +2849,13 @@
              }
          }
          if(scrollThumbVisible_&&(current.history_size!=previous.history_size||moved||geometry)){damage+=scrollThumbStrip();if(!current.history_size)hideScrollThumb();}
@@ -141,7 +207,7 @@
          if(repaint)schedulePaint(damage);
      }
  
-@@ -5046,6 +5117,11 @@
+@@ -5046,6 +5149,11 @@
          if(views.size()!=2 || !finishTestShell(views[1]))return false;
          sendKey(views[1],Qt::Key_Escape);
          if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
@@ -153,7 +219,7 @@
          if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
          closeTab(tabs_->currentIndex());
          if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
-@@ -5611,6 +5687,7 @@
+@@ -5611,6 +5719,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));

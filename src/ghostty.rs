@@ -1452,11 +1452,11 @@ impl Backend {
                 4 => 1,
                 _ => { if expected.is_some(){r.image_complete=false;return None;} continue; },
             };
-            let expected = (width as usize)
+            let pixel_bytes = (width as usize)
                 .checked_mul(height as usize)
                 .and_then(|v| v.checked_mul(bpp));
             if pixels.ptr.is_null()
-                || expected != Some(pixels.len)
+                || pixel_bytes != Some(pixels.len)
                 || pixels.len > IMAGE_BUDGET as usize
                 || width > 8192
                 || height > 8192
@@ -2476,6 +2476,23 @@ mod tests {
         let mut o = Observed::default();
         b.visit_images(2, capture, (&mut o as *mut Observed).cast());
         o
+    }
+    #[test]
+    fn invalid_crop_skips_only_that_placement_in_best_effort_visit() {
+        let mut b = backend();
+        b.write(b"\x1b_Ga=T,t=d,f=32,s=1,v=1,i=73,c=1,r=1,C=1,z=2,q=2;AAD//w==\x1b\\");
+        b.write(b"\x1b_Ga=T,t=d,f=32,s=1,v=1,i=74,c=1,r=1,C=1,z=1,q=2;/wAA/w==\x1b\\");
+        let revision = b.prepare_images().unwrap();
+        assert_ne!(revision, 0);
+        // Inject a bad crop after native preparation, bypassing parser clipping.
+        b.render.as_mut().unwrap().placements[0].src_x = u32::MAX;
+        let mut o = Observed::default();
+        let out = (&mut o as *mut Observed).cast();
+        assert_eq!(b.visit_images(2, capture, out), 1);
+        assert_eq!(o.pixels, [0, 0, 255, 255]);
+        assert!(!b.visit_images_at(2, revision, capture, out));
+        assert_eq!(o.count, 1);
+        assert!(!b.render.as_ref().unwrap().image_complete);
     }
     #[test]
     fn actual_kitty_layer_offsets_keep_callback_order_and_retire_with_vector() {

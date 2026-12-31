@@ -93,8 +93,11 @@ Arch package recipe is in `PKGBUILD`.
   app-side font set. The underlying terminal and bounded scrollback stay
   alive. Qt font engine caches are shared and have internal eviction;
   we do not claim a hard byte cap on undocumented Qt caches.
-- Images use Ghostty's bounded storage and are borrowed into QPainter
-  during a paint call. No persistent app-owned texture/image copies.
+- QPainter borrows images from Ghostty's bounded storage. To avoid model
+  waits on repeated paints, a visible pane can retain one small overlay
+  per layer (16 KiB each, 48 KiB total pixel data) for an exact graphics
+  revision and grid. Larger and multi-placement layers remain borrowed.
+  Hiding, suspending or retiring the pane releases the overlays.
   PNG is decoded directly into a bounded Ghostty-owned RGBA allocation.
 - Kitty graphics is detected by its actual protocol query, not by falsely
   claiming `TERM=xterm-kitty`. `TERM=xterm-256color` remains the conservative
@@ -160,8 +163,12 @@ The same run checks bracketed paste after Ctrl+Space, Kitty pixels in
 scrollback, and recovery when the producer leaves a synchronized frame open.
 With a helper holding the model lock during a Kitty visit, the probe compares
 an unrelated text repaint against a full render and requires zero image calls.
-An overlapping repaint must visit the occupied layer and match the same pixels.
-Timing samples are diagnostic and have no machine-specific threshold.
+An overlapping repaint of the small overlay must also match with zero calls.
+Pass `multi` or `large` after the build directory to check the borrowed
+path with two placements or a 65×64 RGBA image. Each run also times 20
+key-to-PTY-to-frame round trips. Each sample includes a paint notification,
+5 ms timer polling and pixel verification. These offscreen measurements
+have no machine-specific threshold.
 
 For native clipboard and keyboard checks, run
 `tests/run_display_pty.sh xcb /path/to/myterm` or

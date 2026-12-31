@@ -60,13 +60,16 @@ void verifyTextPaint(QWidget *pane,const QImage &full) {
     elapsed.start();
     const auto partial=pane->grab(text).toImage();
     const auto ns=elapsed.nsecsElapsed();
-    gate.release.set_value();
-    owner.join();
-    std::fprintf(stderr,"unrelated_text_us=%lld visits=%u\n",static_cast<long long>(ns/1000),visits);
     if(visits||partial!=full.copy(text))qFatal("Unrelated text locked Kitty or rendered incorrectly");
     const QRect image(0,0,40,60);
+    elapsed.restart();
     const auto overlap=pane->grab(image).toImage();
-    if(visits!=1||overlap!=full.copy(image))qFatal("Expected exactly one matching Kitty layer");
+    const auto overlapNs=elapsed.nsecsElapsed();
+    gate.release.set_value();
+    owner.join();
+    std::fprintf(stderr,"unrelated_text_us=%lld overlap_us=%lld visits=%u\n",
+                 static_cast<long long>(ns/1000),static_cast<long long>(overlapNs/1000),visits);
+    if(visits||overlap!=full.copy(image))qFatal("Small overlay locked Kitty or rendered incorrectly");
 }
 
 using Samples = std::vector<qint64>;
@@ -80,7 +83,15 @@ void report(const char *name, Samples &values) {
 class Pressure final : public QObject {
     QTimer timer;
     QElapsedTimer clock;
-    Samples keys,focus,resizes,paints,ticks;
+    Samples keys,focus,resizes,paints,ticks,feedback;
+    qint64 keyStart=0;
+    void sendProbeKey(){
+        QKeyEvent down(QEvent::KeyPress,Qt::Key_Q,Qt::NoModifier,"q");
+        QKeyEvent up(QEvent::KeyRelease,Qt::Key_Q,Qt::NoModifier,"q");
+        keyStart=clock.nsecsElapsed();
+        QApplication::sendEvent(pane,&down);
+        QApplication::sendEvent(pane,&up);
+    }
     qint64 lastPaint=0,lastTick=0;
     QWidget *pane=nullptr;
     bool resumedPaint=false,heldPaint=false;
@@ -173,7 +184,11 @@ class Pressure final : public QObject {
                     const auto top=pane->grab().toImage();
                     if(!visits||top.isNull())qFatal("Scrollback did not restore Kitty layers");
                     if(!hasColor(top,Qt::red))qFatal("Missing red Kitty pixel in scrollback");
-                    if(!cycle)verifyTextPaint(pane,top);
+                    if(QFileInfo::exists("multi")||QFileInfo::exists("large")){
+                        if(QFileInfo::exists("multi")&&!hasColor(top,Qt::blue))qFatal("Missing second placement");
+                        visits=0;
+                        if(pane->grab().toImage()!=top||visits!=1)qFatal("Borrowed layer parity failed");
+                    }else if(!cycle)verifyTextPaint(pane,top);
                     page(Qt::Key_PageDown);
                     visits=0;
                     const auto bottom=pane->grab().toImage();
@@ -181,10 +196,7 @@ class Pressure final : public QObject {
                     if(bottom.isNull()||visits)qFatal("Scrolled-out Kitty image requested %u paint locks",visits);
                 }
                 stage=3;
-                QKeyEvent down(QEvent::KeyPress,Qt::Key_Q,Qt::NoModifier,"q");
-                QKeyEvent up(QEvent::KeyRelease,Qt::Key_Q,Qt::NoModifier,"q");
-                QApplication::sendEvent(pane,&down);
-                QApplication::sendEvent(pane,&up);
+                sendProbeKey();
                 return;
             }
             // Inspect only after a real paint event. A grab alone can
@@ -192,9 +204,16 @@ class Pressure final : public QObject {
             if(!heldPaint)return;
             const auto recovered=pane->grab().toImage();
             heldPaint=false;
+            if(feedback.size()<20){
+                if(!hasColor(recovered,QColor(90,40,100+int(feedback.size()))))return;
+                feedback.push_back(clock.nsecsElapsed()-keyStart);
+                sendProbeKey();
+                return;
+            }
             if(!hasColor(recovered,QColor(1,230,4)))return;
             if(visits)qFatal("History-only image locked during timeout recovery");
             timer.stop();
+            report("key_to_verified_frame",feedback);
             report("key",keys);report("focus_pair",focus);report("resize",resizes);
             report("paint_gap",paints);report("event_gap",ticks);
             std::fprintf(stderr,"PTY_PRESSURE_PASS visits=%u full=%d\n",visits,full);
