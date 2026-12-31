@@ -1,6 +1,14 @@
 --- a/main.cpp
 +++ b/main.cpp
-@@ -442,7 +442,7 @@
+@@ -16,6 +16,7 @@
+ #include <string_view>
+ #include <QAction>
+ #include <QApplication>
++#include <QCommonStyle>
+ #include <QByteArray>
+ #include <QClipboard>
+ #include <QCommandLineParser>
+@@ -442,7 +443,7 @@
          if(session_){myterm_set_render_interest(session_.get(),false);myterm_stop(session_.get());}
          snapshotDirty_=false;
          graphemes_.reset();livePreview_=false;
@@ -9,7 +17,7 @@
          run_.clear();glyph_.clear();
          attachmentStore_.close();
          if(contextMenu_)contextMenu_->close();
-@@ -542,7 +542,7 @@
+@@ -542,7 +543,7 @@
          if(suspended){
              finishMouseGesture();selectionScrollTimer_.stop();hideScrollThumb();
              // Keep logical selection and PTY state. Only release GUI data.
@@ -18,7 +26,7 @@
              run_.clear();glyph_.clear();
              pruneFontSets();imageRevision_=0;snapshotDirty_=true;
              if(session_)requestRenderRelease();
-@@ -1652,6 +1652,11 @@
+@@ -1652,6 +1653,11 @@
          if(!wait(u"IMG_READY")){fprintf(stderr,"static image fixture not ready: image=%u revision=%llu text=%s\n",meta_.has_images,(unsigned long long)imageRevision_,visibleText().toUtf8().constData());return false;}
          const auto revision=imageRevision_;
          QImage old(size(),QImage::Format_ARGB32_Premultiplied);old.fill(Qt::black);
@@ -30,7 +38,7 @@
          {QPainter p(&old);paintContents(p,QRegion(rect()));}
          const QPoint pixel(margin+cellWidth_+cellWidth_/2,margin+2*cellHeight_+cellHeight_/2);
          auto red=old.pixelColor(pixel);
-@@ -1681,6 +1686,34 @@
+@@ -1681,6 +1687,34 @@
          const auto green=replaced.pixelColor(pixel);
          const bool exact=full==replaced&&green.green()>200&&green.red()<30;
          fprintf(stderr,"Changed image bounds parity=%d dirty=%dx%d / %dx%d, bg=%zu/%zu fg=%zu/%zu\n",int(exact),dirty.boundingRect().width(),dirty.boundingRect().height(),width(),height(),replacedPartial.bgCells,replacedFull.bgCells,replacedPartial.fgCells,replacedFull.fgCells);
@@ -65,7 +73,7 @@
          sendInput("\n",false);
          return exact&&replacedPartial.bgCells<replacedFull.bgCells&&replacedPartial.fgCells<replacedFull.fgCells;
      }
-@@ -2275,7 +2308,7 @@
+@@ -2275,7 +2309,7 @@
          hideScrollThumb();QWidget::hideEvent(event);
          if(session_)myterm_set_render_interest(session_.get(),!retired_&&!visualSuspended_&&livePreview_);
          // Hidden tabs retain only the Rust model, not a duplicate visual grid.
@@ -74,7 +82,7 @@
          run_.clear();glyph_.clear();
          graphemes_.reset();
          meta_ = {};exitFooterRetry_.clear();
-@@ -2502,6 +2535,21 @@
+@@ -2502,6 +2536,21 @@
          baseline_ = fontSet_->baseline;
      }
  
@@ -96,7 +104,7 @@
      struct ImageContext {
          QPainter &painter;
          QRectF grid;
-@@ -2511,6 +2559,8 @@
+@@ -2511,6 +2560,8 @@
  #ifdef MYTERM_QA_FIXTURES
          PaintWork *work=nullptr;
  #endif
@@ -105,7 +113,7 @@
      };
      static void visitImage(void *opaque, const MytermImage *image) noexcept {
          if (!opaque || !image || !image->pixels || !image->width || !image->height
-@@ -2538,6 +2588,19 @@
+@@ -2538,6 +2589,19 @@
                            image->dest_w * ctx.logicalPerPixelX, image->dest_h * ctx.logicalPerPixelY);
          const QRectF gridVisible=dest.intersected(ctx.grid);
          if(gridVisible.isEmpty())return;
@@ -125,7 +133,7 @@
          // Keep the original image origin and scaling. A logical-pixel fringe
          // is conservative at fractional DPR and nearest-sample boundaries.
          QRectF visible=gridVisible;
-@@ -2593,6 +2656,18 @@
+@@ -2593,6 +2657,18 @@
  #endif
      ) {
          if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return true;
@@ -144,7 +152,7 @@
          const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
          painter.save();
          painter.setClipRect(grid, Qt::IntersectClip);
-@@ -2603,9 +2678,26 @@
+@@ -2603,9 +2679,26 @@
                               ,work
  #endif
          };
@@ -171,7 +179,7 @@
          if(!stable){
              // A PTY mutation between snapshot and a paint layer must never
              // leave partial pixels from an unexpected image generation.
-@@ -2613,8 +2705,11 @@
+@@ -2613,8 +2706,11 @@
              if(!imageRecoveryQueued_){
                  imageRecoveryQueued_=true;
                  QTimer::singleShot(0,this,[this]{
@@ -185,7 +193,7 @@
                  });
              }
          }
-@@ -2712,6 +2807,7 @@
+@@ -2712,6 +2808,7 @@
          cells_.resize(required);
          if(cells_.capacity()>8192 && cells_.capacity()>required*3)std::vector<MytermCell>(cells_).swap(cells_);
          const auto imageRevision=graphics.revision;
@@ -193,7 +201,7 @@
          meta_=current;imageRevision_=imageRevision;updatePointer(QApplication::keyboardModifiers());
          QRegion damage=selectionDamage;
          const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
-@@ -2753,6 +2849,13 @@
+@@ -2753,6 +2850,13 @@
              }
          }
          if(scrollThumbVisible_&&(current.history_size!=previous.history_size||moved||geometry)){damage+=scrollThumbStrip();if(!current.history_size)hideScrollThumb();}
@@ -207,7 +215,18 @@
          if(repaint)schedulePaint(damage);
      }
  
-@@ -5046,6 +5149,11 @@
+@@ -4068,7 +4172,9 @@
+             if(original!=styles.end()&&alternative!=styles.end()){
+                 if(QApplication::setStyle(*alternative)==nullptr)return false;
+                 settleChrome();
+-                const bool switched=!chromeRefreshPending_&&!newTabAction_->icon().isNull()
++                const bool switched=!chromeRefreshPending_&&!newTabAction_->icon().pixmap(16,16).isNull()
++                    &&!menuIcon("edit-copy",QStyle::SP_FileIcon).pixmap(16,16).isNull()
++                    &&!menuIcon("edit-paste",QStyle::SP_DialogOpenButton).pixmap(16,16).isNull()
+                     &&overview_->selected()==selected&&activeView()==view;
+                 if(QApplication::setStyle(*original)==nullptr)return false;
+                 settleChrome();if(!switched)return false;
+@@ -5046,6 +5152,11 @@
          if(views.size()!=2 || !finishTestShell(views[1]))return false;
          sendKey(views[1],Qt::Key_Escape);
          if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
@@ -219,7 +238,38 @@
          if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
          closeTab(tabs_->currentIndex());
          if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
-@@ -5611,6 +5719,7 @@
+@@ -5190,10 +5301,18 @@
+         return QMainWindow::eventFilter(object,event);
+     }
+ private:
++    QIcon menuIcon(const QString &name,QStyle::StandardPixmap fallback) const {
++        // Breeze can delegate standard file icons to a missing desktop
++        // theme. Resolve each fallback lazily, including on style changes.
++        auto icon=QIcon::fromTheme(name);
++        if(icon.isNull())icon=style()->standardIcon(fallback);
++        if(icon.isNull())icon=QCommonStyle().standardIcon(fallback);
++        return icon;
++    }
+     void refreshChromeIcons(){
+         const auto icon=[this](QAction *action,const QString &theme,QStyle::StandardPixmap fallback){
+             if(!action)return;
+-            action->setIcon(QIcon::fromTheme(theme,style()->standardIcon(fallback)));
++            action->setIcon(menuIcon(theme,fallback));
+             action->setIconVisibleInMenu(true);
+         };
+         icon(newTabAction_,"tab-new",QStyle::SP_FileIcon);
+@@ -5335,8 +5454,8 @@
+             auto *view=livePane(id);if(!view)return;
+             view->setFocus();
+             TerminalContextMenu menu(this,terminalChromeTone);menu.setObjectName(QStringLiteral("terminalContextMenu"));menu.setSeparatorsCollapsible(true);
+-            auto *copy=menu.addAction(QIcon::fromTheme("edit-copy",style()->standardIcon(QStyle::SP_FileIcon)),QStringLiteral("Copy"),view,[view]{view->copy();});
+-            auto *paste=menu.addAction(QIcon::fromTheme("edit-paste",style()->standardIcon(QStyle::SP_DialogOpenButton)),QStringLiteral("Paste"),view,[view]{view->paste();});
++            auto *copy=menu.addAction(menuIcon("edit-copy",QStyle::SP_FileIcon),QStringLiteral("Copy"),view,[view]{view->copy();});
++            auto *paste=menu.addAction(menuIcon("edit-paste",QStyle::SP_DialogOpenButton),QStringLiteral("Paste"),view,[view]{view->paste();});
+             copy->setIconVisibleInMenu(true);paste->setIconVisibleInMenu(true);
+             menu.addSeparator();
+             for(auto *action:{newTabAction_,hSplitAction_,vSplitAction_,zoomAction_,closeAction_})menu.addAction(action);
+@@ -5611,6 +5730,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));
