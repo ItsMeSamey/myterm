@@ -165,12 +165,12 @@ impl Wake {
             }
         }
     }
-    fn drain(&self) {
+    fn drain(&self) -> u64 {
         let mut value: u64 = 0;
         loop {
             let n = unsafe { libc::read(self.fd(), (&mut value as *mut u64).cast(), 8) };
             if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                break;
+                return value;
             }
         }
     }
@@ -300,6 +300,7 @@ struct TitleMailbox{value:String,changed:bool}
 struct Shared {
     command: Wake,
     ready: Wake,
+    render_pending: AtomicBool,
     render_interest: AtomicBool,
     snapshot_waiting: AtomicBool,
     render_release: AtomicU64, // epoch in high bits; low bit is pending release
@@ -327,6 +328,7 @@ impl Shared {
         Ok(Self {
             command: Wake::new()?,
             ready: Wake::new()?,
+            render_pending: AtomicBool::new(false),
             render_interest: AtomicBool::new(true),
             snapshot_waiting: AtomicBool::new(false),
             render_release: AtomicU64::new(0),
@@ -348,7 +350,20 @@ impl Shared {
     // Ordinary visual updates are distinct from protocol mailboxes and
     // child-exit readiness. Those always signal `ready` directly.
     fn signal_render(&self) {
-        if self.render_interest.load(Ordering::Acquire) { self.ready.signal(); }
+        if self.render_interest.load(Ordering::Acquire)
+            && !self.render_pending.swap(true, Ordering::AcqRel)
+        {
+            self.ready.signal();
+        }
+    }
+    fn drain_ready(&self) -> u64 {
+        let count = self.ready.drain();
+        // Rearm AFTER the read and before dispatch. A racing render either
+        // publishes to this dispatch through the swap or sees false and
+        // supplies the next event. Clearing before reading could swallow
+        // that next event while leaving the pending bit set indefinitely.
+        self.render_pending.swap(false, Ordering::AcqRel);
+        count
     }
     fn request_render_release(&self) -> u64 {
         let old = self.render_release.fetch_update(Ordering::AcqRel, Ordering::Acquire,
@@ -1266,7 +1281,7 @@ pub unsafe extern "C" fn myterm_fd(session: *mut MytermSession) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_drain(session: *mut MytermSession) {
     if let Some(s) = unsafe { session.as_ref() } {
-        s.shared.ready.drain();
+        s.shared.drain_ready();
     }
 }
 #[unsafe(no_mangle)]
@@ -1988,10 +2003,10 @@ assert tail==b"\xa5"
         };
         let first=generation();assert_ne!(first,0);
         assert_eq!(unsafe{myterm_preview_generation(std::ptr::null())},0);
-        shared.ready.drain();
+        shared.drain_ready();
         shared.set_render_interest(false);
         shared.set_render_interest(true);
-        assert!(ready());shared.ready.drain();
+        assert!(ready());shared.drain_ready();
         // A catch-up edge after an already-current paint is not content.
         assert_eq!(generation(),first);
         // Real worker lock contention must fail open immediately.
@@ -2000,7 +2015,7 @@ assert tail==b"\xa5"
         drop(held);
         assert_eq!(generation(),first);
         // Drain/check before a later write; its own readiness cannot be lost.
-        shared.ready.drain();
+        shared.drain_ready();
         assert_eq!(generation(),first);
         assert!(mutex(&session.terminal).write(b"new text"));
         shared.signal_render();assert!(ready());
@@ -2013,7 +2028,7 @@ assert tail==b"\xa5"
         mutex(&session.terminal).resize(Size::new(9,4).unwrap()).unwrap();
         let resized=generation();assert_ne!(resized,changed);
         // The exit edge is separately tracked, not a fake terminal generation.
-        shared.ready.drain();publish_exit(&shared,None);assert!(ready());
+        shared.drain_ready();publish_exit(&shared,None);assert!(ready());
         assert_eq!(generation(),resized);
         assert!(unsafe{myterm_worker_exited(ptr)});
     }
@@ -2059,7 +2074,7 @@ assert tail==b"\xa5"
         let wake=SnapshotUnlockWake(&shared);
         let mut held=mutex(&session.terminal);
         held.write(b"\x1b[HNEW");
-        shared.ready.drain();
+        shared.drain_ready();
         // Frame dispatch and an independently admitted paint may each
         // attempt this same dirty viewport before the background unlock.
         // Both defer, with one readiness receipt and no output mutation.
@@ -2082,8 +2097,7 @@ assert tail==b"\xa5"
             fd.revents&libc::POLLIN!=0
         };
         assert!(!ready());drop(held);drop(wake);assert!(ready());
-        let mut receipts=0u64;
-        assert_eq!(unsafe{libc::read(shared.ready.fd(),(&mut receipts as *mut u64).cast(),8)},8);
+        let receipts=shared.drain_ready();
         assert_eq!(receipts,1,"contended frame and paint coalesce");
         drop(SnapshotUnlockWake(&shared));assert!(!ready());
         assert_eq!(snap(&mut cells,&mut meta,&mut damage,&mut spans,&mut graphics,
@@ -2293,20 +2307,20 @@ mod exited_history_tests {
             assert!(unsafe { libc::poll(&mut fd,1,0) }>=0);
             fd.revents & libc::POLLIN != 0
         };
-        shared.ready.drain();shared.set_render_interest(false);
+        shared.drain_ready();shared.set_render_interest(false);
         assert!(term.write(b"parked output\r\n"));shared.signal_render();assert!(!ready());
-        term.write(b"\x1b]2;private test title\x07");assert!(ready());shared.ready.drain();
+        term.write(b"\x1b]2;private test title\x07");assert!(ready());shared.drain_ready();
         assert!(mutex(&shared.title).changed);
-        term.write(b"\x07");assert!(ready());shared.ready.drain();
+        term.write(b"\x07");assert!(ready());shared.drain_ready();
         assert!(!mutex(&shared.notices).pending.is_empty());
-        term.write(b"\x1b]777;notify;Fixture;Complete\x07");assert!(ready());shared.ready.drain();
+        term.write(b"\x1b]777;notify;Fixture;Complete\x07");assert!(ready());shared.drain_ready();
         assert!(mutex(&shared.notices).pending.iter().any(|n| n.kind==1&&n.title=="Fixture"&&n.body=="Complete"));
-        term.write(b"\x1b]52;c;dGVzdA==\x07");assert!(ready());shared.ready.drain();
+        term.write(b"\x1b]52;c;dGVzdA==\x07");assert!(ready());shared.drain_ready();
         assert!(mutex(&shared.clipboard)[0].is_some());
         shared.signal_render();assert!(!ready());
-        shared.set_render_interest(true);assert!(ready());shared.ready.drain();
+        shared.set_render_interest(true);assert!(ready());shared.drain_ready();
         shared.set_render_interest(true);assert!(!ready());
-        shared.signal_render();assert!(ready());shared.ready.drain();
+        shared.signal_render();assert!(ready());shared.drain_ready();
         let mut cells=vec![MytermCell::default();80*24];let mut meta=MytermSnapshot::default();
         assert_eq!(unsafe {term.snapshot(cells.as_mut_ptr(),cells.len(),&mut meta)},cells.len());
         // The render-cell ABI represents an ordinary ASCII space as ch=0.
@@ -2462,7 +2476,7 @@ mod exited_history_tests {
         let inflated = b.memory().unwrap();
         assert!(b.retained_compression_deadline().is_some());
         assert!(shared.retained_maintenance.load(Ordering::Acquire));
-        shared.ready.drain();
+        shared.drain_ready();
         drop(b);
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -2523,7 +2537,7 @@ mod exited_history_tests {
         let (shared, terminal) = synthetic_history();
         shared.close_commands();
         publish_exit(&shared, None);
-        shared.ready.drain();
+        shared.drain_ready();
         let weak = Arc::downgrade(&terminal);
         // Holding the same lock would deadlock an unconditional lock.
         // Bounded try_lock retries give up without any viewport mutation.

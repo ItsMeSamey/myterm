@@ -97,7 +97,12 @@ mod tests {
             lease.shutdown(std::net::Shutdown::Both).unwrap();
             assert_eq!(peer.read(&mut byte).unwrap(),0);
         }
+        // A parallel PTY fork can hold the CLOEXEC listener until exec.
+        // Shut down the socket itself before testing refused connections.
+        let inherited = l.try_clone().unwrap();
+        assert_eq!(unsafe { libc::shutdown(l.as_raw_fd(), libc::SHUT_RDWR) }, 0);
         drop(l);
         assert!(open_lease(&path, &packet(123,3)).is_none());
+        drop(inherited);
     }
 }

@@ -168,6 +168,7 @@ struct WriteBoundary {
     terminal: GhosttyTerminal,
     state: GhosttyRenderState,
     outcome: BoundaryCapture,
+    notify: bool,
 }
 thread_local! {
     static WRITE_BOUNDARY: std::cell::Cell<Option<WriteBoundary>> = const { std::cell::Cell::new(None) };
@@ -179,15 +180,15 @@ struct RestoreWriteBoundary<'a> {
 impl Drop for RestoreWriteBoundary<'_> {
     fn drop(&mut self) { self.slot.set(self.previous); }
 }
-fn write_at_boundary(terminal: GhosttyTerminal, state: GhosttyRenderState, bytes: &[u8]) -> BoundaryCapture {
+fn write_at_boundary(terminal: GhosttyTerminal, state: GhosttyRenderState, bytes: &[u8]) -> (BoundaryCapture, bool) {
     WRITE_BOUNDARY.with(|slot| {
-        let previous=slot.replace(Some(WriteBoundary{terminal,state,outcome:BoundaryCapture::None}));
+        let previous=slot.replace(Some(WriteBoundary{terminal,state,outcome:BoundaryCapture::None,notify:false}));
         let _restore=RestoreWriteBoundary{slot,previous};
         // The caller owns the terminal mutex and the existing Render for
         // this entire call. No pointer escapes the synchronous callback;
         // the thread-local scope cannot affect another terminal.
         unsafe { ghostty_terminal_vt_write(terminal, bytes.as_ptr(), bytes.len()) };
-        slot.get().map_or(BoundaryCapture::None, |b| b.outcome)
+        slot.get().map_or((BoundaryCapture::None,false), |b| (b.outcome,b.notify))
     })
 }
 unsafe extern "C" fn render_hold(terminal: GhosttyTerminal, userdata: *mut c_void, held: bool) {
@@ -196,20 +197,25 @@ unsafe extern "C" fn render_hold(terminal: GhosttyTerminal, userdata: *mut c_voi
     }
     let s = unsafe { &*userdata.cast::<Shared>() };
     *mutex(&s.hold) = held.then(|| Instant::now() + HOLD_TIMEOUT);
-    let captured = held && s.render_interest.load(Ordering::Acquire) && WRITE_BOUNDARY.with(|slot| {
-        let Some(mut b)=slot.get() else { return false; };
-        if b.terminal!=terminal || b.outcome==BoundaryCapture::Failed { return false; }
-        // Reuse the existing native state. Dirty rows accumulate until the
-        // GUI consumes them; no new viewport or retained frame is allocated.
-        b.outcome=if unsafe { ghostty_render_state_update(b.state,terminal) } == GHOSTTY_SUCCESS {
-            BoundaryCapture::Captured
-        } else { BoundaryCapture::Failed };
+    // A single read can contain hundreds of synchronized frames. Capture
+    // each boundary, but don't wake a GUI that cannot take the model lock
+    // until this synchronous parse completes. Resize/reset outside a write
+    // still need the immediate release notification.
+    let deferred = WRITE_BOUNDARY.with(|slot| {
+        let Some(mut b) = slot.get() else { return false; };
+        if b.terminal != terminal { return false; }
+        if !held {
+            b.notify = true;
+        } else if b.outcome != BoundaryCapture::Failed && s.render_interest.load(Ordering::Acquire) {
+            b.outcome = if unsafe { ghostty_render_state_update(b.state, terminal) } == GHOSTTY_SUCCESS {
+                b.notify = true;
+                BoundaryCapture::Captured
+            } else { BoundaryCapture::Failed };
+        }
         slot.set(Some(b));
-        b.outcome==BoundaryCapture::Captured
+        true
     });
-    if !held || captured {
-        s.signal_render();
-    }
+    if !held && !deferred { s.signal_render(); }
 }
 // The caller has bounded the borrowed source bytes. If that bound, rather
 // than the source, ended mid-scalar, omit only the incomplete UTF-8 prefix.
@@ -649,11 +655,11 @@ impl Backend {
                 self.render=Some(fresh);
             }else{can_capture=false;}
         }
-        let captured=if can_capture{
+        let (captured, notify)=if can_capture{
             write_at_boundary(self.term,self.render.as_ref().unwrap().state,bytes)
         }else{
             unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
-            BoundaryCapture::None
+            (BoundaryCapture::None, false)
         };
         match captured{
             BoundaryCapture::Captured=>{
@@ -674,6 +680,7 @@ impl Backend {
         if reset_seen{note_title(self.term,&self.shared);}
         self.trailing_escape = trailing_escape;
         self.account_images(command_finished);
+        if notify { self.shared.signal_render(); }
         mutex(&self.shared.hold).is_none()
     }
     pub fn resize(&mut self, size: Size) -> io::Result<()> {
@@ -2032,7 +2039,7 @@ mod tests {
         b.write(b"\x1b[1;1H0\x1b[2;1H0");
         snap(&mut b,&mut cells,true);
         let state=b.render.as_ref().unwrap().state;
-        b.shared.ready.drain();
+        b.shared.drain_ready();
         assert!(!b.write(b"\x1b[?2026h\x1b[1;1HA\x1b[?2026l\x1b[?2026h\x1b[2;1HB\x1b[?2026l\x1b[?2026h\x1b[1;1HP"));
         assert!(ready(&b));
         assert_eq!(b.render.as_ref().unwrap().state,state);
@@ -2051,7 +2058,7 @@ mod tests {
 
         b.shared.set_render_interest(false);
         b.release_render();
-        b.shared.ready.drain();
+        b.shared.drain_ready();
         assert!(!b.write(b"\x1b[?2026h\x1b[1;1HX\x1b[?2026l\x1b[?2026h\x1b[1;1HY"));
         assert!(b.render.is_none()&&!ready(&b));
         assert!(b.write(b"\x1b[?2026l"));
@@ -3585,7 +3592,7 @@ mod keyboard_tests {
                 0
             }
         };
-        let drain=||{shared.ready.drain();shared.command.drain();};
+        let drain=||{shared.drain_ready();shared.command.drain();};
         b.write(b"abc");
         let mut cells=vec![MytermCell::default();32];
         let mut meta=MytermSnapshot::default();
@@ -3661,7 +3668,7 @@ mod keyboard_tests {
         // The native query failure is injected at the exact production
         // policy seam, never by corrupting a real terminal pointer.
         let before=b.generation;
-        b.shared.ready.drain();b.shared.command.drain();
+        b.shared.drain_ready();b.shared.command.drain();
         b.follow_key_viewport(None);
         assert_ne!(b.generation,before);
         assert_eq!(term_get::<bool>(b.term,GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE),Some(true));

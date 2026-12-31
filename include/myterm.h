@@ -89,7 +89,7 @@ typedef struct MytermNotice {
  uint8_t title[256], body[2048];
 } MytermNotice;
 int myterm_take_notification(MytermSession *, MytermNotice *);
-int myterm_fd(MytermSession *session); /* readable after model changes; not owned */
+int myterm_fd(MytermSession *session); /* readable after model changes; borrowed, consume only with myterm_drain */
 void myterm_drain(MytermSession *session);
 /* Current backend generation for readiness admission; 0 means unknown/busy.
    This never waits for the terminal lock or certifies a rendered snapshot. */
