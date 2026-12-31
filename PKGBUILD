@@ -3,7 +3,7 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=73
+pkgrel=74
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
@@ -106,6 +106,7 @@ check() {
 package() {
     cd "$startdir"
     install -Dm755 "$srcdir/build/myterm" "$pkgdir/usr/bin/myterm"
+    sh tests/qt_relocations.sh "$pkgdir/usr/bin/myterm"
     bash tests/release_fixture_separation.sh "$pkgdir/usr/bin/myterm"
     if [ -f "$srcdir/build/libmyterm-wayland-trim.so" ]; then
         install -Dm644 "$srcdir/build/libmyterm-wayland-trim.so" "$pkgdir/usr/lib/myterm/libmyterm-wayland-trim.so"

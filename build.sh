@@ -23,6 +23,7 @@ GHOSTTY_VT_PREFIX="$prefix" CARGO_TARGET_DIR="$target" cargo build --release --l
 cd "$out"
 qmake6 "$root/myterm.pro" "MYTERM_QA=0" "MYTERM_RUST_LIB=$target/release/libmyterm_core.a" "SMALLTHINGZ_UI=$shared_ui"
 make -j"${MYTERM_JOBS:-2}"
+sh "$root/tests/qt_relocations.sh" "$out/myterm"
 # Build the exact Qt private-ABI helper only where that version is available.
 # It is optional and dynamically loaded by the main application.
 if [ "$(qmake6 -query QT_VERSION)" = 6.12.1 ] &&

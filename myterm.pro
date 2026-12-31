@@ -29,6 +29,9 @@ isEmpty(MYTERM_BUILD_VERSION): MYTERM_BUILD_VERSION = 0.1.0
 DEFINES += MYTERM_BUILD_VERSION=\\\"$$MYTERM_BUILD_VERSION\\\"
 LIBS += $$MYTERM_RUST_LIB -ldl -lpthread -lm -lzstd
 PRE_TARGETDEPS += $$MYTERM_RUST_LIB
+# Arch Qt exports protected data. PIE alone can emit COPY relocations
+# for Qt metaobjects. Use GOT-based references even in executable objects.
+linux: QMAKE_CXXFLAGS += -fPIC
 QMAKE_CXXFLAGS_RELEASE -= -O2
 QMAKE_CXXFLAGS_RELEASE += -O3 -ffunction-sections -fdata-sections
 QMAKE_LFLAGS_RELEASE += -Wl,--gc-sections
