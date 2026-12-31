@@ -8,7 +8,7 @@ pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
 license=('MIT AND Unicode-3.0 AND Zlib AND (Apache-2.0 OR BSD-3-Clause)')
-depends=('qt6-base' 'glibc' 'libgcc' 'libstdc++' 'ncurses' 'zstd' 'wayland' 'dbus' 'systemd-libs')
+depends=('qt6-base' 'glibc>=2.36' 'libgcc' 'libstdc++' 'ncurses' 'zstd' 'wayland' 'dbus' 'systemd-libs')
 makedepends=('rust' 'gcc' 'make' 'pkgconf' 'curl' 'patch' 'tar' 'xz' 'python')
 options=('!debug' '!lto')
 # Read exact validated data lines; never source/evaluate ui.lock.
@@ -61,7 +61,7 @@ prepare() {
 
 build() {
     cd "$startdir"
-    SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache" CARGO_TARGET_DIR="$srcdir/target" MYTERM_BUILD_DIR="$srcdir/build" ./build.sh --frozen
+    MYTERM_PACK_RELR=1 SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive" SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper" SMALLTHINGZ_UI_CACHE="$srcdir/ui-cache" CARGO_TARGET_DIR="$srcdir/target" MYTERM_BUILD_DIR="$srcdir/build" ./build.sh --frozen
 }
 
 check() {

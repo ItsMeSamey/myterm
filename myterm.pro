@@ -18,3 +18,7 @@ PRE_TARGETDEPS += $$MYTERM_RUST_LIB
 QMAKE_CXXFLAGS_RELEASE -= -O2
 QMAKE_CXXFLAGS_RELEASE += -O3 -ffunction-sections -fdata-sections
 QMAKE_LFLAGS_RELEASE += -Wl,--gc-sections
+# Arch package targets glibc >= 2.36. Keep direct builds compatible with
+# older loaders unless the packager explicitly selects packed relocations.
+MYTERM_PACK_RELR = $$(MYTERM_PACK_RELR)
+equals(MYTERM_PACK_RELR, 1): QMAKE_LFLAGS_RELEASE += -Wl,-z,pack-relative-relocs
