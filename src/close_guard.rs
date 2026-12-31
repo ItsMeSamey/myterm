@@ -172,17 +172,41 @@ mod tests{
                 thread::sleep(Duration::from_millis(10));
             }
         };
-        // Disable interactive bash startup config via known isolated fixture
-        // environment in the outer runner. No user home is visible.
-        wait(SAFE);
+        // Wait for the owned shell to execute the command. Echoed input
+        // doesn't contain the marker because printf joins the two halves.
+        let barrier = |p: &mut Pty, command: &[u8]| {
+            let master = p.master.as_mut().unwrap();
+            master.write_all(command).unwrap();
+            master.write_all(b"printf '%s%s\\n' MYTERM_ BARRIER\n").unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut buf = [0u8; 1024];
+            let mut output = Vec::new();
+            while !output.windows(14).any(|w| w == b"MYTERM_BARRIER") {
+                assert!(Instant::now() < until && output.len() < 65536);
+                match master.read(&mut buf) {
+                    Ok(0) => panic!("synthetic shell closed"),
+                    Ok(n) => output.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("synthetic PTY read: {e}"),
+                }
+            }
+        };
+        // Kernels without CONFIG_CHECKPOINT_RESTORE cannot certify the
+        // absence of background jobs. They must still detect a foreground
+        // job and request confirmation for uncertain shell states.
+        let has_children = Path::new("/proc/thread-self/children").try_exists().unwrap();
+        let idle = if has_children { SAFE } else { UNKNOWN };
+        barrier(&mut p, b"");
+        wait(idle);
         p.master.as_mut().unwrap().write_all(b"sleep 30\n").unwrap();
         wait(RUNNING);
         wait(RUNNING); // observation never signals or consumes the job
         p.master.as_mut().unwrap().write_all(&[3]).unwrap();
-        wait(SAFE);
-        p.master.as_mut().unwrap().write_all(b"sleep 30 &\n").unwrap();
-        wait(RUNNING);
-        p.master.as_mut().unwrap().write_all(b"kill $!; wait $! 2>/dev/null\n").unwrap();
-        wait(SAFE);
+        barrier(&mut p, b"");
+        wait(idle);
+        barrier(&mut p, b"sleep 30 & ");
+        wait(if has_children { RUNNING } else { UNKNOWN });
+        barrier(&mut p, b"kill $!; wait $! 2>/dev/null; ");
+        wait(idle);
     }
 }
