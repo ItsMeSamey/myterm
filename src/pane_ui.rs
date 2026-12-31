@@ -992,7 +992,15 @@ fn paste_bytes(text: &[u8], bracketed: bool) -> Option<Vec<u8>> {
         return None;
     }
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(capacity).ok()?;
+    // Large pastes can become the PTY queue directly. Leave room for a
+    // short reported press and its release while the reader is stalled.
+    // Admission and wire length are unchanged, even at the input limit.
+    let allocation = if capacity > crate::IDLE_INPUT_CAPACITY {
+        (capacity + 2 * crate::KEY_RELEASE_BYTES).min(crate::INPUT_LIMIT)
+    } else {
+        capacity
+    };
+    bytes.try_reserve_exact(allocation).ok()?;
     if bracketed {
         bytes.extend_from_slice(b"\x1b[200~");
         bytes.extend(text.iter().copied().map(paste_char));
@@ -1916,6 +1924,30 @@ mod tests {
         );
         assert_eq!(delta, 3);
     }
+    #[test]
+    fn backpressured_paste_keeps_storage_for_the_next_key_pair() {
+        let shared = crate::Shared::new(crate::Size::new(80, 24).unwrap()).unwrap();
+        let text = vec![b'p'; 48 * 1024];
+        for bracketed in [false, true] {
+            let bytes = paste_bytes(&text, bracketed).unwrap();
+            let allocation = bytes.as_ptr();
+            let capacity = bytes.capacity();
+            assert!(shared.enqueue_paste(bytes));
+            // The child has not read any of the paste yet.
+            assert!(shared.enqueue_reported_key(b"\x1b[97;1:1u"));
+            assert!(shared.enqueue_held_key_release(b"\x1b[97;1:3u"));
+            let mut q = mutex(&shared.commands);
+            assert_eq!(q.input.capacity(), capacity);
+            assert_eq!(q.input.as_slices().0.as_ptr(), allocation);
+            let mut output = Vec::new();
+            q.write_input(&mut output, true).unwrap();
+            let mut expected = paste_bytes(&text, bracketed).unwrap();
+            expected.extend_from_slice(b"\x1b[97;1:1u\x1b[97;1:3u");
+            assert_eq!(output, expected);
+            assert_eq!(q.input.capacity(), 0);
+        }
+    }
+
     #[test]
     fn paste_and_focus_reports_use_live_terminal_modes_and_queue_limits() {
         use crate::{Shared, Size, ghostty::Backend};
