@@ -272,7 +272,7 @@ unsafe extern "C" fn desktop_notice(
         title,
         body,
     });
-    s.ready.signal();
+    s.signal_mailbox();
 }
 unsafe extern "C" fn bell_notice(_: GhosttyTerminal, data: *mut c_void) {
     let Some(s) = (unsafe { data.cast::<Shared>().as_ref() }) else {
@@ -283,7 +283,7 @@ unsafe extern "C" fn bell_notice(_: GhosttyTerminal, data: *mut c_void) {
         title: String::new(),
         body: String::new(),
     });
-    s.ready.signal();
+    s.signal_mailbox();
 }
 unsafe extern "C" fn color_scheme(term:GhosttyTerminal,_:*mut c_void,out:*mut GhosttyColorScheme)->bool{
     let Some(out)=(unsafe{out.as_mut()})else{return false;};
@@ -335,7 +335,7 @@ fn note_title(term:GhosttyTerminal,shared:&Shared){
     let value=std::str::from_utf8(&clean[..n]).unwrap_or("");
     let mut title=mutex(&shared.title);
     if title.value==value{return;}
-    title.value.clear();title.value.push_str(value);title.changed=true;drop(title);shared.ready.signal();
+    title.value.clear();title.value.push_str(value);title.changed=true;drop(title);shared.signal_mailbox();
 }
 unsafe extern "C" fn title_changed(term:GhosttyTerminal,data:*mut c_void){
     if let Some(shared)=unsafe{data.cast::<Shared>().as_ref()}{note_title(term,shared);}
@@ -377,7 +377,7 @@ unsafe extern "C" fn clipboard_write(
                             item.bytes.extend_from_slice(text);
                             item.serial = crate::next_clipboard_serial();
                             drop(pending);
-                            shared.ready.signal();
+                            shared.signal_mailbox();
                             return GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
                         }
                     }
@@ -391,7 +391,7 @@ unsafe extern "C" fn clipboard_write(
         let mut pending=mutex(&shared.clipboard);
         let old = pending[i].replace(crate::PendingClipboard{serial:crate::next_clipboard_serial(),bytes});
         drop(pending);
-        shared.ready.signal();
+        shared.signal_mailbox();
         drop(old);
         GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
     })();

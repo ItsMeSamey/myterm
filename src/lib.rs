@@ -300,7 +300,7 @@ struct TitleMailbox{value:String,changed:bool}
 struct Shared {
     command: Wake,
     ready: Wake,
-    render_pending: AtomicBool,
+    dispatch_pending: AtomicU32,
     render_interest: AtomicBool,
     snapshot_waiting: AtomicBool,
     render_release: AtomicU64, // epoch in high bits; low bit is pending release
@@ -328,7 +328,7 @@ impl Shared {
         Ok(Self {
             command: Wake::new()?,
             ready: Wake::new()?,
-            render_pending: AtomicBool::new(false),
+            dispatch_pending: AtomicU32::new(0),
             render_interest: AtomicBool::new(true),
             snapshot_waiting: AtomicBool::new(false),
             render_release: AtomicU64::new(0),
@@ -347,22 +347,30 @@ impl Shared {
             retained_maintenance: AtomicBool::new(false),
         })
     }
-    // Ordinary visual updates are distinct from protocol mailboxes and
-    // child-exit readiness. Those always signal `ready` directly.
+    // The GUI drains all mailboxes together, including on hidden panes.
+    // Preserve separate render and mailbox edges with one rearm operation.
+    // Snapshot retries and child exits still signal directly.
+    const MAILBOX_PENDING: u32 = 1;
+    const RENDER_PENDING: u32 = 2;
+    fn signal_mailbox(&self) {
+        if self.dispatch_pending.fetch_or(Self::MAILBOX_PENDING, Ordering::AcqRel) & Self::MAILBOX_PENDING == 0 {
+            self.ready.signal();
+        }
+    }
     fn signal_render(&self) {
         if self.render_interest.load(Ordering::Acquire)
-            && !self.render_pending.swap(true, Ordering::AcqRel)
+            && self.dispatch_pending.fetch_or(Self::RENDER_PENDING, Ordering::AcqRel) & Self::RENDER_PENDING == 0
         {
             self.ready.signal();
         }
     }
     fn drain_ready(&self) -> u64 {
         let count = self.ready.drain();
-        // Rearm AFTER the read and before dispatch. A racing render either
+        // Rearm AFTER the read and before dispatch. A racing producer either
         // publishes to this dispatch through the swap or sees false and
         // supplies the next event. Clearing before reading could swallow
         // that next event while leaving the pending bit set indefinitely.
-        self.render_pending.swap(false, Ordering::AcqRel);
+        self.dispatch_pending.swap(0, Ordering::AcqRel);
         count
     }
     fn request_render_release(&self) -> u64 {
@@ -2295,6 +2303,30 @@ mod exited_history_tests {
             term.snapshot(cells.as_mut_ptr(), cells.len(), &mut meta)
         }, cells.len());
         (cells, meta)
+    }
+
+    #[test]
+    fn mailbox_bursts_share_one_wake_and_rearm_before_dispatch() {
+        let size = Size::new(80,24).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut term = ghostty::Backend::new(size,100,shared.clone()).unwrap();
+        for visible in [false, true] {
+            shared.set_render_interest(visible);
+            shared.drain_ready();
+            for _ in 0..512 {
+                term.write(b"\x1b]52;c;YQ==\x07\x1b]2;first\x07\x1b]52;c;YWJj\x07\x1b]2;last\x07");
+                shared.signal_render();
+            }
+            assert_eq!(shared.drain_ready(), 1 + u64::from(visible));
+            assert_eq!(mutex(&shared.title).value, "last");
+            assert_eq!(mutex(&shared.clipboard)[0].as_ref().unwrap().bytes, b"abc");
+            // A replacement after drain but before the GUI takes the value
+            // must supply the next edge, even for a hidden pane.
+            term.write(b"\x1b]52;c;YQ==\x07");
+            assert_eq!(shared.drain_ready(), 1);
+            assert_eq!(mutex(&shared.clipboard)[0].take().unwrap().bytes, b"a");
+            assert_eq!(shared.drain_ready(), 0);
+        }
     }
 
     #[test]

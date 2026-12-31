@@ -3,12 +3,12 @@ pkgname=itsmesamey.myterm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myterm')
 pkgver=0.1.0
-pkgrel=68
+pkgrel=70
 pkgdesc='Compact native terminal emulator with a Rust core and Qt frontend'
 arch=('x86_64')
 # Original project MIT; bundled Unicode data, Zlib and dual-licensed code.
 license=('MIT AND Unicode-3.0 AND Zlib AND (Apache-2.0 OR BSD-3-Clause)')
-depends=('qt6-base' 'glibc>=2.36' 'libgcc' 'libstdc++' 'ncurses' 'zstd' 'wayland' 'dbus' 'systemd-libs')
+depends=('qt6-base>=6.8.2' 'glibc>=2.39' 'libgcc' 'libstdc++' 'ncurses' 'zstd' 'wayland' 'dbus' 'systemd-libs')
 makedepends=('rust' 'gcc' 'make' 'pkgconf' 'curl' 'patch' 'tar' 'xz' 'python')
 options=('!debug' '!lto')
 # Read exact validated data lines; never source/evaluate ui.lock.
@@ -78,6 +78,7 @@ check() {
     "${CXX:-c++}" -std=c++17 -O2 -fPIC -no-pie -I"$frontend" tests/clipboard_lease.cpp $(pkg-config --cflags --libs Qt6Core) -o "$run/clipboard-lease"
     env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$run/home" XDG_RUNTIME_DIR="$run/runtime" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" XDG_DATA_HOME="$run/data" timeout 15s "$run/clipboard-lease"
     tests/run_native_key.sh "$srcdir/target/release/libmyterm_core.a" "$shared_ui"
+    tests/run_pty_pressure.sh "$srcdir/build"
     tests/run_stack_geometry.sh "$shared_ui"
     tests/run_codex_attachment_store.sh "$shared_ui"
     "${CXX:-c++}" -std=c++17 -O2 -I"$frontend" tests/frame_retirement.cpp -o "$run/frame-retirement"

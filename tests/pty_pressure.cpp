@@ -1,5 +1,7 @@
 // Offscreen-only driver linked with the release application's main.o.
 #include <QApplication>
+#include <QClipboard>
+#include <QFile>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFocusEvent>
@@ -40,10 +42,20 @@ class Pressure final : public QObject {
     Samples keys,focus,resizes,paints,ticks;
     qint64 lastPaint=0,lastTick=0;
     QWidget *pane=nullptr;
-    int sent=0,full=0;
+    bool resumedPaint=false;
+    int sent=0,full=0,stage=0;
+    static void overviewKey(QWidget *target,bool repeat=false) {
+        QKeyEvent down(QEvent::KeyPress,Qt::Key_Space,Qt::ControlModifier," ",repeat);
+        QApplication::sendEvent(target,&down);
+        QKeyEvent up(QEvent::KeyRelease,Qt::Key_Space,Qt::ControlModifier," ",repeat);
+        auto *focused=QApplication::focusWidget();
+        if(!focused)qFatal("Missing focus after Ctrl+Space");
+        QApplication::sendEvent(focused,&up);
+    }
     bool eventFilter(QObject *target,QEvent *event) override {
         if(target==pane && event->type()==QEvent::Paint) {
             if(static_cast<QPaintEvent *>(event)->region()==QRegion(pane->rect()))++full;
+            if(stage==2)resumedPaint=true;
             const auto now=clock.nsecsElapsed();
             if(lastPaint) paints.push_back(now-lastPaint);
             lastPaint=now;
@@ -65,11 +77,35 @@ class Pressure final : public QObject {
         lastTick=now;
         if(sent==128) {
             if(QFileInfo::exists("failed"))qFatal("Unexpected synthetic input");
-            if(!QFileInfo::exists("done"))return;
+            if(stage==0) {
+                if(QApplication::clipboard()->text()!="visible")return;
+                if(visits)qFatal("Empty alternate screen requested image layers");
+                overviewKey(pane);
+                auto *overview=QApplication::focusWidget();
+                if(!overview||overview==pane||pane->isVisible())qFatal("Overview did not open");
+                overviewKey(overview,true);
+                if(QApplication::focusWidget()!=overview)qFatal("Ctrl+Space repeat closed overview");
+                QFile entered("entered");
+                if(!entered.open(QIODevice::WriteOnly|QIODevice::NewOnly))qFatal("Checkpoint failed");
+                stage=1;
+                return;
+            }
+            if(stage==1) {
+                if(QApplication::clipboard()->text()!="hidden")return;
+                pane->window()->resize(853,519);
+                overviewKey(QApplication::focusWidget());
+                if(!pane->isVisible()||QApplication::focusWidget()!=pane)qFatal("Pane did not regain focus");
+                QKeyEvent key(QEvent::KeyPress,Qt::Key_Z,Qt::NoModifier,"z");
+                QKeyEvent release(QEvent::KeyRelease,Qt::Key_Z,Qt::NoModifier,"z");
+                QApplication::sendEvent(pane,&key);
+                QApplication::sendEvent(pane,&release);
+                stage=2;
+                return;
+            }
+            if(!QFileInfo::exists("done")||!resumedPaint)return;
             timer.stop();
             report("key",keys);report("focus_pair",focus);report("resize",resizes);
             report("paint_gap",paints);report("event_gap",ticks);
-            if(visits)qFatal("Empty alternate screen requested image layers");
             std::fprintf(stderr,"PTY_PRESSURE_PASS visits=%u full=%d\n",visits,full);
             QCoreApplication::exit(0);
             return;

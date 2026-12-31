@@ -39,6 +39,8 @@ while data.count(b'x')<128:
     assert time.monotonic()<end
     # Change one row on every batch. The rest is stable background.
     send(frame*3 + b'\x1b[H%08d' % n)
+    if n%16==0:
+        send(b'\x1b]52;c;YQ==\x07\x1b]52;c;YWJj\x07'*8)
     n+=1
     if select.select([0],[],[],0)[0]:
         data+=os.read(0,4096)
@@ -46,6 +48,18 @@ while data.count(b'x')<128:
 data=data.removeprefix(b'\x1b[I')
 if data!=(b"\x1b[O\x1b[Ixxxx")*32:
     open("failed","x").close()
+    raise SystemExit(1)
+# Offscreen clipboard is isolated. Read queries must not echo its value.
+send(b'\x1b[?1004l\x1b]52;c;dmlzaWJsZQ==\x07')
+while not os.path.exists('entered'):
+    assert time.monotonic()<end
+    time.sleep(.001)
+send(frame*32+b'\x1b]52;c;aGlkZGVu\x07\x1b]52;c;?\x07')
+reply=b''
+while b'z' not in reply:
+    reply+=os.read(0,4096)
+if reply!=b'z':
+    open('failed','x').close()
     raise SystemExit(1)
 send(b'\x1b[2J\x1b[HCOMPLETE')
 open('done','x').close()
