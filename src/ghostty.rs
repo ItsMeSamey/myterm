@@ -1142,6 +1142,7 @@ impl Backend {
                     // Geometry changes and full preview reset index ownership
                     // only once the row iterator is valid (not capacity queries).
                     if (force || !incremental) && let Some(store)=graphemes.as_deref_mut().and_then(Option::as_mut) {store.clear();}
+                    let mut plain = PlainCells::default();
                     let mut next = 0usize;
                     loop {
                         let y = if full {
@@ -1216,7 +1217,7 @@ impl Backend {
                             for (x, &cell) in row.iter().enumerate() {
                                 let (value,n) = if blocked || cell == 0 {
                                     (blank,0)
-                                } else if let Some(v) = simple_cell(cell, &colors) {
+                                } else if let Some(v) = plain.lookup(cell, &colors) {
                                     (v,0)
                                 } else {
                                     if !selected {
@@ -1715,6 +1716,29 @@ fn read_cell_extended(r:&Render,colors:&GhosttyRenderStateColors,long:Option<&mu
         return read_cell_full_extended(r, colors, 0,long);
     };
     if let Some(cell)=simple_cell(raw,colors){(cell,0)}else{read_cell_full_extended(r,colors,raw,long)}
+}
+// One snapshot owns one palette. Only plain codepoints are independent of
+// the selected row. Complex hits still read the actual style and graphemes.
+struct PlainCells([(GhosttyCell, u32, u32); 64]);
+impl Default for PlainCells {
+    fn default() -> Self { Self([(0, 0, 0); 64]) }
+}
+impl PlainCells {
+    #[inline]
+    fn lookup(&mut self, raw: GhosttyCell, colors: &GhosttyRenderStateColors) -> Option<MytermCell> {
+        debug_assert_ne!(raw, 0); // handled as a blank before lookup
+        // Hash the opaque value, never interpret private bitfields.
+        let slot = &mut self.0[(raw.wrapping_mul(0x9e3779b97f4a7c15) >> 58) as usize];
+        if slot.0 != raw {
+            let value = simple_cell(raw, colors);
+            *slot = value.map_or((raw, 0, 0), |v| (raw, v.ch, v.flags));
+            return value;
+        }
+        (slot.2 != 0).then(|| MytermCell {
+            ch: slot.1, flags: slot.2, fg: rgb32(colors.foreground),
+            bg: rgb32(colors.background), combining: [0; 2],
+        })
+    }
 }
 fn simple_cell(raw: GhosttyCell, colors: &GhosttyRenderStateColors) -> Option<MytermCell> {
     // The pinned build's zero cell is verified as a plain default blank by
@@ -3558,6 +3582,58 @@ mod converter_bench {
             assert!(spans.iter().all(|span| span.first >= span.last));
         }
     }
+    #[test]
+    #[ignore = "diagnostic release benchmark"]
+    fn scrollback_snapshot_cpu() {
+        fn cpu() -> u64 {
+            let mut t = libc::timespec {tv_sec: 0, tv_nsec: 0};
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+            t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+        }
+        for (name, prefix) in [("plain", ""), ("styled", "\x1b[32m"), ("mixed", "\x1b[31merror\x1b[0m 漢é ")] {
+            let size = Size::new(160, 50).unwrap();
+            let shared = Arc::new(Shared::new(size).unwrap());
+            let mut b = Backend::new(size, 10000, shared).unwrap();
+            let mut cells = vec![MytermCell::default(); 8000];
+            let mut meta = MytermSnapshot::default();
+            let mut mask = [0u64; 4];
+            let mut spans = [MytermDamageSpan::default(); 256];
+            let line = format!("{prefix}{}\r\n", "server logs /jobs/3251 completed 100% ".repeat(3));
+            let block = line.repeat(100);
+            for _ in 0..250 { b.write(block.as_bytes()); }
+            let start = cpu();
+            for i in 0..400 {
+                b.scroll(Some(17));
+                unsafe { b.snapshot_detail(cells.as_mut_ptr(), cells.len(), &mut meta,
+                    mask.as_mut_ptr(), spans.as_mut_ptr(), i==0); }
+            }
+            let elapsed = cpu()-start;
+            assert_eq!(meta.display_offset, 6800);
+            assert_eq!(cells, walk(&mut b, false));
+            eprintln!("{name} scroll_cpu_us={} history={}", elapsed/1000, meta.history_size);
+        }
+    }
+    #[test]
+    fn plain_cell_collisions_preserve_style_clusters_and_palette_changes() {
+        let size = Size::new(160, 50).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut b = Backend::new(size, 10000, shared).unwrap();
+        let mut cells = vec![MytermCell::default(); 8000];
+        // More distinct raw values than slots. Repeated base letters carry
+        // different combining marks, which live outside the raw cell.
+        let ascii: String = (' '..='~').collect();
+        for row in 0..100 {
+            let accent = if row % 2 == 0 { '́' } else { '̀' };
+            b.write(format!("{ascii} {ascii:.12} 漢 e{accent} é è \x1b[3{}mstyled\x1b[0m\r\n", row%8).as_bytes());
+        }
+        for sequence in ["", "\x1b]10;#11aa44\x07", "\x1b]11;#224466\x07", "\x1b[?5h"] {
+            b.write(sequence.as_bytes());
+            b.scroll(Some(5));
+            unsafe { b.snapshot(cells.as_mut_ptr(), cells.len(), ptr::null_mut()); }
+            assert_eq!(cells, walk(&mut b, false));
+        }
+    }
+
     #[test]
     fn fast_converter_matches_reference() {
         let size = Size::new(200, 50).unwrap();

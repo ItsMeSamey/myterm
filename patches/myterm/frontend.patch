@@ -8,7 +8,29 @@
  #include <QByteArray>
  #include <QClipboard>
  #include <QCommandLineParser>
-@@ -442,7 +443,7 @@
+@@ -276,9 +277,20 @@
+         else ++it;
+     }
+ }
++// GUI thread only. Keep the system font, point size and device metrics
++// live, but avoid building the installed family list once per pane.
++bool hasPreferredFont() {
++    static std::optional<bool> available;
++    static const auto watch=QObject::connect(qApp,&QGuiApplication::fontDatabaseChanged,qApp,[]{
++        available.reset();
++        fontCache().clear();
++    });
++    if(!available)available=QFontDatabase::families().contains(QStringLiteral("JetBrains Mono"));
++    return *available;
++}
+ std::shared_ptr<const FontSet> sharedFonts(int points, const QPaintDevice *device) {
+     QFont normal = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+-    if (QFontDatabase::families().contains(QStringLiteral("JetBrains Mono"))) normal.setFamily(QStringLiteral("JetBrains Mono"));
++    if (hasPreferredFont()) normal.setFamily(QStringLiteral("JetBrains Mono"));
+     normal.setStyleHint(QFont::Monospace);
+     normal.setFixedPitch(true);
+     normal.setKerning(false);
+@@ -442,7 +454,7 @@
          if(session_){myterm_set_render_interest(session_.get(),false);myterm_stop(session_.get());}
          snapshotDirty_=false;
          graphemes_.reset();livePreview_=false;
@@ -17,7 +39,7 @@
          run_.clear();glyph_.clear();
          attachmentStore_.close();
          if(contextMenu_)contextMenu_->close();
-@@ -542,7 +543,7 @@
+@@ -542,7 +554,7 @@
          if(suspended){
              finishMouseGesture();selectionScrollTimer_.stop();hideScrollThumb();
              // Keep logical selection and PTY state. Only release GUI data.
@@ -26,7 +48,7 @@
              run_.clear();glyph_.clear();
              pruneFontSets();imageRevision_=0;snapshotDirty_=true;
              if(session_)requestRenderRelease();
-@@ -1652,6 +1653,11 @@
+@@ -1652,6 +1664,11 @@
          if(!wait(u"IMG_READY")){fprintf(stderr,"static image fixture not ready: image=%u revision=%llu text=%s\n",meta_.has_images,(unsigned long long)imageRevision_,visibleText().toUtf8().constData());return false;}
          const auto revision=imageRevision_;
          QImage old(size(),QImage::Format_ARGB32_Premultiplied);old.fill(Qt::black);
@@ -38,7 +60,7 @@
          {QPainter p(&old);paintContents(p,QRegion(rect()));}
          const QPoint pixel(margin+cellWidth_+cellWidth_/2,margin+2*cellHeight_+cellHeight_/2);
          auto red=old.pixelColor(pixel);
-@@ -1681,6 +1687,34 @@
+@@ -1681,6 +1698,34 @@
          const auto green=replaced.pixelColor(pixel);
          const bool exact=full==replaced&&green.green()>200&&green.red()<30;
          fprintf(stderr,"Changed image bounds parity=%d dirty=%dx%d / %dx%d, bg=%zu/%zu fg=%zu/%zu\n",int(exact),dirty.boundingRect().width(),dirty.boundingRect().height(),width(),height(),replacedPartial.bgCells,replacedFull.bgCells,replacedPartial.fgCells,replacedFull.fgCells);
@@ -73,7 +95,7 @@
          sendInput("\n",false);
          return exact&&replacedPartial.bgCells<replacedFull.bgCells&&replacedPartial.fgCells<replacedFull.fgCells;
      }
-@@ -1842,11 +1876,17 @@
+@@ -1842,11 +1887,17 @@
  #endif
      bool pasteForCodex() {
          if (retired_ || !session_ || !myterm_foreground_codex(session_.get())) return false;
@@ -94,7 +116,7 @@
              if (data.isEmpty()) continue;
              using codex_attachments::Result;
              const auto result=attachmentStore_.append(data,format.section('/',1),
-@@ -1955,7 +1995,10 @@
+@@ -1955,7 +2006,10 @@
      void paste(QClipboard::Mode source = QClipboard::Clipboard) {
          if(retired_)return;
          syncPending();
@@ -105,7 +127,7 @@
          if(text.size()>maxPasteBytes){QApplication::beep();return;}
          const auto utf8=text.toUtf8();
          if(utf8.isEmpty())return;
-@@ -2271,11 +2314,12 @@
+@@ -2271,11 +2325,12 @@
      }
  
      void hideEvent(QHideEvent *event) override {
@@ -119,7 +141,7 @@
          run_.clear();glyph_.clear();
          graphemes_.reset();
          meta_ = {};exitFooterRetry_.clear();
-@@ -2304,6 +2348,7 @@
+@@ -2304,6 +2359,7 @@
      }
  
      void focusOutEvent(QFocusEvent *event) override {
@@ -127,7 +149,7 @@
          if(retired_){QWidget::focusOutEvent(event);return;}
          syncPending();
          if(scrollDragging_)hideScrollThumb();finishMouseGesture();
-@@ -2502,6 +2547,21 @@
+@@ -2502,6 +2558,21 @@
          baseline_ = fontSet_->baseline;
      }
  
@@ -149,7 +171,7 @@
      struct ImageContext {
          QPainter &painter;
          QRectF grid;
-@@ -2511,6 +2571,8 @@
+@@ -2511,6 +2582,8 @@
  #ifdef MYTERM_QA_FIXTURES
          PaintWork *work=nullptr;
  #endif
@@ -158,7 +180,7 @@
      };
      static void visitImage(void *opaque, const MytermImage *image) noexcept {
          if (!opaque || !image || !image->pixels || !image->width || !image->height
-@@ -2538,6 +2600,19 @@
+@@ -2538,6 +2611,19 @@
                            image->dest_w * ctx.logicalPerPixelX, image->dest_h * ctx.logicalPerPixelY);
          const QRectF gridVisible=dest.intersected(ctx.grid);
          if(gridVisible.isEmpty())return;
@@ -178,7 +200,7 @@
          // Keep the original image origin and scaling. A logical-pixel fringe
          // is conservative at fractional DPR and nearest-sample boundaries.
          QRectF visible=gridVisible;
-@@ -2593,6 +2668,18 @@
+@@ -2593,6 +2679,18 @@
  #endif
      ) {
          if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return true;
@@ -197,7 +219,7 @@
          const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
          painter.save();
          painter.setClipRect(grid, Qt::IntersectClip);
-@@ -2603,9 +2690,26 @@
+@@ -2603,9 +2701,26 @@
                               ,work
  #endif
          };
@@ -224,7 +246,7 @@
          if(!stable){
              // A PTY mutation between snapshot and a paint layer must never
              // leave partial pixels from an unexpected image generation.
-@@ -2613,8 +2717,11 @@
+@@ -2613,8 +2728,11 @@
              if(!imageRecoveryQueued_){
                  imageRecoveryQueued_=true;
                  QTimer::singleShot(0,this,[this]{
@@ -238,7 +260,7 @@
                  });
              }
          }
-@@ -2712,6 +2819,7 @@
+@@ -2712,6 +2830,7 @@
          cells_.resize(required);
          if(cells_.capacity()>8192 && cells_.capacity()>required*3)std::vector<MytermCell>(cells_).swap(cells_);
          const auto imageRevision=graphics.revision;
@@ -246,7 +268,7 @@
          meta_=current;imageRevision_=imageRevision;updatePointer(QApplication::keyboardModifiers());
          QRegion damage=selectionDamage;
          const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
-@@ -2753,6 +2861,13 @@
+@@ -2753,6 +2872,13 @@
              }
          }
          if(scrollThumbVisible_&&(current.history_size!=previous.history_size||moved||geometry)){damage+=scrollThumbStrip();if(!current.history_size)hideScrollThumb();}
@@ -260,7 +282,7 @@
          if(repaint)schedulePaint(damage);
      }
  
-@@ -2933,7 +3048,11 @@
+@@ -2933,7 +3059,11 @@
          if(plan.autoscroll){if(!selectionScrollTimer_.isActive())selectionScrollTimer_.start(30,this);}
          else selectionScrollTimer_.stop();
          if(plan.focus)setFocus(Qt::MouseFocusReason);
@@ -273,7 +295,7 @@
          if(plan.zoom)changeFont(plan.zoom);
          const auto beforeScroll=meta_.display_offset;
          if((plan.scroll||plan.refresh_required)&&session_)refresh();
-@@ -2960,6 +3079,9 @@
+@@ -2960,6 +3090,9 @@
      QPointer<QMenu> contextMenu_;
      std::function<void()> clipboardRetired_,clipboardInput_;
      bool clipboardRetirementReported_=false,renderExitReported_=false;
@@ -283,7 +305,7 @@
      bool retired_=false;
      QString error_;
      std::shared_ptr<const FontSet> fontSet_;
-@@ -4068,7 +4190,9 @@
+@@ -4068,7 +4201,9 @@
              if(original!=styles.end()&&alternative!=styles.end()){
                  if(QApplication::setStyle(*alternative)==nullptr)return false;
                  settleChrome();
@@ -294,7 +316,7 @@
                      &&overview_->selected()==selected&&activeView()==view;
                  if(QApplication::setStyle(*original)==nullptr)return false;
                  settleChrome();if(!switched)return false;
-@@ -5046,6 +5170,11 @@
+@@ -5046,6 +5181,11 @@
          if(views.size()!=2 || !finishTestShell(views[1]))return false;
          sendKey(views[1],Qt::Key_Escape);
          if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
@@ -306,7 +328,7 @@
          if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
          closeTab(tabs_->currentIndex());
          if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
-@@ -5190,10 +5319,18 @@
+@@ -5190,10 +5330,18 @@
          return QMainWindow::eventFilter(object,event);
      }
  private:
@@ -326,7 +348,7 @@
              action->setIconVisibleInMenu(true);
          };
          icon(newTabAction_,"tab-new",QStyle::SP_FileIcon);
-@@ -5335,8 +5472,8 @@
+@@ -5335,8 +5483,8 @@
              auto *view=livePane(id);if(!view)return;
              view->setFocus();
              TerminalContextMenu menu(this,terminalChromeTone);menu.setObjectName(QStringLiteral("terminalContextMenu"));menu.setSeparatorsCollapsible(true);
@@ -337,7 +359,7 @@
              copy->setIconVisibleInMenu(true);paste->setIconVisibleInMenu(true);
              menu.addSeparator();
              for(auto *action:{newTabAction_,hSplitAction_,vSplitAction_,zoomAction_,closeAction_})menu.addAction(action);
-@@ -5611,6 +5748,7 @@
+@@ -5611,6 +5759,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));

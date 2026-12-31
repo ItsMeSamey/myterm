@@ -153,6 +153,13 @@ scrollback and resize.
 color ramps, Unicode, styles and streamed Kitty PNG. This ordinary user CLI
 does not run the private protocol assertions.
 
+To measure scrollback conversion with the same Ghostty prefix, run
+`cargo test --release --offline --lib scrollback_snapshot_cpu -- --ignored --nocapture`.
+Each case writes 25,000 lines, times 400 viewport scrolls using thread CPU
+time and compares the final grid with the reference converter. Plain cell
+reuse lasts one snapshot and uses 1 KiB of stack space. Styled cells and
+grapheme clusters still read their row-specific data.
+
 Run `tests/run_pty_pressure.sh .tmp/build` against a completed release
 build to measure Qt event, paint, focus, resize and key timings. The
 offscreen driver uses a synthetic raw PTY and checks the exact focus
