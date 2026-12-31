@@ -186,11 +186,52 @@ struct Commands {
     closed: bool,
 }
 impl Commands {
+    fn write_input(&mut self, master: &mut impl Write, writable: bool) -> io::Result<()> {
+        // A resize queued alongside the idle wake must still run first.
+        if !writable && (self.resize.is_some() || self.pixels_changed) {
+            return Ok(());
+        }
+        let (a, b) = self.input.as_slices();
+        let bytes = if a.is_empty() { b } else { a };
+        if bytes.is_empty() { return Ok(()); }
+        match master.write(bytes) {
+            Ok(n) => { self.input.drain(..n); }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+        // Release large paste storage only after all reserved releases settle.
+        if self.input.is_empty() && self.key_release_reserved == 0 && self.input.capacity() > 4096 {
+            self.input = VecDeque::new();
+        }
+        Ok(())
+    }
+
     fn take_resize(&mut self, current: Size) -> Option<Size> {
         // Resolve pixel-only changes after any in-flight grid resize completes.
         let pixels = std::mem::take(&mut self.pixels_changed);
         self.resize.take().or(pixels.then_some(current))
     }
+}
+
+#[test]
+fn idle_input_wake_respects_resize_and_partial_writes() {
+    let size = Size::new(80, 24).unwrap();
+    let mut q = Commands { resize: Some(size), ..Commands::default() };
+    q.input.extend(b"abc");
+    let mut out = [0; 3];
+    q.write_input(&mut &mut out[..], false).unwrap();
+    assert!(q.take_resize(size) == Some(size));
+    q.pixels_changed = true;
+    q.write_input(&mut &mut out[..], false).unwrap();
+    assert!(q.take_resize(size) == Some(size));
+    assert_eq!(out, [0; 3]);
+    q.write_input(&mut &mut out[..1], false).unwrap();
+    assert_eq!(q.input.len(), 2);
+    q.write_input(&mut &mut out[1..], true).unwrap();
+    assert_eq!(&out, b"abc");
+    assert!(q.input.is_empty());
 }
 
 #[test]
@@ -828,34 +869,13 @@ fn worker(
                 break 'run;
             }
         }
-        if fds[0].revents & libc::POLLOUT != 0 {
-            let mut queue = mutex(&shared.commands);
-            let (a, b) = queue.input.as_slices();
-            let write = if !a.is_empty() {
-                master.write(a)
-            } else if !b.is_empty() {
-                master.write(b)
-            } else {
-                Ok(0)
-            };
-            match write {
-                Ok(n) => {
-                    queue.input.drain(..n);
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    ()
-                }
-                Err(_) => break 'run,
-            }
-            // Free exceptionally large paste storage once drained, don't keep
-            // per-pane high-water buffers indefinitely.
-            if queue.input.is_empty() && queue.key_release_reserved == 0 && queue.input.capacity() > 4096 {
-                queue.input = VecDeque::new();
+        // An idle poll did not subscribe to POLLOUT. On the first input
+        // edge try one O_NONBLOCK write before taking the model lock again.
+        // Backlogged input still waits for POLLOUT, even on command wakes.
+        let writable = fds[0].revents & libc::POLLOUT != 0;
+        if writable || (!has_input && fds[1].revents & libc::POLLIN != 0) {
+            if mutex(&shared.commands).write_input(&mut master, writable).is_err() {
+                break 'run;
             }
         }
         {
@@ -1778,10 +1798,10 @@ mod command_queue_tests {
         let mut pollfd=libc::pollfd{fd:writer.as_raw_fd(),events:libc::POLLOUT,revents:0};
         assert_eq!(unsafe{libc::poll(&mut pollfd,1,0)},0);
         {
-            let q=mutex(&shared.commands);
-            let (a,b)=q.input.as_slices();
-            let bytes=if a.is_empty(){b}else{a};
-            assert_eq!(writer.write(bytes).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+            let mut q=mutex(&shared.commands);
+            assert!(q.resize.take().is_some());
+            assert_eq!(writer.write(b"n").unwrap_err().kind(),io::ErrorKind::WouldBlock);
+            q.write_input(&mut writer,false).unwrap();
             assert_eq!(q.input.iter().copied().collect::<Vec<_>>(),b"n");
         }
         assert!(shared.enqueue(b"m",0));
@@ -1796,10 +1816,8 @@ mod command_queue_tests {
         assert_ne!(pollfd.revents&libc::POLLOUT,0);
         {
             let mut q=mutex(&shared.commands);
-            while !q.input.is_empty() {
-                let (a,b)=q.input.as_slices();let bytes=if a.is_empty(){b}else{a};
-                let n=writer.write(bytes).unwrap();assert!(n>0);q.input.drain(..n);
-            }
+            q.write_input(&mut writer,true).unwrap();
+            assert!(q.input.is_empty());
         }
         let mut delivered=[0u8;2];reader.read_exact(&mut delivered).unwrap();
         assert_eq!(&delivered,b"nm");
