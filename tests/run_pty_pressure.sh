@@ -34,7 +34,7 @@ def send(data):
 send(b'\x1b_Ga=T,t=d,f=32,s=1,v=1,i=42,c=1,r=1,q=2;/wAA/w==\x1b\\')
 send(b'\x1b[?1004h\x1b[?1049h')
 # Readiness follows an actual terminal response, after focus mode is live.
-send(b'\x1b[5n')
+send(b'\x1b[H\x1b[48;2;14;56;96m\x1b[38;2;255;255;255mREADY\x1b[0m\x1b[5n')
 buf=b''
 while b'\x1b[0n' not in buf:
     buf+=os.read(0,4096)
@@ -43,6 +43,9 @@ data=buf.split(b'\x1b[0n',1)[1]
 frame=b'\x1b[?2026h\x1b[H'+(b'\x1b[32m'+b'X'*70+b'\r\n')*24+b'\x1b[?2026l'
 end=time.monotonic()+14
 n=0
+# Hold the first useful frame until the native driver sees its pixels.
+while b'x' not in data:
+    data+=os.read(0,4096)
 while data.count(b'x')<128:
     assert time.monotonic()<end
     # Change one row on every batch. The rest is stable background.
@@ -64,9 +67,20 @@ while not os.path.exists('entered'):
     time.sleep(.001)
 send(frame*32+b'\x1b[?2004h\x1b]52;c;aGlkZGVu\x07\x1b]52;c;?\x07')
 expected=b'\x1b[200~'+b'p'*(48*1024)+b'\n\t\xc3\xa9 [201~\x1b[201~z'
+# Keep the reader stalled after the first input until a further burst
+# and the terminal status request have been processed behind the paste.
+while not os.path.exists('queued'):
+    assert time.monotonic()<end
+    time.sleep(.001)
+assert select.select([0],[],[],5)[0]
+send(frame*512+b'\x1b[5n')
+expected+=b'\x1b[0n'
 reply=bytearray()
-while len(reply)<len(expected) and not reply.endswith(b'z'):
+while len(reply)<len(expected):
     reply.extend(os.read(0,4096))
+if reply.startswith(b'STALE'):
+    open('stale','x').close()
+    raise SystemExit(1)
 if reply!=expected:
     open('failed','x').close()
     raise SystemExit(1)

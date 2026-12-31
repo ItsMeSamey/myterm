@@ -161,7 +161,12 @@ image stays on the primary screen. The test counts graphics calls at
 link time and fails if the inactive image causes paint-layer visits.
 The raw child stays silent until the focused widget receives a paint event
 and the child reads the exact early key. The probe times Qt startup to
-that paint event and early input to the child's confirmed status reply.
+that paint event, early input to the child's confirmed status reply and
+the first visible foreground and background pixels of its READY marker.
+A delayed clipboard provider opens and closes the overview before
+returning. The original paste must be canceled even after focus returns.
+The next paste must reach the PTY byte-for-byte, followed by a key and
+status reply while the reader stalls through 512 output frames.
 The same run checks bracketed paste after Ctrl+Space, Kitty pixels in
 scrollback, and recovery when the producer leaves a synchronized frame open.
 With a helper holding the model lock during a Kitty visit, the probe compares

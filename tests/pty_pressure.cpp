@@ -1,6 +1,7 @@
 // Offscreen-only driver linked with the release application's main.o.
 #include <QApplication>
 #include <QClipboard>
+#include <QMimeData>
 #include <QFile>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -84,7 +85,7 @@ void report(const char *name, Samples &values) {
 class Pressure final : public QObject {
     QTimer timer;
     QElapsedTimer clock,startup;
-    qint64 firstPaint=0,earlyInput=0;
+    qint64 firstPaint=0,earlyInput=0,dsr=0;
     Samples keys,focus,resizes,paints,ticks,feedback;
     qint64 keyStart=0;
     void sendProbeKey(){
@@ -96,7 +97,7 @@ class Pressure final : public QObject {
     }
     qint64 lastPaint=0,lastTick=0;
     QWidget *pane=nullptr;
-    bool resumedPaint=false,heldPaint=false;
+    bool resumedPaint=false,heldPaint=false,afterKeyPaint=false;
     static bool hasColor(const QImage &image,QColor color){
         for(int y=0;y<std::min(60,image.height());++y)
             for(int x=0;x<std::min(32,image.width());++x)
@@ -115,6 +116,8 @@ class Pressure final : public QObject {
     bool eventFilter(QObject *target,QEvent *event) override {
         if(!firstPaint&&event->type()==QEvent::Paint&&target==QApplication::focusWidget())
             firstPaint=startup.nsecsElapsed();
+        if(!pane&&earlyInput&&event->type()==QEvent::Paint&&target==QApplication::focusWidget())
+            afterKeyPaint=true;
         if(target==pane && event->type()==QEvent::Paint) {
             if(static_cast<QPaintEvent *>(event)->region()==QRegion(pane->rect()))++full;
             if(stage==2)resumedPaint=true;
@@ -140,9 +143,17 @@ class Pressure final : public QObject {
                 return;
             }
             if(!QFileInfo::exists("ready"))return;
+            if(!dsr)dsr=startup.nsecsElapsed();
+            if(!afterKeyPaint)return;
+            const auto frame=focused->grab(QRect(0,0,96,60)).toImage();
+            afterKeyPaint=false;
+            if(!hasColor(frame,QColor(14,56,96))||!hasColor(frame,Qt::white))return;
+            const auto useful=startup.nsecsElapsed();
+            std::fprintf(stderr,"startup_to_verified_text_us=%lld early_key_to_text_us=%lld\n",
+                         static_cast<long long>(useful/1000),static_cast<long long>((useful-earlyInput)/1000));
             std::fprintf(stderr,"startup_to_first_paint_us=%lld early_key_to_dsr_us=%lld\n",
                          static_cast<long long>(firstPaint/1000),
-                         static_cast<long long>((startup.nsecsElapsed()-earlyInput)/1000));
+                         static_cast<long long>((dsr-earlyInput)/1000));
             rusage usage{};
             if(getrusage(RUSAGE_SELF,&usage)==0)
                 std::fprintf(stderr,"startup_peak_rss_kib=%ld\n",usage.ru_maxrss);
@@ -158,10 +169,36 @@ class Pressure final : public QObject {
         if(lastTick)ticks.push_back(now-lastTick);
         lastTick=now;
         if(sent==128) {
+            if(QFileInfo::exists("stale"))qFatal("Stale paste reached the PTY after focus loss");
             if(QFileInfo::exists("failed"))qFatal("Unexpected synthetic input");
             if(stage==0) {
                 if(QApplication::clipboard()->text()!="visible")return;
                 if(visits)qFatal("Empty alternate screen requested image layers");
+                // Clipboard providers can dispatch focus changes before
+                // returning bytes. A focus round trip must cancel the old paste.
+                class DelayedText final : public QMimeData {
+                    QWidget *target;
+                    mutable bool switched=false;
+                public:
+                    explicit DelayedText(QWidget *w):target(w){setText("STALE");}
+                    QVariant retrieveData(const QString &format,QMetaType type)const override{
+                        if(!switched){
+                            switched=true;
+                            overviewKey(target);
+                            auto *overview=QApplication::focusWidget();
+                            if(!overview||overview==target||target->isVisible())qFatal("Paste focus did not move");
+                            overviewKey(overview);
+                            if(QApplication::focusWidget()!=target||!target->isVisible())qFatal("Focus did not return");
+                        }
+                        return QMimeData::retrieveData(format,type);
+                    }
+                };
+                QApplication::clipboard()->setMimeData(new DelayedText(pane));
+                const auto mods=Qt::ControlModifier|Qt::ShiftModifier;
+                QKeyEvent paste(QEvent::KeyPress,Qt::Key_V,mods,"V");
+                QKeyEvent release(QEvent::KeyRelease,Qt::Key_V,mods,"V");
+                QApplication::sendEvent(pane,&paste);
+                QApplication::sendEvent(pane,&release);
                 overviewKey(pane);
                 auto *overview=QApplication::focusWidget();
                 if(!overview||overview==pane||pane->isVisible())qFatal("Overview did not open");
@@ -189,6 +226,8 @@ class Pressure final : public QObject {
                 QKeyEvent release(QEvent::KeyRelease,Qt::Key_Z,Qt::NoModifier,"z");
                 QApplication::sendEvent(pane,&key);
                 QApplication::sendEvent(pane,&release);
+                QFile queued("queued");
+                if(!queued.open(QIODevice::WriteOnly|QIODevice::NewOnly))qFatal("Queue checkpoint failed");
                 stage=2;
                 return;
             }
