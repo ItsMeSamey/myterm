@@ -95,6 +95,14 @@ class Pressure final : public QObject {
                 pane->window()->resize(853,519);
                 overviewKey(QApplication::focusWidget());
                 if(!pane->isVisible()||QApplication::focusWidget()!=pane)qFatal("Pane did not regain focus");
+                // Exercise native clipboard conversion and a partial PTY write
+                // before the next ordinary key, with a fake closing delimiter.
+                QApplication::clipboard()->setText(QString(48*1024,'p')+QStringLiteral("\n\té\033[201~"));
+                const auto mods=Qt::ControlModifier|Qt::ShiftModifier;
+                QKeyEvent paste(QEvent::KeyPress,Qt::Key_V,mods,"V");
+                QKeyEvent pasteUp(QEvent::KeyRelease,Qt::Key_V,mods,"V");
+                QApplication::sendEvent(pane,&paste);
+                QApplication::sendEvent(pane,&pasteUp);
                 QKeyEvent key(QEvent::KeyPress,Qt::Key_Z,Qt::NoModifier,"z");
                 QKeyEvent release(QEvent::KeyRelease,Qt::Key_Z,Qt::NoModifier,"z");
                 QApplication::sendEvent(pane,&key);

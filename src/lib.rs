@@ -20,6 +20,7 @@ pub use ghostty::{MytermImage, MytermMemory};
 use std::ffi::c_void;
 use std::os::unix::process::ExitStatusExt;
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::VecDeque,
     ffi::{CStr, CString, c_char, c_int},
@@ -46,6 +47,7 @@ const MAX_HISTORY: u32 = 10000;
 // bounding raw page capacity. Idle compression addresses actual resident bytes.
 const HISTORY_CELLS: u32 = 2 * 1024 * 1024;
 const INPUT_LIMIT: usize = 64 * 1024;
+const IDLE_INPUT_CAPACITY: usize = 4096;
 const RESPONSE_LIMIT: usize = 8 * 1024;
 // A held Kitty release has no associated text. The pinned encoder has at
 // most two u21 decimal fields, the modifiers, event type and CSI delimiters.
@@ -202,7 +204,7 @@ impl Commands {
             Err(e) => return Err(e),
         }
         // Release large paste storage only after all reserved releases settle.
-        if self.input.is_empty() && self.key_release_reserved == 0 && self.input.capacity() > 4096 {
+        if self.input.is_empty() && self.key_release_reserved == 0 && self.input.capacity() > IDLE_INPUT_CAPACITY {
             self.input = VecDeque::new();
         }
         Ok(())
@@ -404,12 +406,15 @@ impl Shared {
         (p >> 16, p & 65535)
     }
     fn enqueue(&self, bytes: &[u8], extra: usize) -> bool {
-        self.enqueue_reserving(bytes, extra, 0)
+        self.enqueue_reserving(Cow::Borrowed(bytes), extra, 0)
+    }
+    fn enqueue_paste(&self, bytes: Vec<u8>) -> bool {
+        self.enqueue_reserving(Cow::Owned(bytes), 0, 0)
     }
     fn enqueue_reported_key(&self, bytes: &[u8]) -> bool {
-        self.enqueue_reserving(bytes, 0, KEY_RELEASE_BYTES)
+        self.enqueue_reserving(Cow::Borrowed(bytes), 0, KEY_RELEASE_BYTES)
     }
-    fn enqueue_reserving(&self, bytes: &[u8], extra: usize, reserve: usize) -> bool {
+    fn enqueue_reserving(&self, bytes: Cow<'_, [u8]>, extra: usize, reserve: usize) -> bool {
         if self.stop.load(Ordering::Acquire) || self.exited.load(Ordering::Acquire) {
             return false;
         }
@@ -427,19 +432,28 @@ impl Shared {
         // release time. Ordinary input and responses see only their own
         // byte budget and must leave this capacity available to its owners.
         let required = queue.input.len() + bytes.len() + reserved;
-        if queue.input.capacity() < required {
-            let target = required.max(queue.input.capacity().saturating_mul(2))
-                .max(1024).min(limit + reserved);
-            let additional = target - queue.input.len();
-            if queue.input.try_reserve_exact(additional).is_err() {
-                return false;
-            }
-        }
         // The sole PTY consumer subscribes to POLLOUT whenever this
         // FIFO is nonempty. Only a first byte needs a command edge to
         // interrupt a poll whose input-interest snapshot was empty.
         let needs_wake = queue.input.is_empty();
-        queue.input.extend(bytes.iter().copied());
+        // A prepared paste already owns contiguous storage. Transfer it
+        // only when the FIFO would otherwise grow and no key owns space.
+        match bytes {
+            Cow::Owned(paste) if needs_wake && reserved == 0
+                && required > queue.input.capacity() && required > IDLE_INPUT_CAPACITY
+                && paste.capacity() <= limit => queue.input = paste.into(),
+            _ => {
+                if queue.input.capacity() < required {
+                    let target = required.max(queue.input.capacity().saturating_mul(2))
+                        .max(1024).min(limit + reserved);
+                    let additional = target - queue.input.len();
+                    if queue.input.try_reserve_exact(additional).is_err() {
+                        return false;
+                    }
+                }
+                queue.input.extend(bytes.iter().copied());
+            }
+        }
         queue.key_release_reserved = reserved;
         // A wrapping counter invalidates an empty→admitted→drained ABA.
         // Equality could recur only after 2^64 admissions during one scan.
@@ -463,7 +477,7 @@ impl Shared {
         }
         queue.key_release_reserved = reserved;
         if bytes.is_empty() {
-            if reserved == 0 && queue.input.is_empty() && queue.input.capacity() > 4096 {
+            if reserved == 0 && queue.input.is_empty() && queue.input.capacity() > IDLE_INPUT_CAPACITY {
                 queue.input = VecDeque::new();
             }
             return true;
@@ -1765,6 +1779,46 @@ mod native_key;
 #[cfg(test)]
 mod command_queue_tests {
     use super::*;
+
+    #[test]
+    fn idle_paste_transfers_storage_but_preserves_queued_input_and_key_reservations() {
+        let shared = Shared::new(Size::new(8,4).unwrap()).unwrap();
+        let paste = vec![b'p'; INPUT_LIMIT];
+        let allocation = paste.as_ptr();
+        assert!(shared.enqueue_paste(paste));
+        {
+            let mut q = mutex(&shared.commands);
+            assert_eq!(q.input.as_slices().0.as_ptr(), allocation);
+            assert_eq!(q.input_epoch, 1);
+            q.write_input(&mut std::io::sink(), true).unwrap();
+            assert_eq!(q.input.capacity(), 0);
+        }
+        assert_eq!(shared.command.drain(), 1);
+        assert!(shared.enqueue_reported_key(b"k"));
+        assert!(!shared.enqueue_paste(vec![b'p'; INPUT_LIMIT]));
+        assert!(shared.enqueue_paste(vec![b'p'; INPUT_LIMIT - 1]));
+        assert!(shared.enqueue_held_key_release(b"r"));
+        let mut q = mutex(&shared.commands);
+        assert_eq!(q.input_epoch, 4);
+        assert_eq!(q.input.pop_front(), Some(b'k'));
+        assert_eq!(q.input.pop_back(), Some(b'r'));
+        assert_eq!(q.input.len(), INPUT_LIMIT - 1);
+        assert!(q.input.iter().all(|&b| b == b'p'));
+        q.write_input(&mut std::io::sink(), true).unwrap();
+        drop(q);
+        assert_eq!(shared.command.drain(), 1);
+
+        // The press may have reached the child before a paste arrives.
+        // An empty FIFO can still have an outstanding release reservation.
+        assert!(shared.enqueue_reported_key(b"k"));
+        mutex(&shared.commands).write_input(&mut std::io::sink(), true).unwrap();
+        assert!(shared.enqueue_paste(vec![b'x'; INPUT_LIMIT]));
+        assert!(shared.enqueue_held_key_release(b"r"));
+        let q = mutex(&shared.commands);
+        assert_eq!(q.input.len(), INPUT_LIMIT + 1);
+        assert_eq!(q.input.back(), Some(&b'r'));
+        assert_eq!(q.key_release_reserved, 0);
+    }
 
     #[test]
     fn input_queue_edge_only_counts_real_eventfd_and_preserves_fifo() {

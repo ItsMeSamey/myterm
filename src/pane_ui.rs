@@ -1031,7 +1031,7 @@ pub unsafe extern "C" fn myterm_pane_paste(
     let Some(bytes) = paste_bytes(unsafe { std::slice::from_raw_parts(text, len) }, t.bracketed_paste()) else {
         return 0;
     };
-    if !s.shared.enqueue(&bytes, 0) {
+    if !s.shared.enqueue_paste(bytes) {
         return 0;
     }
     if t.display_offset() != 0 {

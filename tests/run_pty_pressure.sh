@@ -54,11 +54,12 @@ send(b'\x1b[?1004l\x1b]52;c;dmlzaWJsZQ==\x07')
 while not os.path.exists('entered'):
     assert time.monotonic()<end
     time.sleep(.001)
-send(frame*32+b'\x1b]52;c;aGlkZGVu\x07\x1b]52;c;?\x07')
-reply=b''
-while b'z' not in reply:
-    reply+=os.read(0,4096)
-if reply!=b'z':
+send(frame*32+b'\x1b[?2004h\x1b]52;c;aGlkZGVu\x07\x1b]52;c;?\x07')
+expected=b'\x1b[200~'+b'p'*(48*1024)+b'\n\t\xc3\xa9 [201~\x1b[201~z'
+reply=bytearray()
+while len(reply)<len(expected) and not reply.endswith(b'z'):
+    reply.extend(os.read(0,4096))
+if reply!=expected:
     open('failed','x').close()
     raise SystemExit(1)
 send(b'\x1b[2J\x1b[HCOMPLETE')
