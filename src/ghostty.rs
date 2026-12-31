@@ -1142,7 +1142,7 @@ impl Backend {
                     // Geometry changes and full preview reset index ownership
                     // only once the row iterator is valid (not capacity queries).
                     if (force || !incremental) && let Some(store)=graphemes.as_deref_mut().and_then(Option::as_mut) {store.clear();}
-                    let mut plain = PlainCells::default();
+                    let mut keys = CellKeys::default();
                     let mut next = 0usize;
                     loop {
                         let y = if full {
@@ -1214,11 +1214,21 @@ impl Backend {
                             let row = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
                             let mut selected = false;
                             let mut blocked = false;
+                            // Style IDs are page-local. Never reuse resolved colors across rows.
+                            let mut resolved: Option<(GhosttyStyleId, MytermCell)> = None;
                             for (x, &cell) in row.iter().enumerate() {
-                                let (value,n) = if blocked || cell == 0 {
-                                    (blank,0)
-                                } else if let Some(v) = plain.lookup(cell, &colors) {
+                                if blocked || cell == 0 {
+                                    emit(x, blank, &[]);
+                                    continue;
+                                }
+                                let key = keys.lookup(cell);
+                                let (value,n) = if let Some(v) = key.plain(&colors) {
                                     (v,0)
+                                } else if key.flags == 128
+                                    && let Some((id, base)) = resolved
+                                    && id == key.style
+                                {
+                                    (MytermCell { ch: key.ch, ..base }, 0)
                                 } else {
                                     if !selected {
                                         selected = unsafe {
@@ -1238,7 +1248,12 @@ impl Backend {
                                             ghostty_render_state_row_cells_select(r.cells, x as u16)
                                         } == GHOSTTY_SUCCESS
                                     {
-                                        read_cell_full_extended(r, &colors, cell,extended.then_some(&mut long))
+                                        let decoded = read_cell_full_extended(r, &colors, cell, extended.then_some(&mut long));
+                                        // A concealed character must never seed a visible run.
+                                        if key.flags == 128 && key.ch != 0 && decoded.0.ch == key.ch {
+                                            resolved = Some((key.style, decoded.0));
+                                        }
+                                        decoded
                                     } else {
                                         (blank,0)
                                     }
@@ -1715,41 +1730,43 @@ fn read_cell_extended(r:&Render,colors:&GhosttyRenderStateColors,long:Option<&mu
     let Some(raw) = r.cell::<GhosttyCell>(GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW) else {
         return read_cell_full_extended(r, colors, 0,long);
     };
-    if let Some(cell)=simple_cell(raw,colors){(cell,0)}else{read_cell_full_extended(r,colors,raw,long)}
+    if let Some(cell)=cell_key(raw).plain(colors){(cell,0)}else{read_cell_full_extended(r,colors,raw,long)}
 }
-// One snapshot owns one palette. Only plain codepoints are independent of
-// the selected row. Complex hits still read the actual style and graphemes.
-struct PlainCells([(GhosttyCell, u32, u32); 64]);
-impl Default for PlainCells {
-    fn default() -> Self { Self([(0, 0, 0); 64]) }
+// Only the opaque cell's public properties are stable across rows.
+// A zero flags field requires the full converter (clusters, background-only cells).
+#[derive(Default, Clone, Copy)]
+struct CellKey {
+    ch: u32,
+    flags: u16,
+    style: GhosttyStyleId,
 }
-impl PlainCells {
-    #[inline]
-    fn lookup(&mut self, raw: GhosttyCell, colors: &GhosttyRenderStateColors) -> Option<MytermCell> {
-        debug_assert_ne!(raw, 0); // handled as a blank before lookup
-        // Hash the opaque value, never interpret private bitfields.
-        let slot = &mut self.0[(raw.wrapping_mul(0x9e3779b97f4a7c15) >> 58) as usize];
-        if slot.0 != raw {
-            let value = simple_cell(raw, colors);
-            *slot = value.map_or((raw, 0, 0), |v| (raw, v.ch, v.flags));
-            return value;
-        }
-        (slot.2 != 0).then(|| MytermCell {
-            ch: slot.1, flags: slot.2, fg: rgb32(colors.foreground),
+impl CellKey {
+    fn plain(self, colors: &GhosttyRenderStateColors) -> Option<MytermCell> {
+        (self.flags != 0 && self.style == 0).then(|| MytermCell {
+            ch: self.ch, flags: self.flags.into(), fg: rgb32(colors.foreground),
             bg: rgb32(colors.background), combining: [0; 2],
         })
     }
 }
-fn simple_cell(raw: GhosttyCell, colors: &GhosttyRenderStateColors) -> Option<MytermCell> {
-    // The pinned build's zero cell is verified as a plain default blank by
-    // public API in the converter tests. No raw bitfield decoding.
+struct CellKeys([(GhosttyCell, CellKey); 64]);
+impl Default for CellKeys {
+    fn default() -> Self { Self([(0, CellKey::default()); 64]) }
+}
+impl CellKeys {
+    #[inline]
+    fn lookup(&mut self, raw: GhosttyCell) -> CellKey {
+        debug_assert_ne!(raw, 0);
+        // Hash the opaque value, never interpret private bitfields.
+        let slot = &mut self.0[(raw.wrapping_mul(0x9e3779b97f4a7c15) >> 58) as usize];
+        if slot.0 != raw {
+            *slot = (raw, cell_key(raw));
+        }
+        slot.1
+    }
+}
+fn cell_key(raw: GhosttyCell) -> CellKey {
     if raw == 0 {
-        return Some(MytermCell {
-            fg: rgb32(colors.foreground),
-            bg: rgb32(colors.background),
-            flags: 128,
-            ..Default::default()
-        });
+        return CellKey { flags: 128, ..Default::default() };
     }
     let mut tag: GhosttyCellContentTag = 0;
     let mut style: GhosttyStyleId = 0;
@@ -1779,21 +1796,18 @@ fn simple_cell(raw: GhosttyCell, colors: &GhosttyRenderStateColors) -> Option<My
     } == GHOSTTY_SUCCESS
         && written == keys.len()
         && tag == GHOSTTY_CELL_CONTENT_CODEPOINT
-        && style == 0
     {
         let spacer = matches!(
             wide,
             GHOSTTY_CELL_WIDE_SPACER_TAIL | GHOSTTY_CELL_WIDE_SPACER_HEAD
         );
-        return Some(MytermCell {
+        return CellKey {
             ch: if spacer || code == 32 { 0 } else { code },
-            fg: rgb32(colors.foreground),
-            bg: rgb32(colors.background),
-            flags: 128 | (((wide == GHOSTTY_CELL_WIDE_WIDE) as u32) << 4) | ((spacer as u32) << 5),
-            combining: [0; 2],
-        });
+            style,
+            flags: 128 | (((wide == GHOSTTY_CELL_WIDE_WIDE) as u16) << 4) | ((spacer as u16) << 5),
+        };
     }
-    None
+    CellKey::default()
 }
 #[cfg(test)]
 fn read_cell_full(r: &Render, colors: &GhosttyRenderStateColors, raw: GhosttyCell) -> MytermCell {
@@ -3613,6 +3627,35 @@ mod converter_bench {
             eprintln!("{name} scroll_cpu_us={} history={}", elapsed/1000, meta.history_size);
         }
     }
+    #[test]
+    fn styled_runs_match_reference_across_history_and_palette_changes() {
+        let size = Size::new(160, 50).unwrap();
+        let shared = Arc::new(Shared::new(size).unwrap());
+        let mut b = Backend::new(size, 10000, shared).unwrap();
+        let mut cells = vec![MytermCell::default(); 8000];
+        let mut meta = MytermSnapshot::default();
+        let mut mask = [0u64; 4];
+        let mut spans = [MytermDamageSpan::default(); 256];
+        // Force page changes and reuse style IDs with different colors.
+        for row in 0..1200 {
+            let color = row % 256;
+            let style = ["1;31", "2;32", "3;4;7", "8;33", "9;34", "0"][row % 6];
+            let line = format!("\x1b[0;{style};48;2;{color};3;4m ABC 9xy abc\x1b[0;38;5;{color}mHi éè 漢 z! \x1b[0m\r\n");
+            b.write(line.as_bytes());
+        }
+        for i in 0..32 {
+            if i == 7 { b.write(b"\x1b]4;2;#122456\x07\x1b[?5h"); }
+            if i == 19 { b.write(b"\x1b[?5l"); }
+            b.scroll(Some(31));
+            unsafe { b.snapshot_detail(cells.as_mut_ptr(), cells.len(), &mut meta,
+                mask.as_mut_ptr(), spans.as_mut_ptr(), i == 0); }
+            let reference = walk(&mut b, false);
+            for (index, (actual, expected)) in cells.iter().zip(&reference).enumerate() {
+                assert_eq!(actual, expected, "scroll {i}, cell {index}");
+            }
+        }
+    }
+
     #[test]
     fn plain_cell_collisions_preserve_style_clusters_and_palette_changes() {
         let size = Size::new(160, 50).unwrap();

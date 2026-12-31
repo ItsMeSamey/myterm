@@ -156,9 +156,11 @@ does not run the private protocol assertions.
 To measure scrollback conversion with the same Ghostty prefix, run
 `cargo test --release --offline --lib scrollback_snapshot_cpu -- --ignored --nocapture`.
 Each case writes 25,000 lines, times 400 viewport scrolls using thread CPU
-time and compares the final grid with the reference converter. Plain cell
-reuse lasts one snapshot and uses 1 KiB of stack space. Styled cells and
-grapheme clusters still read their row-specific data.
+time and compares the final grid with the reference converter. Each snapshot
+uses a 1 KiB stack table for raw cell properties. Narrow codepoints can
+reuse a visible character's resolved style within the same row and style
+ID. Grapheme clusters, wide styled cells and background-only cells still
+use the full converter.
 
 Run `tests/run_pty_pressure.sh .tmp/build` against a completed release
 build to measure Qt event, paint, focus, resize and key timings. The
