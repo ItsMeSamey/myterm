@@ -123,7 +123,7 @@ for run in $runs; do
     case ${2:-single} in multi|large) touch "$2" ;; esac
     echo "PTY startup $run"
     timeout 20s env -i PATH=/usr/bin LC_ALL=C.UTF-8 HOME="$PWD/home" XDG_RUNTIME_DIR="$PWD/runtime" \
-        XDG_CACHE_HOME="$tmp/cache" DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-bus" QT_QPA_PLATFORM=offscreen \
+        XDG_CACHE_HOME="$tmp/cache" DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-bus" QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-1}" \
         SHELL="$tmp/producer" "$tmp/probe" --shell "$tmp/producer" --cwd "$PWD"
     test -f done
 done

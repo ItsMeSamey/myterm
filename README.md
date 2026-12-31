@@ -162,6 +162,8 @@ reuse a visible character's resolved style within the same row and style
 ID. Grapheme clusters, wide styled cells and background-only cells still
 use the full converter.
 
+Set `QT_SCALE_FACTOR=2` for either Qt fixture below to exercise HiDPI rendering.
+
 Run `tests/run_focus_damage.sh .tmp/build` with the production Qt objects
 to check focus and short selection drags. A private PTY receives a status
 reply before the driver compares each partial repaint with a full render.

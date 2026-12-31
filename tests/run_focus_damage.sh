@@ -27,5 +27,5 @@ time.sleep(10)
 EOF
 chmod 700 producer
 timeout 8 env -i PATH=/usr/bin LC_ALL=C.UTF-8 HOME="$PWD/home" XDG_RUNTIME_DIR="$PWD/runtime" \
- DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-bus" QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR=1 \
+ DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-bus" QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-1}" \
  SHELL="$tmp/producer" "$tmp/probe" --shell "$tmp/producer" --cwd "$PWD"

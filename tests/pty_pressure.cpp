@@ -72,13 +72,17 @@ void verifyTextPaint(QWidget *pane,const QImage &full) {
     });
     if(entered.wait_for(std::chrono::seconds(2))!=std::future_status::ready)
         qFatal("No image to hold for contention check");
+    // QWidget grabs use logical coordinates, QImage copies use device pixels.
+    const auto pixels=[&](const QRect &rect){
+        return QTransform::fromScale(full.devicePixelRatio(),full.devicePixelRatio()).mapRect(rect);
+    };
     const QRect text(100,100,96,40);
     visits=0;
     QElapsedTimer elapsed;
     elapsed.start();
     const auto partial=pane->grab(text).toImage();
     const auto ns=elapsed.nsecsElapsed();
-    if(visits||partial!=full.copy(text))qFatal("Unrelated text locked Kitty or rendered incorrectly");
+    if(visits||partial!=full.copy(pixels(text)))qFatal("Unrelated text locked Kitty or rendered incorrectly");
     const QRect image(0,0,40,60);
     elapsed.restart();
     const auto overlap=pane->grab(image).toImage();
@@ -87,7 +91,7 @@ void verifyTextPaint(QWidget *pane,const QImage &full) {
     owner.join();
     std::fprintf(stderr,"unrelated_text_us=%lld overlap_us=%lld visits=%u\n",
                  static_cast<long long>(ns/1000),static_cast<long long>(overlapNs/1000),visits);
-    if(visits||overlap!=full.copy(image))qFatal("Small overlay locked Kitty or rendered incorrectly");
+    if(visits||overlap!=full.copy(pixels(image)))qFatal("Small overlay locked Kitty or rendered incorrectly");
 }
 
 using Samples = std::vector<qint64>;
@@ -115,8 +119,8 @@ class Pressure final : public QObject {
     QWidget *pane=nullptr;
     bool resumedPaint=false,heldPaint=false,afterKeyPaint=false;
     static bool hasColor(const QImage &image,QColor color){
-        for(int y=0;y<std::min(60,image.height());++y)
-            for(int x=0;x<std::min(32,image.width());++x)
+        for(int y=0;y<std::min(qRound(60*image.devicePixelRatio()),image.height());++y)
+            for(int x=0;x<std::min(qRound(32*image.devicePixelRatio()),image.width());++x)
                 if(image.pixelColor(x,y)==color)return true;
         return false;
     }
