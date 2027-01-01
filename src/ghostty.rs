@@ -23,47 +23,23 @@ const IMAGE_BUDGET: u64 = 8 * 1024 * 1024;
 const GLOBAL_IMAGE_BUDGET: u64 = 64 * 1024 * 1024;
 static IMAGE_TOTAL: AtomicU64 = AtomicU64::new(0);
 const HOLD_TIMEOUT: Duration = Duration::from_millis(150);
-// The paint engine shapes contiguous ASCII cells together. Damage includes
-// both the old and new run affected by a changed cell, not just its column.
-#[derive(Default)]
-struct Run {
-    start: Option<u16>,
-    touched: bool,
-}
-impl Run {
-    fn step(&mut self, x: u16, ascii: bool, changed: bool, span: &mut MytermDamageSpan) {
-        if !ascii {
-            self.start = None;
-            self.touched = false;
-            return;
-        }
-        let start = *self.start.get_or_insert(x);
-        if changed {
-            self.touched = true;
-            span.first = span.first.min(start);
-        }
-        if self.touched {
-            span.last = span.last.max(x + 1);
-        }
-    }
-}
+// The paint engine shapes contiguous ASCII cells together. Outside the first
+// and last changed cells, old and new rows are identical. Only those two
+// boundaries can extend the damage span into an adjacent shaping run.
 fn ascii_cell(c: MytermCell) -> bool {
     (32..=126).contains(&c.ch) && c.combining[0] == 0 && c.flags & (48|OVERFLOW) == 0
 }
 struct RowDamage {
     span: MytermDamageSpan,
-    old: Run,
-    new: Run,
+    extend_left: bool,
+    extend_right: bool,
 }
 impl RowDamage {
     fn new(cols: u16) -> Self {
         Self {
-            span: MytermDamageSpan {
-                first: cols,
-                last: 0,
-            },
-            old: Run::default(),
-            new: Run::default(),
+            span: MytermDamageSpan { first: cols, last: 0 },
+            extend_left: false,
+            extend_right: false,
         }
     }
     #[cfg(test)]
@@ -73,19 +49,32 @@ impl RowDamage {
     fn cell_with_suffix(&mut self, x: u16, old: MytermCell, new: MytermCell, suffix_changed: bool) -> bool {
         let changed = old != new || suffix_changed;
         if changed {
-            self.span.first = self.span.first.min(x);
-            self.span.last = self.span.last.max(x + 1);
+            let ascii = ascii_cell(old) || ascii_cell(new);
+            if self.span.last == 0 {
+                self.span.first = x;
+                self.extend_left = ascii;
+            }
+            self.span.last = x + 1;
+            self.extend_right = ascii;
         }
-        self.old.step(x, ascii_cell(old), changed, &mut self.span);
-        self.new.step(x, ascii_cell(new), changed, &mut self.span);
         changed
     }
-    fn finish(self) -> MytermDamageSpan {
-        if self.span.first >= self.span.last {
-            MytermDamageSpan::default()
-        } else {
-            self.span
+    // Called only once all cells in this row have been compared and emitted.
+    fn finish(mut self, row: &[MytermCell]) -> MytermDamageSpan {
+        if self.span.last == 0 {
+            return MytermDamageSpan::default();
         }
+        if self.extend_left {
+            while self.span.first != 0 && ascii_cell(row[self.span.first as usize - 1]) {
+                self.span.first -= 1;
+            }
+        }
+        if self.extend_right {
+            while usize::from(self.span.last) < row.len() && ascii_cell(row[self.span.last as usize]) {
+                self.span.last += 1;
+            }
+        }
+        self.span
     }
 }
 
@@ -1281,7 +1270,12 @@ impl Backend {
                         }
                         if exact {
                             changed_spans[y] = if compare {
-                                change.finish()
+                                // Each cell was either unchanged in initialized storage
+                                // or written by emit in one of the two complete row loops.
+                                let row = unsafe {
+                                    std::slice::from_raw_parts(cells.add(y * cols as usize), cols as usize)
+                                };
+                                change.finish(row)
                             } else {
                                 MytermDamageSpan {
                                     first: 0,
@@ -3797,8 +3791,97 @@ mod keyboard_tests {
         let old=[0,b'a' as u32,b'b' as u32,b'c' as u32,0,b'd' as u32,b'e' as u32,0,0];
         let mut next=old;next[2]=0;next[4]=b'x' as u32;
         let mut span=RowDamage::new(old.len() as u16);for i in 0..old.len(){span.cell(i as u16,cell(old[i]),cell(next[i]));}
-        assert_eq!(span.finish(),MytermDamageSpan{first:1,last:7});
-        let mut unchanged=RowDamage::new(9);for i in 0..old.len(){unchanged.cell(i as u16,cell(old[i]),cell(old[i]));}assert_eq!(unchanged.finish(),MytermDamageSpan::default());
+        assert_eq!(span.finish(&next.map(cell)),MytermDamageSpan{first:1,last:7});
+        let mut unchanged=RowDamage::new(9);for i in 0..old.len(){unchanged.cell(i as u16,cell(old[i]),cell(old[i]));}assert_eq!(unchanged.finish(&old.map(cell)),MytermDamageSpan::default());
+    }
+    #[test]
+    fn row_damage_matches_reference_shaping_ranges() {
+        // Independent reference: extend each changed cell through both old
+        // and new shaping runs, as opposed to scanning only the boundaries.
+        fn reference(old: &[MytermCell], new: &[MytermCell], suffix: &[bool]) -> MytermDamageSpan {
+            let mut span = MytermDamageSpan { first: old.len() as u16, last: 0 };
+            for i in 0..old.len() {
+                if old[i] == new[i] && !suffix[i] { continue; }
+                span.first = span.first.min(i as u16);
+                span.last = span.last.max(i as u16 + 1);
+                for row in [old, new] {
+                    if !ascii_cell(row[i]) { continue; }
+                    let mut lo = i;
+                    let mut hi = i + 1;
+                    while lo != 0 && ascii_cell(row[lo - 1]) { lo -= 1; }
+                    while hi < row.len() && ascii_cell(row[hi]) { hi += 1; }
+                    span.first = span.first.min(lo as u16);
+                    span.last = span.last.max(hi as u16);
+                }
+            }
+            if span.last == 0 { MytermDamageSpan::default() } else { span }
+        }
+        fn check(old: &[MytermCell], new: &[MytermCell], suffix: &[bool]) {
+            let mut output = old.to_vec();
+            let mut damage = RowDamage::new(old.len() as u16);
+            for i in 0..old.len() {
+                let changed = damage.cell_with_suffix(i as u16, output[i], new[i], suffix[i]);
+                assert_eq!(changed, old[i] != new[i] || suffix[i]);
+                if changed { output[i] = new[i]; }
+            }
+            assert_eq!(output, new);
+            assert_eq!(damage.finish(&output), reference(old, new, suffix));
+        }
+        fn cell(x: usize) -> MytermCell {
+            let mut c = MytermCell::default();
+            match x % 10 {
+                0 => {},
+                1 => c.ch = 65,
+                2 => c.ch = 90,
+                3 => { c.ch = 65; c.flags = 48; },
+                4 => { c.ch = 65; c.flags = OVERFLOW; },
+                5 => { c.ch = 65; c.combining[0] = 769; },
+                6 => c.ch = 0x4e00,
+                7 => { c.ch = 65; c.fg = 255; },
+                8 => { c.ch = 65; c.combining[1] = 98; },
+                9 => { c.ch = 65; c.flags = 256; },
+                _ => unreachable!(),
+            }
+            c
+        }
+        for n in 0..=4 {
+            for mut k in 0..16usize.pow(n as u32) {
+                let mut old = Vec::with_capacity(n);
+                let mut new = Vec::with_capacity(n);
+                let mut suffix = vec![false; n];
+                for item in &mut suffix {
+                    let q = k % 16; k /= 16;
+                    old.push(cell(q / 4)); new.push(cell(q % 4));
+                    *item = q == 5;
+                }
+                check(&old, &new, &suffix);
+            }
+        }
+        fn random(seed: &mut u64) -> u64 {
+            *seed ^= *seed << 13; *seed ^= *seed >> 7; *seed ^= *seed << 17; *seed
+        }
+        let mut seed = 0x299a27b381ab4ac3;
+        for n in (0..20000).map(|i| i % 513) {
+            let mut old = Vec::with_capacity(n);
+            let mut new = Vec::with_capacity(n);
+            let mut suffix = Vec::with_capacity(n);
+            for _ in 0..n {
+                let v = cell(random(&mut seed) as usize);
+                old.push(v);
+                new.push(if random(&mut seed) % 11 == 0 { cell(random(&mut seed) as usize) } else { v });
+                suffix.push(random(&mut seed) % 31 == 0);
+            }
+            check(&old, &new, &suffix);
+        }
+        for n in [2, 80, 512] {
+            let old = vec![cell(1); n];
+            let mut new = old.clone();
+            let suffix = vec![false; n];
+            check(&old, &new, &suffix);
+            new[0] = cell(6); new[n - 1] = cell(5);
+            check(&old, &new, &suffix);
+            check(&new, &vec![cell(2); n], &suffix);
+        }
     }
     #[test]
     fn authoritative_background_and_sparse_snapshot_columns(){
