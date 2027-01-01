@@ -349,10 +349,55 @@ impl MytermUiModel {
         self.overview = Some(o);
         self.emit(REFRESH_OVERVIEW, o.selected, 0, 0, 0);
     }
+    // Adjacent navigation does not need a complete preview catalog.
+    // Walk the same depth-first pane order and stop when the neighbor is known.
+    fn adjacent_overview(&self, selected: u32, delta: i32) -> Option<(usize, u32)> {
+        let mut pending = Vec::new();
+        let mut first = None;
+        let mut second = None;
+        let mut previous = None;
+        let mut seen = false;
+        let mut index = 0;
+        for g in &self.groups {
+            pending.push(g.root);
+            while let Some(id) = pending.pop() {
+                match self.node(id).map(|n| &n.kind) {
+                    Some(NodeKind::Pane { .. }) => {
+                        let current = (index, id);
+                        if seen && delta == 1 {
+                            return Some(current);
+                        }
+                        if index == 0 { first = Some(current); }
+                        if index == 1 { second = Some(current); }
+                        if id == selected {
+                            seen = true;
+                            if delta == -1 && previous.is_some() {
+                                return previous;
+                            }
+                        }
+                        previous = Some(current);
+                        index += 1;
+                    }
+                    Some(NodeKind::Split { children, .. }) => pending.extend(children.iter().rev()),
+                    None => {}
+                }
+            }
+        }
+        if index < 2 { return None; }
+        if delta == -1 { previous } else if seen { first } else { second }
+    }
     fn cycle_overview(&mut self, delta: i32) {
         let Some(mut o) = self.overview else {
             return;
         };
+        if delta == 0 { return; }
+        if matches!(delta, -1 | 1) {
+            let Some((next, pane)) = self.adjacent_overview(o.selected, delta) else { return; };
+            o.selected = pane;
+            self.overview = Some(o);
+            self.emit(SELECT_OVERVIEW, next as u32, o.selected, 0, 0);
+            return;
+        }
         let (entries, n) = self.overview_entries();
         if n == 0 {
             return;
@@ -928,6 +973,58 @@ pub unsafe extern "C" fn myterm_ui_hit_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjacent_overview_preserves_catalog_order_and_signed_cycle_actions() {
+        fn compare(m: &mut MytermUiModel) {
+            let entries = m.overview_entries().0;
+            let origin = m.active();
+            for selected in entries.iter().map(|e| e.pane).chain([0, u32::MAX]) {
+                for delta in [i32::MIN, -100, -7, -2, -1, 0, 1, 2, 7, 100, i32::MAX] {
+                    m.overview = Some(Overview { origin, selected });
+                    m.actions.clear();
+                    let i = entries.iter().position(|e| e.pane == selected).unwrap_or(0);
+                    let expected = if entries.is_empty() { None } else {
+                        let next = (i as i64 + i64::from(delta)).rem_euclid(entries.len() as i64) as usize;
+                        (next != i).then(|| (next as u32, entries[next].pane))
+                    };
+                    m.cycle_overview(delta);
+                    match expected {
+                        Some((next, pane)) => {
+                            assert_eq!(m.overview.unwrap().selected, pane);
+                            assert_eq!(m.actions, [MytermUiAction { kind: SELECT_OVERVIEW, a: next, b: pane, c: 0, d: 0 }]);
+                        }
+                        None => {
+                            assert_eq!(m.overview.unwrap().selected, selected);
+                            assert!(m.actions.is_empty());
+                        }
+                    }
+                    assert_eq!(m.overview.unwrap().origin, origin);
+                    assert_eq!(m.active(), origin);
+                }
+            }
+            m.overview = None;
+        }
+        for groups in 0..=7 {
+            for panes in [1, 2, 3, 7, 16, 48] {
+                let mut m = MytermUiModel::new(12);
+                for _ in 0..groups { m.event(NEW_GROUP, 0, panes); }
+                compare(&mut m);
+                if groups > 0 {
+                    // A nonuniform nested tree (not only initial rectangular panes).
+                    for n in 0..16 {
+                        m.event(if n % 7 == 0 { CLOSE_PANE } else { SPLIT }, 0, if n % 2 == 0 { 1 } else { 2 });
+                    }
+                    compare(&mut m);
+                }
+            }
+        }
+        let mut m = MytermUiModel::new(12);
+        m.event(NEW_GROUP, 0, 2);
+        m.actions.clear();
+        m.cycle_overview(1);
+        assert!(m.actions.is_empty());
+        assert!(m.overview.is_none());
+    }
     #[test]
     fn cycle_pane_resolves_active_owner_once_for_large_group() {
         let mut m=MytermUiModel::new(12);
