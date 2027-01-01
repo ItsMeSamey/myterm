@@ -117,6 +117,23 @@ fn rgb(v: u32) -> GhosttyColorRgb {
 fn rgb32(v: GhosttyColorRgb) -> u32 {
     ((v.r as u32) << 16) | ((v.g as u32) << 8) | (v.b as u32)
 }
+// The repr(C) palette entry consists of three initialized u8 fields.
+const _: () = assert!(
+    size_of::<GhosttyColorRgb>() == 3 && std::mem::align_of::<GhosttyColorRgb>() == 1
+);
+fn same_palette(a: &[GhosttyColorRgb; 256], b: &[GhosttyColorRgb; 256]) -> bool {
+    fn bytes(p: &[GhosttyColorRgb; 256]) -> &[u8] {
+        // SAFETY: the asserted layout has no padding. Every byte belongs to
+        // an initialized u8 channel, and the slice borrows the array.
+        unsafe {
+            std::slice::from_raw_parts(
+                p.as_ptr().cast::<u8>(),
+                size_of::<[GhosttyColorRgb; 256]>(),
+            )
+        }
+    }
+    bytes(a) == bytes(b)
+}
 fn set<T>(t: GhosttyTerminal, key: GhosttyTerminalOption, v: &T) -> io::Result<()> {
     checked(unsafe { ghostty_terminal_set(t, key, (v as *const T).cast()) })
 }
@@ -1106,11 +1123,7 @@ impl Backend {
                     && r.snapshot_colors.as_ref().is_none_or(|old| {
                         rgb32(old.foreground) != rgb32(colors.foreground)
                             || rgb32(old.background) != rgb32(colors.background)
-                            || old
-                                .palette
-                                .iter()
-                                .zip(colors.palette.iter())
-                                .any(|(a, b)| rgb32(*a) != rgb32(*b))
+                            || !same_palette(&old.palette, &colors.palette)
                     });
                 let full = !incremental
                     || force
@@ -1961,6 +1974,30 @@ fn read_placement(i: GhosttyRenderStateImageIterator) -> Option<Placement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn palette_comparison_checks_every_rgb_channel() {
+        for seed in 0u32..32 {
+            let palette: [GhosttyColorRgb; 256] = std::array::from_fn(|i| {
+                let v = (i as u32).wrapping_mul(0x00a5_7b39)
+                    ^ seed.wrapping_mul(0x001b_a479);
+                rgb(v)
+            });
+            assert!(same_palette(&palette, &palette));
+            let mut changed = palette;
+            for i in 0..palette.len() {
+                for bit in 0..24 {
+                    changed[i] = rgb(rgb32(palette[i]) ^ (1 << bit));
+                    assert_eq!(
+                        same_palette(&palette, &changed),
+                        palette.iter().zip(&changed).all(|(a, b)| rgb32(*a) == rgb32(*b))
+                    );
+                    assert!(!same_palette(&palette, &changed));
+                    changed[i] = palette[i];
+                }
+            }
+            assert!(same_palette(&palette, &changed));
+        }
+    }
     #[test]
     fn retiring_pty_preserves_pixel_intent_on_both_sides_of_queue_close() {
         let size = Size::new(8, 4).unwrap();
