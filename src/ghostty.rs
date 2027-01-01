@@ -295,27 +295,14 @@ unsafe extern "C" fn xtversion(_:GhosttyTerminal,_:*mut c_void)->GhosttyString{
     const VERSION:&str=concat!("MyTerm ",env!("CARGO_PKG_VERSION"));
     GhosttyString{ptr:VERSION.as_ptr(),len:VERSION.len()}
 }
-// Most PTY traffic is ordinary text. Rust's specialized byte slice
-// search handles the absent-ESC case without a branch at every byte.
-// The control-containing path retains the original raw marker semantics.
+// Preserve split ESC sequences across reads. Skip both pair searches for plain text.
 fn output_markers(bytes: &[u8], previous_escape: bool) -> (bool, bool, bool) {
-    let mut command_finished = previous_escape && bytes.first() == Some(&b'\\');
+    use memchr::{memchr, memmem};
+    let mut command_finished = previous_escape && bytes.first() == Some(&b'\\') || memchr(0x9c, bytes).is_some();
     let mut reset_seen = previous_escape && bytes.first() == Some(&b'c');
-    if bytes.contains(&0x1b) {
-        for (i, &v) in bytes.iter().enumerate() {
-            if v == 0x9c {
-                command_finished = true;
-            } else if v == 0x1b {
-                match bytes.get(i + 1) {
-                    Some(b'\\') => command_finished = true,
-                    Some(b'c') => reset_seen = true,
-                    _ => {}
-                }
-            }
-            if command_finished && reset_seen { break; }
-        }
-    } else {
-        command_finished |= bytes.contains(&0x9c);
+    if memchr(0x1b, bytes).is_some() {
+        command_finished = command_finished || memmem::find(bytes, b"\x1b\\").is_some();
+        reset_seen = reset_seen || memmem::find(bytes, b"\x1bc").is_some();
     }
     (command_finished, reset_seen, bytes.last() == Some(&0x1b))
 }

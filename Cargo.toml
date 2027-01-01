@@ -12,6 +12,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 png = "=0.18.1"
 libc = "0.2"
+memchr = "2.8.4"
 
 [profile.release]
 opt-level = 3
