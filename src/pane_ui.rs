@@ -1005,6 +1005,9 @@ fn paste_bytes(text: &[u8], bracketed: bool) -> Option<Vec<u8>> {
         bytes.extend_from_slice(b"\x1b[200~");
         bytes.extend(text.iter().copied().map(paste_char));
         bytes.extend_from_slice(b"\x1b[201~");
+    } else if !text.contains(&b'\r') {
+        // Without CRLF pairs every input byte produces exactly one output byte.
+        bytes.extend(text.iter().map(|&b| if b == b'\n' { b'\r' } else { paste_char(b) }));
     } else {
         let mut i = 0;
         while i < text.len() {
@@ -1924,6 +1927,18 @@ mod tests {
         );
         assert_eq!(delta, 3);
     }
+    #[test]
+    fn plain_paste_matches_crlf_path_for_all_other_bytes() {
+        let text: Vec<_> = (0..=255).filter(|&b| b != b'\r').collect();
+        let plain = paste_bytes(&text, false).unwrap();
+        let mut mixed = text.clone();
+        mixed.extend_from_slice(b"\r\n");
+        let normalized = paste_bytes(&mixed, false).unwrap();
+        assert_eq!(plain, normalized[..text.len()]);
+        assert_eq!(plain[b'\n' as usize], b'\r');
+        assert_eq!(normalized[text.len()..], [b'\r']);
+    }
+
     #[test]
     fn backpressured_paste_keeps_storage_for_the_next_key_pair() {
         let shared = crate::Shared::new(crate::Size::new(80, 24).unwrap()).unwrap();
