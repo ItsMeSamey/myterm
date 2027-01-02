@@ -125,6 +125,7 @@ struct Overview {
 pub struct MytermUiModel {
     groups: Vec<Group>,
     nodes: std::collections::HashMap<u32,Node>,
+    pane_count: usize,
     current: u32,
     next_id: u32,
     font: u32,
@@ -137,6 +138,7 @@ impl MytermUiModel {
         Self {
             groups: Vec::new(),
             nodes: std::collections::HashMap::new(),
+            pane_count: 0,
             current: 0,
             next_id: 1,
             font: font.clamp(7, 30),
@@ -237,11 +239,11 @@ impl MytermUiModel {
         }
         0
     }
-    fn total(&self) -> usize {
-        self.nodes
-            .values()
-            .filter(|n| matches!(n.kind, NodeKind::Pane { .. }))
-            .count()
+    fn total(&self) -> usize { self.pane_count }
+    fn remove_node(&mut self, id: u32) {
+        if self.nodes.remove(&id).is_some_and(|n|matches!(n.kind,NodeKind::Pane{..})) {
+            self.pane_count=self.pane_count.checked_sub(1).expect("MyTerm UI pane count invariant");
+        }
     }
     fn add_split_node(&mut self, parent: u32, orientation: u32) -> u32 {
         let id = self.alloc();
@@ -268,6 +270,7 @@ impl MytermUiModel {
             parent,
             kind: NodeKind::Pane { font: self.font },
         });
+        self.pane_count=self.pane_count.checked_add(1).expect("MyTerm UI pane count invariant");
         self.children_mut(parent).insert(index, id);
         self.emit(ADD_PANE, id, parent, index as u32, inherit);
         id
@@ -515,7 +518,7 @@ impl MytermUiModel {
         let mut pending = vec![(id, false)];
         while let Some((id, remove)) = pending.pop() {
             if remove {
-                self.nodes.remove(&id);
+                self.remove_node(id);
                 self.emit(FORGET_NODE, id, 0, 0, 0);
             } else {
                 pending.push((id, true));
@@ -569,7 +572,7 @@ impl MytermUiModel {
         let mut parent = self.parent(pane);
         let at = self.index_of_child(parent, pane);
         self.children_mut(parent).remove(at);
-        self.nodes.remove(&pane);
+        self.remove_node(pane);
         self.emit(REMOVE_PANE, pane, 0, 0, 0);
         while parent != root && self.children(parent).len() <= 1 {
             let grand = self.parent(parent);
@@ -582,7 +585,7 @@ impl MytermUiModel {
                 self.children_mut(grand).remove(index);
                 self.emit(REMOVE_SPLIT, parent, 0, 0, 0);
             }
-            self.nodes.remove(&parent);
+            self.remove_node(parent);
             parent = grand;
         }
         if self.group(group).unwrap().focus == pane {
@@ -1109,6 +1112,10 @@ mod tests {
             assert_eq!(m.group_of(g.focus), g.id);
         }
         assert_eq!(seen.len(), m.nodes.len());
+        let direct=m.nodes.values().filter(|n|matches!(n.kind,NodeKind::Pane{..})).count();
+        let dfs:usize=m.groups.iter().map(|g|m.panes_in(g.id).1).sum();
+        assert_eq!(m.total(),direct);assert_eq!(m.total(),dfs);
+        assert_eq!(m.state().panes as usize,direct);
         assert_eq!(m.groups.is_empty(), m.current == 0);
         assert!(m.current == 0 || m.group(m.current).is_some());
         if m.zoom != 0 {
