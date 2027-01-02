@@ -309,6 +309,8 @@ struct Shared {
     frontend_rejected: AtomicBool,
     frontend_view_scrolled: AtomicBool,
     frontend_view_epoch: AtomicU64,
+    // Accepted application pointer clear is independent of viewport movement.
+    frontend_pointer_clear: AtomicBool,
     frontend_arm_cancel: AtomicU64,
     frontend_mode: AtomicU32,
     render_release: AtomicU64, // epoch in high bits; low bit is pending release
@@ -342,6 +344,7 @@ impl Shared {
             frontend_rejected: AtomicBool::new(false),
             frontend_view_scrolled: AtomicBool::new(false),
             frontend_view_epoch: AtomicU64::new(0),
+            frontend_pointer_clear: AtomicBool::new(false),
             frontend_arm_cancel: AtomicU64::new(0),
             frontend_mode: AtomicU32::new(0),
             render_release: AtomicU64::new(0),

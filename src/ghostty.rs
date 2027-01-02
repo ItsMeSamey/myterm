@@ -821,15 +821,33 @@ impl Backend {
     pub(super) fn selection_generation(&self)->u64{self.generation}
     pub(super) fn selection_geometry(&self)->(u32,u32){(self.size.cols,self.size.rows)}
     pub(super) fn selection_scroll_offset(&self)->u64{term_get::<GhosttyTerminalScrollbar>(self.term,GHOSTTY_TERMINAL_DATA_SCROLLBAR).map_or(0,|s|s.offset)}
-    pub(super) fn selection_exists(&mut self)->bool{self.selection.exists(self.term)}
-    pub(super) fn selection_apply(&mut self,op:SelectOp)->bool{self.selection.apply(self.term,op,self.size.cols,self.size.rows)}
-    pub(super) fn selection_apply_at(&mut self,op:SelectOp,top:Option<(u32,u16)>)->bool{self.selection.apply_at(self.term,op,self.size.cols,self.size.rows,top)}
+    // All model selection changes hold the terminal mutex. An accepted
+    // pointer clear owns the old range immediately, even before the worker
+    // consumes its wire batch. A later local operation first retires that
+    // pending owner and then establishes its new range.
+    pub(super) fn retire_pointer_clear(&mut self)->bool{
+        if !self.shared.frontend_pointer_clear.swap(false,Ordering::AcqRel){return false;}
+        self.selection.clear();true
+    }
+    pub(super) fn selection_exists(&mut self)->bool{
+        !self.shared.frontend_pointer_clear.load(Ordering::Acquire)&&self.selection.exists(self.term)
+    }
+    pub(super) fn selection_apply(&mut self,op:SelectOp)->bool{
+        self.retire_pointer_clear();self.selection.apply(self.term,op,self.size.cols,self.size.rows)
+    }
+    pub(super) fn selection_apply_at(&mut self,op:SelectOp,top:Option<(u32,u16)>)->bool{
+        self.retire_pointer_clear();self.selection.apply_at(self.term,op,self.size.cols,self.size.rows,top)
+    }
     pub(super) fn selection_note_presented(&mut self){self.selection.note_presented(self.term,self.size.cols,self.size.rows,self.generation);}
     pub(super) fn selection_presented_top(&mut self,generation:u64)->Option<(u32,u16)>{self.selection.presented_top(self.term,generation,self.size.cols,self.size.rows)}
     pub(super) fn selection_projection(&mut self)->Projection{
+        if self.shared.frontend_pointer_clear.load(Ordering::Acquire){return Projection::default();}
         self.selection.projection(self.term,self.size.cols,self.size.rows)
     }
-    pub(super) fn selection_copy(&mut self)->Result<Vec<u8>,u32>{let copied=self.selection.copy(self.term);self.observe_activity();copied}
+    pub(super) fn selection_copy(&mut self)->Result<Vec<u8>,u32>{
+        if self.shared.frontend_pointer_clear.load(Ordering::Acquire){return Err(0);}
+        let copied=self.selection.copy(self.term);self.observe_activity();copied
+    }
     pub fn release_render(&mut self) {
         self.render = None;
         self.visible = false;

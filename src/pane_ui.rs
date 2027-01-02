@@ -93,6 +93,7 @@ pub struct MytermPaneMousePlan {
     pub autoscroll: i32,
     pub refresh_required: u32,
 }
+const SELECTION_PROJECTION_CLEAR:u32=2;
 #[derive(Default)]
 struct KeyBits([u64; 3]);
 const _: () = assert!(KeyBits::LIMIT <= 192);
@@ -734,7 +735,11 @@ pub unsafe extern "C" fn myterm_pane_mouse(
                 return 2;
             }
             if encoded_scroll!=0{plan.scroll=0;}
-            if clear{op=SelectOp::None;}
+            if clear{
+                op=SelectOp::None;
+                plan.projection_valid=SELECTION_PROJECTION_CLEAR;
+                plan.selection=MytermSelection::default();
+            }
             plan.return_bottom=0;
             // Reports remain informational for projection/testing; Qt never dispatches them.
         }
@@ -1638,6 +1643,9 @@ fn admit_pointer(s:&MytermSession,p:&mut MytermPaneUi,
     let data=PointerBatch{storage,mode,scroll,charge:max_bytes,cursor:0,prepared:false,failures:0,view,bottom,clear};
     let wake=q.frontend.is_empty()||q.frontend.blocked_empty;
     assert!(q.frontend.submit(FrontendEvent::Pointer{data,add:na,release:nu},na,nu));
+    // Publish only after successful FIFO admission and before releasing the
+    // queue lock. The clear is an accepted selection owner, not a view epoch.
+    if clear{s.shared.frontend_pointer_clear.store(true,std::sync::atomic::Ordering::Release);}
     for (i,b) in BUTTONS.iter().enumerate(){
         if use_&b!=0{p.release_buffers[i]=None;}
         if add&b!=0{p.release_buffers[i]=new_buffers[i].take();}
@@ -1784,6 +1792,7 @@ pub(super) fn drain_frontend(shared:&crate::Shared,terminal:&std::sync::Mutex<cr
         if shared.stop.load(std::sync::atomic::Ordering::Acquire){
             drop(term);mutex(&shared.commands).frontend.finish(event,false);return;
         }
+        if term.retire_pointer_clear(){shared.signal_render();}
         let mut accepted=true;let mut done=true;let mut visual=false;let mut retry=None;let mut pointer_fault=false;
         let current_view=shared.frontend_view_epoch.load(std::sync::atomic::Ordering::Acquire);
         match &mut event{
@@ -2819,12 +2828,22 @@ mod tests {
         e.kind=MOUSE_PRESS;e.button=LEFT;e.buttons=LEFT;e.x=8.;e.y=16.;
         e.generation=m.generation;e.mode=m.mode;e.cols=m.cols;e.rows=m.rows;
         assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1);
-        assert_eq!((pane.local_buttons,pane.app_buttons,plan.reports,plan.projection_valid,plan.selection.active),(0,LEFT,1,0,0));
+        assert_eq!((pane.local_buttons,pane.app_buttons,plan.reports,plan.projection_valid,plan.selection.active),(0,LEFT,1,SELECTION_PROJECTION_CLEAR,0));
+        // No worker has run: a real snapshot and copy cannot resurrect the
+        // old range. Explicit scroll changes the view epoch but owns no selection.
+        assert!(shared.frontend_pointer_clear.load(std::sync::atomic::Ordering::Acquire));
+        let stale=snapshot(&session);
+        assert_eq!((stale.selection_state,stale.selection_visible,stale.selection_first,stale.selection_last),(0,0,0,0));
+        let mut copied=MytermOwnedBytes::default();
+        assert_eq!(unsafe{myterm_pane_copy(&mut session,&mut copied)},0);
+        unsafe{crate::myterm_scroll_bottom(&mut session);}
+        assert!(shared.frontend_pointer_clear.load(std::sync::atomic::Ordering::Acquire));
         let report=unsafe{reports[0].assume_init()};
         assert_eq!((report.action,report.button,report.pressed),(0,1,1));
         // Actual live-mode encoder and ordered worker, synthetic queue.
         let mut worker_owner=MytermPaneUi::default();
         drain_frontend(&shared,&session.terminal,&mut worker_owner);
+        assert!(!shared.frontend_pointer_clear.load(std::sync::atomic::Ordering::Acquire));
         assert!(!mutex(&session.terminal).selection_exists());
         let bytes:Vec<u8>=mutex(&shared.commands).input.drain(..).collect();
         assert_eq!(bytes,b"\x1b[<0;2;2M");
@@ -2836,6 +2855,26 @@ mod tests {
         drain_frontend(&shared,&session.terminal,&mut worker_owner);
         let bytes:Vec<u8>=mutex(&shared.commands).input.drain(..).collect();
         assert_eq!(bytes,b"\x1b[<0;2;2m");
+
+        // A later real local drag before the accepted wire batch drains
+        // retires the pending clear itself. Old batches remain wire-only.
+        let m=snapshot(&session);
+        e.kind=MOUSE_PRESS;e.button=LEFT;e.buttons=LEFT;e.mods=0;e.generation=m.generation;e.mode=m.mode;
+        assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1);
+        e.kind=MOUSE_RELEASE;e.buttons=0;
+        assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1);
+        assert!(shared.frontend_pointer_clear.load(std::sync::atomic::Ordering::Acquire));
+        e.kind=MOUSE_PRESS;e.button=LEFT;e.buttons=LEFT;e.mods=CTRL|SHIFT;e.x=8.;e.y=0.;
+        assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1);
+        e.kind=MOUSE_MOVE;e.button=0;e.x=40.;
+        assert_eq!(send(&mut pane,&mut session,&e,&mut plan,&mut reports),1);
+        assert_ne!(mutex(&session.terminal).selection_projection().visible,0);
+        assert!(!shared.frontend_pointer_clear.load(std::sync::atomic::Ordering::Acquire));
+        let new=mutex(&session.terminal).selection_projection();
+        drain_frontend(&shared,&session.terminal,&mut worker_owner);
+        assert_eq!(mutex(&session.terminal).selection_projection(),new);
+        let bytes:Vec<u8>=mutex(&shared.commands).input.drain(..).collect();
+        assert_eq!(bytes,b"\x1b[<0;2;2M\x1b[<0;2;2m");
     }
 
     #[test]

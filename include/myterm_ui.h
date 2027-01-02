@@ -49,6 +49,7 @@ typedef struct {uint32_t active,anchor,end;} MytermSelection;
 enum { MYTERM_WHEEL_PIXEL_SOURCE=1,MYTERM_WHEEL_GESTURE_BEGIN=2,MYTERM_WHEEL_GESTURE_END=4 };
 typedef struct {uint32_t kind,button,buttons,mods,mode,exited,display_offset,cols,rows,wheel_flags;double x,y;uint32_t cell_w,cell_h;int32_t angle_x,angle_y,pixel_x,pixel_y;uint32_t double_click_ms,drag_distance;uint64_t generation;uint32_t protocol_cell_w,protocol_cell_h;} MytermPaneMouseEvent;
 typedef struct {uint32_t action,button,pressed,mods;double x,y;} MytermPaneMouseReport;
+enum { MYTERM_SELECTION_PROJECTION_CLEAR=2 };
 typedef struct {uint32_t handled,focus,paste,return_bottom;int32_t scroll,zoom;uint32_t reports,projection_valid;MytermSelection selection;int32_t autoscroll;uint32_t refresh_required;} MytermPaneMousePlan;
 typedef struct {uint8_t *ptr;size_t len,cap;} MytermOwnedBytes;
 MytermPaneUi *myterm_pane_ui_new(void);

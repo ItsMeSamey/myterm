@@ -885,7 +885,7 @@
          return QRegion(QRect(0,margin+first*cellHeight_,width(),(last-first+1)*cellHeight_));
      }
  #ifdef MYTERM_QA_FIXTURES
-@@ -2907,46 +3309,126 @@
+@@ -2907,46 +3309,127 @@
      static uint32_t modBits(Qt::KeyboardModifiers m){return (m.testFlag(Qt::ShiftModifier)?1:0)|(m.testFlag(Qt::ControlModifier)?2:0)|(m.testFlag(Qt::AltModifier)?4:0)|(m.testFlag(Qt::MetaModifier)?8:0);}
      MytermPaneMouseEvent mouseEventBase(uint32_t kind,QPointF pos,Qt::KeyboardModifiers mods)const{
          MytermPaneMouseEvent m{};m.kind=kind;m.mods=modBits(mods);m.mode=meta_.mode;m.exited=meta_.exited;m.display_offset=meta_.display_offset;
@@ -1005,6 +1005,7 @@
 -        if(rc<0){if(m.kind==4||m.kind==7)finishMouseGesture();return true;}
 -        if(!rc)return false;
          if(plan.projection_valid){const auto damage=selectionChange(plan.selection);selection_=plan.selection;schedulePaint(damage);}
++        if(plan.projection_valid==MYTERM_SELECTION_PROJECTION_CLEAR){meta_.selection_state=meta_.selection_visible=meta_.selection_first=meta_.selection_last=0;}
          if(plan.autoscroll){if(!selectionScrollTimer_.isActive())selectionScrollTimer_.start(30,this);}
          else selectionScrollTimer_.stop();
          if(plan.focus)setFocus(Qt::MouseFocusReason);
@@ -1032,7 +1033,7 @@
      }
  
      std::function<void(const QRegion &)> damageCallback_;
-@@ -2960,6 +3442,9 @@
+@@ -2960,6 +3443,9 @@
      QPointer<QMenu> contextMenu_;
      std::function<void()> clipboardRetired_,clipboardInput_;
      bool clipboardRetirementReported_=false,renderExitReported_=false;
@@ -1042,7 +1043,7 @@
      bool retired_=false;
      QString error_;
      std::shared_ptr<const FontSet> fontSet_;
-@@ -2984,7 +3469,12 @@
+@@ -2984,7 +3470,12 @@
      int cellWidth_ = 8, cellHeight_ = 16, baseline_ = 12;
      int requestedCols_ = 80, requestedRows_ = 24;
      int sentCellWidth_ = 0, sentCellHeight_ = 0;
@@ -1056,7 +1057,7 @@
      uint64_t imageRevision_=0,releaseToken_=0,releaseRetryToken_=0;
      ExitFooterRetry exitFooterRetry_;
  };
-@@ -4068,7 +4558,9 @@
+@@ -4068,7 +4559,9 @@
              if(original!=styles.end()&&alternative!=styles.end()){
                  if(QApplication::setStyle(*alternative)==nullptr)return false;
                  settleChrome();
@@ -1067,7 +1068,7 @@
                      &&overview_->selected()==selected&&activeView()==view;
                  if(QApplication::setStyle(*original)==nullptr)return false;
                  settleChrome();if(!switched)return false;
-@@ -5046,6 +5538,11 @@
+@@ -5046,6 +5539,11 @@
          if(views.size()!=2 || !finishTestShell(views[1]))return false;
          sendKey(views[1],Qt::Key_Escape);
          if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
@@ -1079,7 +1080,7 @@
          if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
          closeTab(tabs_->currentIndex());
          if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
-@@ -5190,10 +5687,18 @@
+@@ -5190,10 +5688,18 @@
          return QMainWindow::eventFilter(object,event);
      }
  private:
@@ -1099,7 +1100,7 @@
              action->setIconVisibleInMenu(true);
          };
          icon(newTabAction_,"tab-new",QStyle::SP_FileIcon);
-@@ -5335,8 +5840,8 @@
+@@ -5335,8 +5841,8 @@
              auto *view=livePane(id);if(!view)return;
              view->setFocus();
              TerminalContextMenu menu(this,terminalChromeTone);menu.setObjectName(QStringLiteral("terminalContextMenu"));menu.setSeparatorsCollapsible(true);
@@ -1110,7 +1111,7 @@
              copy->setIconVisibleInMenu(true);paste->setIconVisibleInMenu(true);
              menu.addSeparator();
              for(auto *action:{newTabAction_,hSplitAction_,vSplitAction_,zoomAction_,closeAction_})menu.addAction(action);
-@@ -5611,6 +6116,7 @@
+@@ -5611,6 +6117,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));
@@ -1118,7 +1119,7 @@
  #ifdef MYTERM_BUILD_VERSION
      QCoreApplication::setApplicationVersion(QStringLiteral(MYTERM_BUILD_VERSION));
  #else
-@@ -5744,7 +6250,9 @@
+@@ -5744,7 +6251,9 @@
          auto *view=window.activeView();if(!view||!view->ready())return 1;
          if(qEnvironmentVariable("MYTERM_TEST_TEXT_SCRATCH_ONLY")=="1")return view->verifyTextScratchReuse()?0:1;
          if(qEnvironmentVariable("MYTERM_TEST_CURSOR_COLOR_ONLY")=="1")return view->verifyCursorColor()?0:1;
