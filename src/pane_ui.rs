@@ -535,6 +535,20 @@ pub unsafe extern "C" fn myterm_pane_selection_clear(
         terminal.selection_apply(SelectOp::Clear);
     }
 }
+/// Hide/overview is visual retirement, never a reason to wait for the worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_pane_selection_clear_deferred(
+    p:*mut MytermPaneUi,session:*mut MytermSession,
+){
+    use std::sync::atomic::Ordering;
+    if let Some(p)=unsafe{p.as_mut()}{p.dragging=false;p.pending_select=None;p.pending_arm_epoch=None;}
+    if let Some(s)=unsafe{session.as_ref()}{
+        s.shared.frontend_view_epoch.fetch_add(1,Ordering::AcqRel);
+        s.shared.frontend_pointer_clear.store(true,Ordering::Release);
+        if let Ok(mut terminal)=s.terminal.try_lock(){terminal.retire_pointer_clear();}
+        else{s.shared.command.signal();}
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_reset_click(p: *mut MytermPaneUi) {
     if let Some(p) = unsafe { p.as_mut() } {
@@ -1782,6 +1796,12 @@ pub(super) fn drain_frontend(shared:&crate::Shared,terminal:&std::sync::Mutex<cr
         let _wake=crate::SnapshotUnlockWake(shared);let mut t=mutex(terminal);
         if cancel==shared.frontend_view_epoch.load(std::sync::atomic::Ordering::Acquire){t.selection_apply(SelectOp::CancelArm);}
     }
+    // A visually retired selection has no wire batch; still retire its
+    // exact published owner before an empty FIFO returns.
+    if shared.frontend_pointer_clear.load(std::sync::atomic::Ordering::Acquire){
+        let _wake=crate::SnapshotUnlockWake(shared);let mut term=mutex(terminal);
+        if term.retire_pointer_clear(){shared.signal_render();}
+    }
     for _ in 0..64 {
         let (mut event,attempt_epoch)={
             let mut q=mutex(&shared.commands);
@@ -2779,6 +2799,25 @@ mod tests {
         assert_eq!((plan.autoscroll,p.dragging,p.local_buttons,op),(0,false,RIGHT,SelectOp::None));
         e.kind=MOUSE_RELEASE;e.button=RIGHT;e.buttons=0;
         p.mouse(&e,true,&mut reports);assert_eq!(p.local_buttons,0);
+    }
+
+    #[test]
+    fn hide_selection_clear_is_immediate_under_model_lock_and_retires_without_wire() {
+        use std::sync::{Arc,Mutex,atomic::Ordering};
+        let size=crate::Size::new(8,4).unwrap();let shared=Arc::new(crate::Shared::new(size).unwrap());
+        let mut session=MytermSession{terminal:Arc::new(Mutex::new(crate::ghostty::Backend::new(size,100,shared.clone()).unwrap())),
+            shared:shared.clone(),worker:None,shell_pid:123,clipboard_pty_verified:false,close_identity:None};
+        let mut pane=MytermPaneUi::default();let mut worker=MytermPaneUi::default();
+        let terminal=session.terminal.clone();let mut held=mutex(&terminal);
+        held.write(b"abcdef");assert!(held.selection_apply(SelectOp::Start(0,0)));assert!(held.selection_apply(SelectOp::Extend(1,false)));
+        assert!(held.selection_exists());
+        let epoch=shared.frontend_view_epoch.load(Ordering::Acquire);
+        unsafe{myterm_pane_selection_clear_deferred(&mut pane,&mut session)};
+        assert_ne!(shared.frontend_view_epoch.load(Ordering::Acquire),epoch);
+        assert!(!held.selection_exists());assert!(shared.frontend_pointer_clear.load(Ordering::Acquire));
+        drop(held);drain_frontend(&shared,&terminal,&mut worker);
+        assert!(!shared.frontend_pointer_clear.load(Ordering::Acquire));assert!(!mutex(&terminal).selection_exists());
+        assert!(mutex(&shared.commands).input.is_empty());
     }
 
     #[test]

@@ -1070,7 +1070,10 @@ impl Backend {
             if self.update_render().is_ok() {
                 // Text and graphics share a render snapshot, but graphics
                 // placement mutations need not mark text rows dirty.
-                let prepared=if exact&&!image.is_null()&&m.has_images!=0 {
+                // An explicit revision output also admits a full preview
+                // borrow. Only incremental snapshots clean render dirty
+                // state below; preparing a revision must not imply it.
+                let prepared=if !image.is_null()&&m.has_images!=0 {
                     self.prepare_images()
                 }else{None};
                 let revision=prepared.unwrap_or(0);

@@ -55,6 +55,7 @@ typedef struct {uint8_t *ptr;size_t len,cap;} MytermOwnedBytes;
 MytermPaneUi *myterm_pane_ui_new(void);
 void myterm_pane_ui_free(MytermPaneUi *);
 void myterm_pane_selection_clear(MytermPaneUi *,MytermSession *);
+void myterm_pane_selection_clear_deferred(MytermPaneUi *,MytermSession *);
 void myterm_pane_reset_click(MytermPaneUi *);
 int myterm_pane_mouse(MytermPaneUi *,MytermSession *,const MytermPaneMouseEvent *,MytermPaneMousePlan *,MytermPaneMouseReport *,size_t);
 uint32_t myterm_pane_pointer_route(const MytermPaneUi *,const MytermSession *,uint32_t kind,uint32_t mods);

@@ -1531,6 +1531,22 @@ pub unsafe extern "C" fn myterm_snapshot_graphemes(
     unsafe{grapheme_view::with_store(store,|store| b.snapshot_detail_graphemes(
         cells,capacity,meta,std::ptr::null_mut(),std::ptr::null_mut(),true,0,std::ptr::null_mut(),store))}
 }
+/// Overview full snapshot. BUSY leaves buffers and render-cache ownership untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_try_preview_snapshot(
+    session:*mut MytermSession,cells:*mut MytermCell,capacity:usize,meta:*mut MytermSnapshot,
+    store:*mut *mut MytermGraphemes,revision:*mut u64,
+)->usize{
+    let Some(s)=(unsafe{session.as_ref()})else{return 0;};
+    s.shared.snapshot_waiting.store(true,Ordering::SeqCst);
+    let mut b=match s.terminal.try_lock(){
+        Ok(b)=>b,Err(TryLockError::WouldBlock)=>return usize::MAX,
+        Err(TryLockError::Poisoned(e))=>e.into_inner(),
+    };
+    s.shared.snapshot_waiting.store(false,Ordering::SeqCst);
+    unsafe{grapheme_view::with_store(store,|store| b.snapshot_detail_graphemes(
+        cells,capacity,meta,std::ptr::null_mut(),std::ptr::null_mut(),true,0,revision,store))}
+}
 /// Incremental visible snapshot; store and cell buffer belong to one viewport.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_snapshot_update_graphemes(
@@ -1715,6 +1731,22 @@ pub unsafe extern "C" fn myterm_visit_images_at(
 )->c_int{
     let (Some(s),Some(cb))=(unsafe{session.as_ref()},callback) else{return 0;};
     mutex(&s.terminal).visit_images_at(layer,revision,cb,userdata) as c_int
+}
+/// Preview layer: -1 busy (normal unlock wake), 0 stale, 1 complete.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_try_preview_images_at(
+    session:*mut MytermSession,layer:u32,revision:u64,
+    callback:Option<unsafe extern "C" fn(*mut c_void,*const MytermImage)>,userdata:*mut c_void,
+)->c_int{
+    let (Some(s),Some(cb))=(unsafe{session.as_ref()},callback)else{return 0;};
+    if revision==0{return 0;}
+    s.shared.snapshot_waiting.store(true,Ordering::SeqCst);
+    let mut b=match s.terminal.try_lock(){
+        Ok(b)=>b,Err(TryLockError::WouldBlock)=>return -1,
+        Err(TryLockError::Poisoned(e))=>e.into_inner(),
+    };
+    s.shared.snapshot_waiting.store(false,Ordering::SeqCst);
+    b.visit_images_at(layer,revision,cb,userdata) as c_int
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_memory(
@@ -2129,6 +2161,68 @@ assert tail==b"\xa5"
         shared.drain_ready();publish_exit(&shared,None);assert!(ready());
         assert_eq!(generation(),resized);
         assert!(unsafe{myterm_worker_exited(ptr)});
+    }
+
+    #[test]
+    fn overview_snapshot_and_image_busy_coalesce_without_touching_outputs() {
+        let size=Size::new(8,4).unwrap();
+        let shared=Arc::new(Shared::new(size).unwrap());
+        let session=MytermSession{
+            terminal:Arc::new(Mutex::new(ghostty::Backend::new(size,100,shared.clone()).unwrap())),
+            shared:shared.clone(),worker:None,shell_pid:123,clipboard_pty_verified:false,close_identity:None,
+        };
+        let ptr=(&session as *const MytermSession).cast_mut();
+        let mut cells=vec![MytermCell::default();32];
+        let mut meta=MytermSnapshot::default();let mut store=std::ptr::null_mut();
+        let mut revision=0;
+        // Genuine one-pixel green Kitty placement, below text. A full
+        // preview requests a revision without consuming visible spans.
+        assert!(mutex(&session.terminal).write(b"old\x1b[2;1H\x1b_Ga=T,t=d,f=32,s=1,v=1,i=72,c=1,r=1,C=1,z=-1,q=2;AP8A/w==\x1b\\"));
+        let mut visible=vec![MytermCell::default();32];
+        let mut visible_meta=MytermSnapshot::default();let mut visible_store=std::ptr::null_mut();
+        let mut damage=[0u64;4];let mut spans=[MytermDamageSpan::default();256];
+        let mut graphics=MytermImageDamage::default();
+        assert_eq!(unsafe{myterm_try_snapshot_update_graphemes(ptr,visible.as_mut_ptr(),visible.len(),&mut visible_meta,
+            0,0,damage.as_mut_ptr(),spans.as_mut_ptr(),0,&mut graphics,&mut visible_store,0,8,3)},32);
+        assert_eq!(visible_meta.has_images,1);assert_ne!(graphics.revision,0);
+        #[derive(Default)]struct Observed{count:usize,pixels:Vec<u8>}
+        unsafe extern "C" fn capture(p:*mut c_void,image:*const MytermImage){
+            let o=unsafe{&mut *p.cast::<Observed>()};let image=unsafe{&*image};
+            o.count+=1;
+            if image.len<=16&&!image.pixels.is_null(){o.pixels.extend_from_slice(unsafe{std::slice::from_raw_parts(image.pixels,image.len)});}
+        }
+        let verify_image=|revision:u64| {
+            assert_ne!(revision,0);
+            for layer in 0..3{
+                let mut o=Observed::default();
+                assert_eq!(unsafe{myterm_try_preview_images_at(ptr,layer,revision,Some(capture),(&mut o as *mut Observed).cast())},1);
+                if layer==1{assert_eq!(o.count,1);assert_eq!(o.pixels,[0,255,0,255]);}
+                else{assert_eq!(o.count,0);assert!(o.pixels.is_empty());}
+            }
+        };
+        assert_eq!(unsafe{myterm_try_preview_snapshot(ptr,cells.as_mut_ptr(),cells.len(),&mut meta,&mut store,&mut revision)},32);
+        assert_eq!(meta.has_images,1);assert_eq!(revision,graphics.revision);verify_image(revision);
+        let old=cells.clone();let old_generation=meta.generation;let old_revision=revision;let old_store=store;
+        shared.set_render_interest(true);shared.drain_ready();
+        let wake=SnapshotUnlockWake(&shared);let mut held=mutex(&session.terminal);held.write(b"\x1b[HNEW");shared.drain_ready();
+        unsafe extern "C" fn never(_: *mut c_void,_:*const MytermImage){unreachable!();}
+        assert_eq!(unsafe{myterm_try_preview_snapshot(ptr,cells.as_mut_ptr(),cells.len(),&mut meta,&mut store,&mut revision)},usize::MAX);
+        assert_eq!(unsafe{myterm_try_preview_images_at(ptr,0,7,Some(never),std::ptr::null_mut())},-1);
+        assert_eq!(cells,old);assert_eq!(meta.generation,old_generation);assert_eq!(revision,old_revision);assert_eq!(store,old_store);
+        assert!(shared.snapshot_waiting.load(Ordering::Acquire));
+        drop(held);drop(wake);assert_eq!(shared.drain_ready(),1);
+        drop(SnapshotUnlockWake(&shared));assert_eq!(shared.drain_ready(),0);
+        assert_eq!(unsafe{myterm_try_preview_snapshot(ptr,cells.as_mut_ptr(),cells.len(),&mut meta,&mut store,&mut revision)},32);
+        assert_eq!(cells[0].ch,'N' as u32);assert_ne!(meta.generation,old_generation);
+        assert_eq!(revision,old_revision);verify_image(revision);
+        // The normal visible owner still sees precisely its own changed
+        // text row after a successful full preview and all image borrows.
+        let previous_image=graphics.revision;
+        assert_eq!(unsafe{myterm_try_snapshot_update_graphemes(ptr,visible.as_mut_ptr(),visible.len(),&mut visible_meta,
+            8,4,damage.as_mut_ptr(),spans.as_mut_ptr(),previous_image,&mut graphics,&mut visible_store,0,8,3)},32);
+        assert_eq!(visible[0].ch,'N' as u32);assert_eq!(spans[0].first,0);assert!(spans[0].last>=3);
+        assert_eq!(graphics.revision,old_revision);assert_eq!(graphics.kind,0);
+        unsafe{grapheme_view::myterm_graphemes_free(store);grapheme_view::myterm_graphemes_free(visible_store);};
     }
 
     #[test]

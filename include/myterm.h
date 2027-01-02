@@ -314,6 +314,7 @@ size_t myterm_snapshot_update_image_damage(MytermSession*,MytermCell*,size_t,Myt
  * Suffix pointers are borrowed until the next update/free. Preview uses its
  * own store; never share it with the live incremental cell buffer. */
 size_t myterm_snapshot_graphemes(MytermSession*,MytermCell*,size_t,MytermSnapshot*,MytermGraphemes**);
+size_t myterm_try_preview_snapshot(MytermSession*,MytermCell*,size_t,MytermSnapshot*,MytermGraphemes**,uint64_t*);
 size_t myterm_snapshot_update_graphemes(MytermSession*,MytermCell*,size_t,MytermSnapshot*,uint32_t,uint32_t,uint64_t*,MytermDamageSpan*,uint64_t,MytermImageDamage*,MytermGraphemes**);
 /* Frame-only nonblocking snapshot: SIZE_MAX means busy; a returned count
  * larger than capacity is a size query (including space for a failed reflow).
@@ -327,6 +328,7 @@ uint64_t myterm_release_render_cache(MytermSession*);
 bool myterm_retry_render_cache_release(MytermSession*, uint64_t token);
 size_t myterm_visit_images(MytermSession*,uint32_t,MytermImageFn,void*);
 int myterm_visit_images_at(MytermSession*, uint32_t, uint64_t, void (*)(void*,const MytermImage*), void*);
+int myterm_try_preview_images_at(MytermSession*,uint32_t,uint64_t,void (*)(void*,const MytermImage*),void*);
 int myterm_memory(MytermSession*,MytermMemory*);
 #ifdef __cplusplus
 }
