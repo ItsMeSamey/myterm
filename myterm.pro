@@ -18,8 +18,9 @@ INCLUDEPATH += $$MYTERM_FRONTEND
 frontend_patch.input = MYTERM_MAIN
 frontend_patch.output = patched/main.cpp
 MYTERM_PATCH = $$PWD/patches/myterm/frontend.patch
-frontend_patch.depends = $$MYTERM_PATCH $$HEADERS
-frontend_patch.commands = patch --batch --forward --fuzz=0 -o ${QMAKE_FILE_OUT}.tmp ${QMAKE_FILE_IN} $$shell_quote($$MYTERM_PATCH) && mv ${QMAKE_FILE_OUT}.tmp ${QMAKE_FILE_OUT}
+MYTERM_COMPOSER = $$PWD/scripts/compose-frontend.sh
+frontend_patch.depends = $$MYTERM_PATCH $$MYTERM_COMPOSER $$HEADERS
+frontend_patch.commands = sh $$shell_quote($$MYTERM_COMPOSER) ${QMAKE_FILE_IN} $$shell_quote($$MYTERM_PATCH) ${QMAKE_FILE_OUT}
 frontend_patch.variable_out = SOURCES
 frontend_patch.CONFIG += target_predeps
 QMAKE_EXTRA_COMPILERS += frontend_patch
