@@ -1187,7 +1187,23 @@
          return QRegion(QRect(0,margin+first*cellHeight_,width(),(last-first+1)*cellHeight_));
      }
  #ifdef MYTERM_QA_FIXTURES
-@@ -2907,51 +3417,140 @@
+@@ -2872,10 +3382,11 @@
+                 painter.setFont(fontSet_->styles[(cell.flags & MYTERM_BOLD ? 1 : 0) | (cell.flags & MYTERM_ITALIC ? 2 : 0)]);
+                 QString glyph;
+                 appendCell(glyph, cell,graphemes_.store,index);
+-                if(cell.flags&MYTERM_GRAPHEME_OVERFLOW){
+-                    painter.save();painter.setClipRect(box,Qt::IntersectClip);
+-                    painter.drawText(QPointF(box.x(), box.y() + baseline_),glyph);painter.restore();
+-                }else painter.drawText(QPointF(box.x(), box.y() + baseline_), glyph);
++                // Inverted cursor ink belongs to the native block, never
++                // neighboring glyphs or the rows above/below it. This is
++                // the same cell boundary used for ordinary fallback text.
++                painter.save();painter.setClipRect(box,Qt::IntersectClip);
++                painter.drawText(QPointF(box.x(), box.y() + baseline_),glyph);painter.restore();
+             }
+         }
+     }
+@@ -2907,51 +3418,140 @@
      static uint32_t modBits(Qt::KeyboardModifiers m){return (m.testFlag(Qt::ShiftModifier)?1:0)|(m.testFlag(Qt::ControlModifier)?2:0)|(m.testFlag(Qt::AltModifier)?4:0)|(m.testFlag(Qt::MetaModifier)?8:0);}
      MytermPaneMouseEvent mouseEventBase(uint32_t kind,QPointF pos,Qt::KeyboardModifiers mods)const{
          MytermPaneMouseEvent m{};m.kind=kind;m.mods=modBits(mods);m.mode=meta_.mode;m.exited=meta_.exited;m.display_offset=meta_.display_offset;
@@ -1350,7 +1366,7 @@
      std::function<void(bool)> previewChanged_;
      std::function<void()> refreshCallback_;
      Session session_;
-@@ -2960,6 +3559,9 @@
+@@ -2960,6 +3560,9 @@
      QPointer<QMenu> contextMenu_;
      std::function<void()> clipboardRetired_,clipboardInput_;
      bool clipboardRetirementReported_=false,renderExitReported_=false;
@@ -1360,7 +1376,7 @@
      bool retired_=false;
      QString error_;
      std::shared_ptr<const FontSet> fontSet_;
-@@ -2978,13 +3580,19 @@
+@@ -2978,13 +3581,19 @@
      std::unique_ptr<MytermPaneUi,decltype(&myterm_pane_ui_free)> paneUi_{myterm_pane_ui_new(),myterm_pane_ui_free};
      MytermSelection selection_{};
      QBasicTimer selectionScrollTimer_,scrollThumbTimer_;
@@ -1382,7 +1398,7 @@
      uint64_t imageRevision_=0,releaseToken_=0,releaseRetryToken_=0;
      ExitFooterRetry exitFooterRetry_;
  };
-@@ -3004,6 +3612,10 @@
+@@ -3004,6 +3613,10 @@
          choose_=std::move(choose);close_=std::move(close);remove_=std::move(remove);add_=std::move(add);cycle_=std::move(cycle);damage_=std::move(paint);
      }
      void setEntries(QList<Entry> entries,int selected){
@@ -1393,7 +1409,7 @@
          entries_=std::move(entries);selected_=selected;hovered_=closeHovered_=-1;addHovered_=false;
          previewDirty_.assign(size_t(entries_.size()),false);
          index_.clear();for(int i=0;i<entries_.size();++i)if(entries_[i].view)index_.insert(entries_[i].view->paneId(),i);
-@@ -3098,7 +3710,7 @@
+@@ -3098,7 +3711,7 @@
      static size_t charge(const FrozenPreview &f){return f.cells.size()*sizeof(MytermCell)+f.rowOffsets.size()*sizeof(uint32_t)+myterm_graphemes_bytes(f.graphemes.store);}
  #ifdef MYTERM_QA_FIXTURES
      size_t frozenBytes()const{return frozenBytes_;}
@@ -1402,7 +1418,7 @@
      bool snapshotText(int i,QStringView marker)const{
          const auto e=entries_.value(i);if(!e.view)return false;
          auto it=frozen_.find(e.view->paneId());if(it==frozen_.end()||!it->second)return false;
-@@ -3134,7 +3746,7 @@
+@@ -3134,7 +3747,7 @@
      void outputChanged(TerminalView *view,bool appearance){
          if(visualSuspended_||!isVisible())return;
          const int i=index_.value(view->paneId(),-1);
@@ -1411,7 +1427,7 @@
          const auto pending=previewCoverage_.constFind(view->paneId());
          const bool unknownPending=entries_[i].live&&pending!=previewCoverage_.cend()&&!pending->stamp.generation;
          if(appearance||unknownPending){
-@@ -3285,15 +3897,15 @@
+@@ -3285,15 +3898,15 @@
  #endif
      void cycle(int delta){if(cycle_)cycle_(delta);}
      void release() {
@@ -1430,7 +1446,7 @@
      void wheelEvent(QWheelEvent *event)override{
          const int delta=event->pixelDelta().y()?event->pixelDelta().y():event->angleDelta().y()/2;
          scroll_->setValue(int(std::clamp<int64_t>(int64_t(scroll_->value())-delta,0,scroll_->maximum())));event->accept();
-@@ -3309,7 +3921,9 @@
+@@ -3309,7 +3922,9 @@
          if(visualSuspended_)return;
          QPainter painter(this);auto pal=palette();
          pal.setCurrentColorGroup(!isEnabled()?QPalette::Disabled:isActiveWindow()?QPalette::Active:QPalette::Inactive);
@@ -1441,7 +1457,7 @@
          painter.fillRect(event->rect().intersected(QRect(0,0,width(),std::min(toolbarHeight_,height()))),chromeSurface(pal));
          painter.setRenderHint(QPainter::Antialiasing,false);
  #ifdef MYTERM_QA_FIXTURES
-@@ -3369,21 +3983,21 @@
+@@ -3369,21 +3984,21 @@
              for(const QRect &r:QRegion(card).subtracted(preview))painter.fillRect(r,border);
              const QRegion content=QRegion(preview).subtracted(close);
              if(entries_[i].view&&!preview.isEmpty()&&visibleDamage.intersects(content)){
@@ -1466,7 +1482,7 @@
                          constexpr size_t budget=8*1024*1024;
                          if(frozenBytes_<budget){
                              auto fresh=std::make_unique<FrozenPreview>();
-@@ -3391,7 +4005,8 @@
+@@ -3391,7 +4006,8 @@
                          }
                      }
                      bool painted=f&&view->paintFrozenPreview(painter,preview,*f,scratch_,text_,font);
@@ -1476,7 +1492,7 @@
  #ifdef MYTERM_QA_FIXTURES
                      if(painted)++renderedTiles_;
  #endif
-@@ -3473,8 +4088,12 @@
+@@ -3473,8 +4089,12 @@
          bool fullRetry=false;
      };
      static constexpr int previewRegionLimit=64;
@@ -1490,7 +1506,7 @@
          std::fill(previewDirty_.begin(),previewDirty_.end(),false);
          for(const auto &entry:entries_)if(entry.live&&entry.view)entry.view->invalidatePreviewPaint();
      }
-@@ -3563,6 +4182,10 @@
+@@ -3563,6 +4183,10 @@
          }
          for(auto &v:liveVisible_)if(v&&!next.contains(v)){previewCoverage_.remove(v->paneId());previewPresentedRegions_.remove(v->paneId());v->setLivePreview(false);}
          for(auto &v:next)if(v&&!liveVisible_.contains(v))v->setLivePreview(true);
@@ -1501,7 +1517,7 @@
          liveVisible_=std::move(next);
      }
      void layoutCards(){
-@@ -3604,6 +4227,7 @@
+@@ -3604,6 +4228,7 @@
      std::vector<bool> previewDirty_;
      QHash<uint32_t,PreviewCoverage> previewCoverage_;
      QHash<uint32_t,QRegion> previewPresentedRegions_;
@@ -1509,7 +1525,7 @@
      std::vector<int> groupFirst_;
      QHash<uint32_t,int> index_;
      QList<QPointer<TerminalView>> liveVisible_;
-@@ -4068,7 +4692,9 @@
+@@ -4068,7 +4693,9 @@
              if(original!=styles.end()&&alternative!=styles.end()){
                  if(QApplication::setStyle(*alternative)==nullptr)return false;
                  settleChrome();
@@ -1520,7 +1536,7 @@
                      &&overview_->selected()==selected&&activeView()==view;
                  if(QApplication::setStyle(*original)==nullptr)return false;
                  settleChrome();if(!switched)return false;
-@@ -5046,6 +5672,11 @@
+@@ -5046,6 +5673,11 @@
          if(views.size()!=2 || !finishTestShell(views[1]))return false;
          sendKey(views[1],Qt::Key_Escape);
          if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
@@ -1532,7 +1548,7 @@
          if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
          closeTab(tabs_->currentIndex());
          if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
-@@ -5190,10 +5821,18 @@
+@@ -5190,10 +5822,18 @@
          return QMainWindow::eventFilter(object,event);
      }
  private:
@@ -1552,7 +1568,7 @@
              action->setIconVisibleInMenu(true);
          };
          icon(newTabAction_,"tab-new",QStyle::SP_FileIcon);
-@@ -5335,8 +5974,8 @@
+@@ -5335,8 +5975,8 @@
              auto *view=livePane(id);if(!view)return;
              view->setFocus();
              TerminalContextMenu menu(this,terminalChromeTone);menu.setObjectName(QStringLiteral("terminalContextMenu"));menu.setSeparatorsCollapsible(true);
@@ -1563,7 +1579,7 @@
              copy->setIconVisibleInMenu(true);paste->setIconVisibleInMenu(true);
              menu.addSeparator();
              for(auto *action:{newTabAction_,hSplitAction_,vSplitAction_,zoomAction_,closeAction_})menu.addAction(action);
-@@ -5611,6 +6250,7 @@
+@@ -5611,6 +6251,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));
@@ -1571,7 +1587,7 @@
  #ifdef MYTERM_BUILD_VERSION
      QCoreApplication::setApplicationVersion(QStringLiteral(MYTERM_BUILD_VERSION));
  #else
-@@ -5736,6 +6376,10 @@
+@@ -5736,6 +6377,10 @@
          if(!iconTheme.isEmpty())fprintf(stderr,"MyTerm exact native seven menu icon pixmaps PASS (theme=%s)\n",qPrintable(iconTheme));
          return window.verifyLiveTheme()?0:1;
      }
@@ -1582,7 +1598,7 @@
      if(damageTesting&&qEnvironmentVariable("MYTERM_TEST_SCROLL_THUMB_ONLY")=="1"){
          auto *view=window.activeView();if(!view||!view->ready())return 1;
          return view->verifyLongHistoryScrollThumb()?0:1;
-@@ -5744,7 +6388,9 @@
+@@ -5744,7 +6389,9 @@
          auto *view=window.activeView();if(!view||!view->ready())return 1;
          if(qEnvironmentVariable("MYTERM_TEST_TEXT_SCRATCH_ONLY")=="1")return view->verifyTextScratchReuse()?0:1;
          if(qEnvironmentVariable("MYTERM_TEST_CURSOR_COLOR_ONLY")=="1")return view->verifyCursorColor()?0:1;
