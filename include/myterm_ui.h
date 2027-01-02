@@ -84,7 +84,9 @@ uint32_t myterm_native_logical_key(uint32_t qt_key,uint8_t keypad);
 int myterm_native_key_plan(const MytermNativeKeyInput *,const uint16_t *text,size_t len,MytermNativeKeyPlan *);
 uint16_t myterm_pane_right_mods(const MytermPaneUi *);
 int myterm_pane_key_send(MytermPaneUi *,MytermSession *,uint32_t,uint32_t,uint16_t,uint16_t,uint32_t,const uint8_t *,size_t);
-int myterm_pane_post_key(MytermPaneUi *,MytermSession *,uint32_t,uint32_t,uint16_t,uint16_t,uint32_t,const uint8_t *,size_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t *,size_t);
+/* 0 rejected, 1 accepted, 2 accepted and old local selection retired. */
+enum { MYTERM_POST_KEY_REJECTED=0,MYTERM_POST_KEY_ACCEPTED=1,MYTERM_POST_KEY_SELECTION_CLEAR=2 };
+int myterm_pane_post_key(MytermPaneUi *,MytermSession *,uint32_t,uint32_t,uint16_t,uint16_t,uint32_t,const uint8_t *,size_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const uint8_t *,size_t,uint32_t selection_active);
 int myterm_pane_post_release(MytermPaneUi *,MytermSession *,uint32_t,uint16_t);
 int myterm_pane_post_focus(MytermPaneUi *,MytermSession *,uint32_t);
 int myterm_pane_post_raw(MytermSession *,const uint8_t *,size_t,uint32_t,uint32_t);

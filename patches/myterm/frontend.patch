@@ -740,7 +740,7 @@
          case MYTERM_PANE_GROUP_NEXT:case MYTERM_PANE_GROUP_PREV:if(groupCallback_){if(!event->isAutoRepeat())groupCallback_(policy==MYTERM_PANE_GROUP_PREV?-1:1);event->accept();return;}break;
          case MYTERM_PANE_OVERVIEW:if(zoomCallback_){if(!event->isAutoRepeat())zoomCallback_();event->accept();return;}break;
          case MYTERM_PANE_CODEX_PASTE:if(pasteForCodex()){event->accept();return;}break;
-@@ -2337,22 +2673,23 @@
+@@ -2337,22 +2673,28 @@
          case MYTERM_PANE_IGNORE_EXIT:event->accept();return;
          default:break;
          }
@@ -767,7 +767,12 @@
 +            // from a stale render snapshot. Existing PTY worker decides encoding.
 +            const int rc=myterm_pane_post_key(paneUi_.get(),session_.get(),event->isAutoRepeat()?2:1,
 +                k.key,k.mods,k.consumed,k.base,protocolText,protocolLen,key,scalar,bits,backtab,keypad,
-+                reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()));
++                reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()),meta_.selection_state||selection_.active);
++            if(rc==MYTERM_POST_KEY_SELECTION_CLEAR){
++                const auto damage=selectionChange(MytermSelection{});
++                selection_={};meta_.selection_state=meta_.selection_visible=meta_.selection_first=meta_.selection_last=0;
++                selectionScrollTimer_.stop();schedulePaint(damage);
++            }
 +            if(!rc)QApplication::beep();
 +            event->accept();return;
 +        }
@@ -775,7 +780,7 @@
      }
      void keyReleaseEvent(QKeyEvent *event) override {
          auto mods=event->modifiers();
-@@ -2361,12 +2698,13 @@
+@@ -2361,12 +2703,13 @@
          updatePointer(mods);
          if(event->isAutoRepeat()){event->accept();return;}
          const auto k=termKey(*event,{},myterm_pane_right_mods(paneUi_.get()),true);
@@ -791,7 +796,7 @@
          event->accept();
      }
  
-@@ -2379,7 +2717,7 @@
+@@ -2379,7 +2722,7 @@
      }
  
      bool beginThumbDrag(QMouseEvent *e){
@@ -800,7 +805,7 @@
          if(!scrollThumbVisible_||e->button()!=Qt::LeftButton||e->position().x()<width()-7||e->position().y()>=scrollTrackHeight()||!meta_.history_size||
             !myterm_pane_scroll_thumb_allowed(paneUi_.get(),meta_.mode,meta_.exited,modBits(e->modifiers())))return false;
          auto thumb=scrollThumbRect();
-@@ -2430,8 +2768,8 @@
+@@ -2430,8 +2773,8 @@
          QWidget::timerEvent(e);
      }
      void wheelEvent(QWheelEvent *e) override {
@@ -811,7 +816,7 @@
          auto m=mouseEventBase(5,e->position(),e->modifiers());
          m.angle_x=e->angleDelta().x();m.angle_y=e->angleDelta().y();m.pixel_x=e->pixelDelta().x();m.pixel_y=e->pixelDelta().y();
          // Native continuous Wayland axes carry SynthesizedBySystem;
-@@ -2502,6 +2840,21 @@
+@@ -2502,6 +2845,21 @@
          baseline_ = fontSet_->baseline;
      }
  
@@ -833,7 +838,7 @@
      struct ImageContext {
          QPainter &painter;
          QRectF grid;
-@@ -2511,6 +2864,8 @@
+@@ -2511,6 +2869,8 @@
  #ifdef MYTERM_QA_FIXTURES
          PaintWork *work=nullptr;
  #endif
@@ -842,7 +847,7 @@
      };
      static void visitImage(void *opaque, const MytermImage *image) noexcept {
          if (!opaque || !image || !image->pixels || !image->width || !image->height
-@@ -2538,6 +2893,19 @@
+@@ -2538,6 +2898,19 @@
                            image->dest_w * ctx.logicalPerPixelX, image->dest_h * ctx.logicalPerPixelY);
          const QRectF gridVisible=dest.intersected(ctx.grid);
          if(gridVisible.isEmpty())return;
@@ -862,7 +867,7 @@
          // Keep the original image origin and scaling. A logical-pixel fringe
          // is conservative at fractional DPR and nearest-sample boundaries.
          QRectF visible=gridVisible;
-@@ -2593,6 +2961,18 @@
+@@ -2593,6 +2966,18 @@
  #endif
      ) {
          if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return true;
@@ -881,7 +886,7 @@
          const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
          painter.save();
          painter.setClipRect(grid, Qt::IntersectClip);
-@@ -2603,24 +2983,44 @@
+@@ -2603,24 +2988,44 @@
                               ,work
  #endif
          };
@@ -937,7 +942,7 @@
      void resizeModel(bool exiting=false) {
          if (!ready()) return;
          const int pw=std::max(1,qRound(cellWidth_*devicePixelRatioF()));
-@@ -2640,6 +3040,12 @@
+@@ -2640,6 +3045,12 @@
          }
      }
  
@@ -950,7 +955,7 @@
      void syncPending() {
          if(!snapshotDirty_)return;
          if(visualSuspended_&&ready()){
-@@ -2709,12 +3115,16 @@
+@@ -2709,12 +3120,16 @@
          const MytermSelection nextSelection{current.selection_visible,current.selection_first,current.selection_last};
          const QRegion selectionDamage=(geometry||moved)?QRegion{}:selectionChange(nextSelection);
          selection_=nextSelection;
@@ -968,7 +973,7 @@
          const auto oldBg=defaultBg_;defaultBg_=rgb(current.default_bg);
          const bool imagesChanged=(current.has_images||previous.has_images)&&
              (current.has_images!=previous.has_images||!imageRevision||imageRevision!=previousImage);
-@@ -2735,24 +3145,18 @@
+@@ -2735,24 +3150,18 @@
                            "cursor color snapshot ABI");
              if(current.cursor_row!=previous.cursor_row||current.cursor_col!=previous.cursor_col||current.cursor_shape!=previous.cursor_shape
                      ||current.cursor_color!=previous.cursor_color){
@@ -1002,7 +1007,7 @@
          if(repaint)schedulePaint(damage);
      }
  
-@@ -2817,6 +3221,26 @@
+@@ -2817,6 +3226,26 @@
      QRegion rangeRows(std::pair<size_t,size_t> range) const {
          if(!meta_.cols)return {};
          const int first=int(range.first/meta_.cols),last=int(range.second/meta_.cols);
@@ -1029,7 +1034,7 @@
          return QRegion(QRect(0,margin+first*cellHeight_,width(),(last-first+1)*cellHeight_));
      }
  #ifdef MYTERM_QA_FIXTURES
-@@ -2907,51 +3331,132 @@
+@@ -2907,51 +3336,132 @@
      static uint32_t modBits(Qt::KeyboardModifiers m){return (m.testFlag(Qt::ShiftModifier)?1:0)|(m.testFlag(Qt::ControlModifier)?2:0)|(m.testFlag(Qt::AltModifier)?4:0)|(m.testFlag(Qt::MetaModifier)?8:0);}
      MytermPaneMouseEvent mouseEventBase(uint32_t kind,QPointF pos,Qt::KeyboardModifiers mods)const{
          MytermPaneMouseEvent m{};m.kind=kind;m.mods=modBits(mods);m.mode=meta_.mode;m.exited=meta_.exited;m.display_offset=meta_.display_offset;
@@ -1183,7 +1188,7 @@
      std::function<void(bool)> previewChanged_;
      std::function<void()> refreshCallback_;
      Session session_;
-@@ -2960,6 +3465,9 @@
+@@ -2960,6 +3470,9 @@
      QPointer<QMenu> contextMenu_;
      std::function<void()> clipboardRetired_,clipboardInput_;
      bool clipboardRetirementReported_=false,renderExitReported_=false;
@@ -1193,7 +1198,7 @@
      bool retired_=false;
      QString error_;
      std::shared_ptr<const FontSet> fontSet_;
-@@ -2984,7 +3492,12 @@
+@@ -2984,7 +3497,12 @@
      int cellWidth_ = 8, cellHeight_ = 16, baseline_ = 12;
      int requestedCols_ = 80, requestedRows_ = 24;
      int sentCellWidth_ = 0, sentCellHeight_ = 0;
@@ -1207,7 +1212,7 @@
      uint64_t imageRevision_=0,releaseToken_=0,releaseRetryToken_=0;
      ExitFooterRetry exitFooterRetry_;
  };
-@@ -3004,6 +3517,10 @@
+@@ -3004,6 +3522,10 @@
          choose_=std::move(choose);close_=std::move(close);remove_=std::move(remove);add_=std::move(add);cycle_=std::move(cycle);damage_=std::move(paint);
      }
      void setEntries(QList<Entry> entries,int selected){
@@ -1218,7 +1223,7 @@
          entries_=std::move(entries);selected_=selected;hovered_=closeHovered_=-1;addHovered_=false;
          previewDirty_.assign(size_t(entries_.size()),false);
          index_.clear();for(int i=0;i<entries_.size();++i)if(entries_[i].view)index_.insert(entries_[i].view->paneId(),i);
-@@ -3098,7 +3615,7 @@
+@@ -3098,7 +3620,7 @@
      static size_t charge(const FrozenPreview &f){return f.cells.size()*sizeof(MytermCell)+f.rowOffsets.size()*sizeof(uint32_t)+myterm_graphemes_bytes(f.graphemes.store);}
  #ifdef MYTERM_QA_FIXTURES
      size_t frozenBytes()const{return frozenBytes_;}
@@ -1227,7 +1232,7 @@
      bool snapshotText(int i,QStringView marker)const{
          const auto e=entries_.value(i);if(!e.view)return false;
          auto it=frozen_.find(e.view->paneId());if(it==frozen_.end()||!it->second)return false;
-@@ -3134,7 +3651,7 @@
+@@ -3134,7 +3656,7 @@
      void outputChanged(TerminalView *view,bool appearance){
          if(visualSuspended_||!isVisible())return;
          const int i=index_.value(view->paneId(),-1);
@@ -1236,7 +1241,7 @@
          const auto pending=previewCoverage_.constFind(view->paneId());
          const bool unknownPending=entries_[i].live&&pending!=previewCoverage_.cend()&&!pending->stamp.generation;
          if(appearance||unknownPending){
-@@ -3285,15 +3802,15 @@
+@@ -3285,15 +3807,15 @@
  #endif
      void cycle(int delta){if(cycle_)cycle_(delta);}
      void release() {
@@ -1255,7 +1260,7 @@
      void wheelEvent(QWheelEvent *event)override{
          const int delta=event->pixelDelta().y()?event->pixelDelta().y():event->angleDelta().y()/2;
          scroll_->setValue(int(std::clamp<int64_t>(int64_t(scroll_->value())-delta,0,scroll_->maximum())));event->accept();
-@@ -3309,7 +3826,9 @@
+@@ -3309,7 +3831,9 @@
          if(visualSuspended_)return;
          QPainter painter(this);auto pal=palette();
          pal.setCurrentColorGroup(!isEnabled()?QPalette::Disabled:isActiveWindow()?QPalette::Active:QPalette::Inactive);
@@ -1266,7 +1271,7 @@
          painter.fillRect(event->rect().intersected(QRect(0,0,width(),std::min(toolbarHeight_,height()))),chromeSurface(pal));
          painter.setRenderHint(QPainter::Antialiasing,false);
  #ifdef MYTERM_QA_FIXTURES
-@@ -3369,21 +3888,21 @@
+@@ -3369,21 +3893,21 @@
              for(const QRect &r:QRegion(card).subtracted(preview))painter.fillRect(r,border);
              const QRegion content=QRegion(preview).subtracted(close);
              if(entries_[i].view&&!preview.isEmpty()&&visibleDamage.intersects(content)){
@@ -1291,7 +1296,7 @@
                          constexpr size_t budget=8*1024*1024;
                          if(frozenBytes_<budget){
                              auto fresh=std::make_unique<FrozenPreview>();
-@@ -3391,7 +3910,8 @@
+@@ -3391,7 +3915,8 @@
                          }
                      }
                      bool painted=f&&view->paintFrozenPreview(painter,preview,*f,scratch_,text_,font);
@@ -1301,7 +1306,7 @@
  #ifdef MYTERM_QA_FIXTURES
                      if(painted)++renderedTiles_;
  #endif
-@@ -3473,8 +3993,12 @@
+@@ -3473,8 +3998,12 @@
          bool fullRetry=false;
      };
      static constexpr int previewRegionLimit=64;
@@ -1315,7 +1320,7 @@
          std::fill(previewDirty_.begin(),previewDirty_.end(),false);
          for(const auto &entry:entries_)if(entry.live&&entry.view)entry.view->invalidatePreviewPaint();
      }
-@@ -3563,6 +4087,10 @@
+@@ -3563,6 +4092,10 @@
          }
          for(auto &v:liveVisible_)if(v&&!next.contains(v)){previewCoverage_.remove(v->paneId());previewPresentedRegions_.remove(v->paneId());v->setLivePreview(false);}
          for(auto &v:next)if(v&&!liveVisible_.contains(v))v->setLivePreview(true);
@@ -1326,7 +1331,7 @@
          liveVisible_=std::move(next);
      }
      void layoutCards(){
-@@ -3604,6 +4132,7 @@
+@@ -3604,6 +4137,7 @@
      std::vector<bool> previewDirty_;
      QHash<uint32_t,PreviewCoverage> previewCoverage_;
      QHash<uint32_t,QRegion> previewPresentedRegions_;
@@ -1334,7 +1339,7 @@
      std::vector<int> groupFirst_;
      QHash<uint32_t,int> index_;
      QList<QPointer<TerminalView>> liveVisible_;
-@@ -4068,7 +4597,9 @@
+@@ -4068,7 +4602,9 @@
              if(original!=styles.end()&&alternative!=styles.end()){
                  if(QApplication::setStyle(*alternative)==nullptr)return false;
                  settleChrome();
@@ -1345,7 +1350,7 @@
                      &&overview_->selected()==selected&&activeView()==view;
                  if(QApplication::setStyle(*original)==nullptr)return false;
                  settleChrome();if(!switched)return false;
-@@ -5046,6 +5577,11 @@
+@@ -5046,6 +5582,11 @@
          if(views.size()!=2 || !finishTestShell(views[1]))return false;
          sendKey(views[1],Qt::Key_Escape);
          if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
@@ -1357,7 +1362,7 @@
          if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
          closeTab(tabs_->currentIndex());
          if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
-@@ -5190,10 +5726,18 @@
+@@ -5190,10 +5731,18 @@
          return QMainWindow::eventFilter(object,event);
      }
  private:
@@ -1377,7 +1382,7 @@
              action->setIconVisibleInMenu(true);
          };
          icon(newTabAction_,"tab-new",QStyle::SP_FileIcon);
-@@ -5335,8 +5879,8 @@
+@@ -5335,8 +5884,8 @@
              auto *view=livePane(id);if(!view)return;
              view->setFocus();
              TerminalContextMenu menu(this,terminalChromeTone);menu.setObjectName(QStringLiteral("terminalContextMenu"));menu.setSeparatorsCollapsible(true);
@@ -1388,7 +1393,7 @@
              copy->setIconVisibleInMenu(true);paste->setIconVisibleInMenu(true);
              menu.addSeparator();
              for(auto *action:{newTabAction_,hSplitAction_,vSplitAction_,zoomAction_,closeAction_})menu.addAction(action);
-@@ -5611,6 +6155,7 @@
+@@ -5611,6 +6160,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));
@@ -1396,7 +1401,7 @@
  #ifdef MYTERM_BUILD_VERSION
      QCoreApplication::setApplicationVersion(QStringLiteral(MYTERM_BUILD_VERSION));
  #else
-@@ -5744,7 +6289,9 @@
+@@ -5744,7 +6294,9 @@
          auto *view=window.activeView();if(!view||!view->ready())return 1;
          if(qEnvironmentVariable("MYTERM_TEST_TEXT_SCRATCH_ONLY")=="1")return view->verifyTextScratchReuse()?0:1;
          if(qEnvironmentVariable("MYTERM_TEST_CURSOR_COLOR_ONLY")=="1")return view->verifyCursorColor()?0:1;

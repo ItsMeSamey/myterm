@@ -1692,19 +1692,29 @@ fn copy_input(data:*const u8,len:usize,max:usize)->Option<Vec<u8>>{
     Some(out)
 }
 fn post_frontend(s:&MytermSession, event:FrontendEvent,add:usize,use_:usize)->bool{
-    use std::sync::atomic::Ordering::Acquire;
+    post_frontend_with_key_clear(s,event,add,use_,false)
+}
+fn post_frontend_with_key_clear(s:&MytermSession,event:FrontendEvent,add:usize,use_:usize,clear:bool)->bool{
+    use std::sync::atomic::Ordering::{Acquire,AcqRel,Release};
     if s.shared.stop.load(Acquire)||s.shared.exited.load(Acquire){return false;}
     let mut q=mutex(&s.shared.commands);
     if q.closed{return false;}
     let wake=q.frontend.is_empty()||q.frontend.blocked_empty;
     if !q.frontend.submit(event,add,use_){drop(q);if wake{s.shared.command.signal();}return false;}
+    // The accepted key owns the old selection before the worker can take
+    // this FIFO entry. Rejected admission never changes selection/view.
+    if clear{
+        let Some(FrontendEvent::Key{view,..})=q.frontend.pending.back_mut() else{unreachable!("key clear requires an admitted key")};
+        *view=s.shared.frontend_view_epoch.fetch_add(1,AcqRel).wrapping_add(1);
+        s.shared.frontend_pointer_clear.store(true,Release);
+    }
     q.input_epoch=q.input_epoch.wrapping_add(1);
     drop(q);if wake{s.shared.command.signal();}true
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_pane_post_key(p:*mut MytermPaneUi,s:*mut MytermSession,
     action:u32,key:u32,mods:u16,consumed:u16,base:u32,text:*const u8,len:usize,
-    logical:u32,scalar:u32,legacy_mods:u32,backtab:u32,keypad:u32,fallback:*const u8,fallback_len:usize)->i32{
+    logical:u32,scalar:u32,legacy_mods:u32,backtab:u32,keypad:u32,fallback:*const u8,fallback_len:usize,selection_active:u32)->i32{
     let (Some(p),Some(s))=(unsafe{p.as_mut()},unsafe{s.as_ref()})else{return 0;};
     if !(1..=2).contains(&action){return 0;}
     if len>0&&text.is_null()||fallback_len>0&&fallback.is_null(){return 0;}
@@ -1717,11 +1727,22 @@ pub unsafe extern "C" fn myterm_pane_post_key(p:*mut MytermPaneUi,s:*mut MytermS
     let fallback=if same{None}else{let Some(f)=copy_input(fallback,fallback_len,crate::INPUT_LIMIT)else{return 0;};Some(f)};
     let owner=held_key(p,key);let tracked=key>0&&(key as usize)<KeyBits::LIMIT;
     let new=tracked&&!p.keys_down.get(owner as usize);
-    if !post_frontend(s,FrontendEvent::Key{action,key,mods,consumed,base,text,protocol_valid,logical,scalar,
-        legacy_mods,backtab:backtab!=0,keypad:keypad!=0,fallback,view:s.shared.frontend_view_epoch.load(std::sync::atomic::Ordering::Acquire)},usize::from(new),0){return 0;}
+    // Only a known normalized nonmodifier key can retire the displayed
+    // selection at admission. Unknown/invalid protocol requests keep the
+    // existing worker-side legacy/encoder decision.
+    let clear=selection_active!=0&&tracked&&logical>0&&(logical as usize)<KeyBits::LIMIT
+        &&myterm_pane_modifier_only(logical)==0&&myterm_pane_modifier_only(key)==0
+        &&protocol_valid&&std::str::from_utf8(&text).is_ok()
+        &&!text.iter().any(|b|*b<0x20||*b==0x7f)&&(base==0||char::from_u32(base).is_some());
+    if !post_frontend_with_key_clear(s,FrontendEvent::Key{action,key,mods,consumed,base,text,protocol_valid,logical,scalar,
+        legacy_mods,backtab:backtab!=0,keypad:keypad!=0,fallback,view:s.shared.frontend_view_epoch.load(std::sync::atomic::Ordering::Acquire)},usize::from(new),0,clear){return 0;}
     if tracked{
         if owner!=key{p.keys_down.set(owner as usize,false);}
         p.keys_down.set(key as usize,true);
+    }
+    if clear{
+        p.dragging=false;p.pending_select=None;p.pending_arm_epoch=None;
+        return 2;
     }
     1
 }
@@ -1941,8 +1962,8 @@ mod ordered_frontend_tests {
         let empty=std::ptr::null();let raw=b"raw";let paste=b"paste";
         unsafe{
             // Queue under old modes; worker must encode against newer real model.
-            assert_eq!(myterm_pane_post_key(&mut pane,&mut session,1,GHOSTTY_KEY_F1,0,0,0,empty,0,GHOSTTY_KEY_F1,0,0,0,0,empty,0),1);
-            assert_eq!(myterm_pane_post_key(&mut pane,&mut session,2,GHOSTTY_KEY_F1,0,0,0,empty,0,GHOSTTY_KEY_F1,0,0,0,0,empty,0),1);
+            assert_eq!(myterm_pane_post_key(&mut pane,&mut session,1,GHOSTTY_KEY_F1,0,0,0,empty,0,GHOSTTY_KEY_F1,0,0,0,0,empty,0,0),1);
+            assert_eq!(myterm_pane_post_key(&mut pane,&mut session,2,GHOSTTY_KEY_F1,0,0,0,empty,0,GHOSTTY_KEY_F1,0,0,0,0,empty,0,0),1);
             assert_eq!(myterm_pane_post_raw(&mut session,raw.as_ptr(),raw.len(),1,1),1);
             assert_eq!(myterm_pane_post_paste(&mut session,paste.as_ptr(),paste.len()),1);
             assert_eq!(myterm_pane_post_release(&mut pane,&mut session,GHOSTTY_KEY_F1,0),1);
@@ -1980,7 +2001,7 @@ mod ordered_frontend_tests {
             shared:shared.clone(),worker:None,shell_pid:0,clipboard_pty_verified:false,close_identity:None};
         let mut pane=MytermPaneUi::default();let mut owner=MytermPaneUi::default();let empty=std::ptr::null();
         mutex(&session.terminal).write(b"\x1b[>11u");
-        unsafe{assert_eq!(myterm_pane_post_key(&mut pane,&mut session,1,GHOSTTY_KEY_F1,0,0,0,empty,0,GHOSTTY_KEY_F1,0,0,0,0,empty,0),1);}
+        unsafe{assert_eq!(myterm_pane_post_key(&mut pane,&mut session,1,GHOSTTY_KEY_F1,0,0,0,empty,0,GHOSTTY_KEY_F1,0,0,0,0,empty,0,0),1);}
         drain_frontend(&shared,&session.terminal,&mut owner);
         {let mut q=mutex(&shared.commands);assert_eq!(q.input.drain(..).collect::<Vec<_>>(),b"\x1b[1;1:1P");
          assert_eq!(q.key_release_reserved,KEY_RELEASE_BYTES);q.key_release_reserved=0;}
@@ -2011,7 +2032,7 @@ mod ordered_frontend_tests {
             shared:shared.clone(),worker:None,shell_pid:0,clipboard_pty_verified:false,close_identity:None};
         let mut pane=MytermPaneUi::default();let mut owner=MytermPaneUi::default();let empty=std::ptr::null();
         mutex(&session.terminal).write(b"\x1b[>11u");
-        unsafe{assert_eq!(myterm_pane_post_key(&mut pane,&mut session,1,GHOSTTY_KEY_F1,0,0,0,empty,0,GHOSTTY_KEY_F1,0,0,0,0,empty,0),1);}
+        unsafe{assert_eq!(myterm_pane_post_key(&mut pane,&mut session,1,GHOSTTY_KEY_F1,0,0,0,empty,0,GHOSTTY_KEY_F1,0,0,0,0,empty,0,0),1);}
         drain_frontend(&shared,&session.terminal,&mut owner);
         {let mut q=mutex(&shared.commands);assert_eq!(q.input.drain(..).collect::<Vec<_>>(),b"\x1b[1;1:1P");assert_eq!(q.key_release_reserved,KEY_RELEASE_BYTES);q.key_release_reserved=0;}
         unsafe{assert_eq!(myterm_pane_post_release(&mut pane,&mut session,GHOSTTY_KEY_F1,0),1);}
@@ -2066,7 +2087,53 @@ mod ordered_frontend_tests {
     fn mixed_frontend_down(pane:&mut MytermPaneUi,session:&mut MytermSession){
         let empty=std::ptr::null();
         assert_eq!(unsafe{myterm_pane_post_key(pane,session,1,GHOSTTY_KEY_F1,0,0,0,empty,0,
-            GHOSTTY_KEY_F1,0,0,0,0,empty,0)},1);
+            GHOSTTY_KEY_F1,0,0,0,0,empty,0,0)},1);
+    }
+    #[test]
+    fn frontend_accepted_key_immediately_retires_only_old_selection(){
+        use std::sync::atomic::Ordering;
+        let(shared,mut session)=mixed_frontend_session(b"abc");
+        let mut pane=MytermPaneUi::default();let mut owner=MytermPaneUi::default();
+        let empty=std::ptr::null();
+        let select=|session:&MytermSession|{
+            let mut t=mutex(&session.terminal);
+            shared.frontend_view_epoch.fetch_add(1,Ordering::AcqRel);
+            assert!(t.selection_apply(SelectOp::Start(0,0)));
+            assert!(t.selection_apply(SelectOp::Extend(1,false)));
+        };
+        select(&session);
+        let epoch=shared.frontend_view_epoch.load(Ordering::Acquire);
+        let post=|pane:&mut MytermPaneUi,session:&mut MytermSession,key:u32,active:u32|unsafe{
+            myterm_pane_post_key(pane,session,1,key,0,0,0,empty,0,key,0,0,0,0,empty,0,active)
+        };
+        assert_eq!(post(&mut pane,&mut session,GHOSTTY_KEY_SHIFT_LEFT,1),1);
+        assert_eq!(shared.frontend_view_epoch.load(Ordering::Acquire),epoch);
+        assert!(mutex(&session.terminal).selection_exists());
+        mutex(&shared.commands).closed=true;
+        assert_eq!(post(&mut pane,&mut session,GHOSTTY_KEY_ARROW_LEFT,1),0);
+        mutex(&shared.commands).closed=false;
+        assert_eq!(shared.frontend_view_epoch.load(Ordering::Acquire),epoch);
+        assert!(mutex(&session.terminal).selection_exists());
+        assert_eq!(post(&mut pane,&mut session,GHOSTTY_KEY_ARROW_LEFT,1),2);
+        let accepted_epoch=shared.frontend_view_epoch.load(Ordering::Acquire);
+        assert_eq!(accepted_epoch,epoch.wrapping_add(1));
+        {
+            let mut t=mutex(&session.terminal);
+            assert!(!t.selection_exists());
+            assert_eq!(t.selection_projection().visible,0);
+            assert!(t.selection_copy().is_err());
+        }
+        assert_eq!(post(&mut pane,&mut session,GHOSTTY_KEY_ARROW_RIGHT,0),1);
+        assert_eq!(shared.frontend_view_epoch.load(Ordering::Acquire),accepted_epoch);
+        drain_frontend(&shared,&session.terminal,&mut owner);
+        assert!(!mutex(&session.terminal).selection_exists());
+        assert_eq!(mutex(&shared.commands).input.drain(..).collect::<Vec<_>>(),b"\x1b[D\x1b[C");
+        select(&session);
+        assert_eq!(post(&mut pane,&mut session,GHOSTTY_KEY_ARROW_LEFT,1),2);
+        select(&session); // A later genuine local owner supersedes the old wire.
+        drain_frontend(&shared,&session.terminal,&mut owner);
+        assert!(mutex(&session.terminal).selection_exists());
+        assert_eq!(mutex(&shared.commands).input.drain(..).collect::<Vec<_>>(),b"\x1b[D");
     }
     #[test]
     fn frontend_mixed_native_sgr_wire_order(){
