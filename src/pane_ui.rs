@@ -94,6 +94,7 @@ pub struct MytermPaneMousePlan {
     pub refresh_required: u32,
 }
 const SELECTION_PROJECTION_CLEAR:u32=2;
+const MOUSE_REFRESH_QUEUED_SCROLL:u32=2;
 #[derive(Default)]
 struct KeyBits([u64; 3]);
 const _: () = assert!(KeyBits::LIMIT <= 192);
@@ -724,6 +725,10 @@ pub unsafe extern "C" fn myterm_pane_mouse(
             if !post_frontend(s,FrontendEvent::ViewScroll{lines:plan.scroll,view},0,0){
                 p.restore_pointer(before);*out=MytermPaneMousePlan{handled:1,..Default::default()};return 2;
             }
+            // Accepted local intent, not a new rendered offset or pixels.
+            // The frontend may reveal the current authoritative thumb now;
+            // only the real worker snapshot can move it.
+            plan.refresh_required=MOUSE_REFRESH_QUEUED_SCROLL;
         }
         *out=plan;return 1;
     }
@@ -2412,11 +2417,11 @@ mod ordered_frontend_tests {
         let mut zoom=e;zoom.mods=CTRL;
         if order==0 {
             assert_eq!(unsafe{myterm_pane_mouse(&mut pane,&mut session,&e,&mut plan,reports.as_mut_ptr().cast(),64)},1);
-            assert_eq!(plan.scroll,3);assert_eq!(mutex(&model).display_offset(),3);
+            assert_eq!(plan.scroll,3);assert_ne!(plan.refresh_required,MOUSE_REFRESH_QUEUED_SCROLL);assert_eq!(mutex(&model).display_offset(),3);
         } else if order>=2 {
             let held=mutex(&model);
             assert_eq!(unsafe{myterm_pane_mouse(&mut pane,&mut session,&e,&mut plan,reports.as_mut_ptr().cast(),64)},1);
-            assert_eq!(plan.scroll,3);assert_eq!(held.display_offset(),0);
+            assert_eq!(plan.scroll,3);assert_eq!(plan.refresh_required,MOUSE_REFRESH_QUEUED_SCROLL);assert_eq!(held.display_offset(),0);
             assert_eq!(unsafe{myterm_pane_mouse(&mut pane,&mut session,&zoom,&mut plan,reports.as_mut_ptr().cast(),64)},4);
             assert_eq!(plan.zoom,1);zoom.mode=DEFERRED_LOCAL|PREPLANNED_ZOOM;zoom.angle_y=plan.zoom;
             mixed_frontend_down(&mut pane,&mut session);
@@ -2475,6 +2480,7 @@ mod ordered_frontend_tests {
         let mut plan=MytermPaneMousePlan::default();let mut reports=[MaybeUninit::<MytermPaneMouseReport>::uninit();64];
         for expected in [0,3]{
             assert_eq!(unsafe{myterm_pane_mouse(&mut pane,&mut session,&e,&mut plan,reports.as_mut_ptr().cast(),64)},1);assert_eq!(plan.scroll,expected);
+            assert_eq!(plan.refresh_required,if expected==0{0}else{MOUSE_REFRESH_QUEUED_SCROLL});
         }
         mixed_frontend_down(&mut pane,&mut session);
         assert_eq!(unsafe{myterm_pane_post_release(&mut pane,&mut session,GHOSTTY_KEY_F1,0)},1);
