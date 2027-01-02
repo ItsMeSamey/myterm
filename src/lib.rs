@@ -181,6 +181,7 @@ impl Wake {
 #[derive(Default)]
 struct Commands {
     input: VecDeque<u8>,
+    frontend: pane_ui::FrontendQueue,
     key_release_reserved: usize,
     input_epoch: u64, // each successful nonempty admission under the queue lock
     resize: Option<Size>,
@@ -305,6 +306,11 @@ struct Shared {
     dispatch_pending: AtomicU32,
     render_interest: AtomicBool,
     snapshot_waiting: AtomicBool,
+    frontend_rejected: AtomicBool,
+    frontend_view_scrolled: AtomicBool,
+    frontend_view_epoch: AtomicU64,
+    frontend_arm_cancel: AtomicU64,
+    frontend_mode: AtomicU32,
     render_release: AtomicU64, // epoch in high bits; low bit is pending release
     commands: Mutex<Commands>,
     size: Mutex<Size>,
@@ -333,6 +339,11 @@ impl Shared {
             dispatch_pending: AtomicU32::new(0),
             render_interest: AtomicBool::new(true),
             snapshot_waiting: AtomicBool::new(false),
+            frontend_rejected: AtomicBool::new(false),
+            frontend_view_scrolled: AtomicBool::new(false),
+            frontend_view_epoch: AtomicU64::new(0),
+            frontend_arm_cancel: AtomicU64::new(0),
+            frontend_mode: AtomicU32::new(0),
             render_release: AtomicU64::new(0),
             commands: Mutex::new(Commands::default()),
             size: Mutex::new(size),
@@ -508,7 +519,7 @@ impl Shared {
         // bytes. A pending, contended, poisoned or closing queue cannot
         // establish that the shell is idle.
         self.commands.try_lock().ok().and_then(|q|
-            (!q.closed&&q.input.is_empty()).then_some(q.input_epoch))
+            (!q.closed&&q.input.is_empty()&&q.frontend.is_empty()).then_some(q.input_epoch))
     }
     fn close_risk_with(&self, snapshot:impl FnOnce()->u32)->u32{
         let retired=||self.exited.load(Ordering::Acquire)||self.stop.load(Ordering::Acquire);
@@ -778,7 +789,9 @@ fn compact_retained_history(
 // consumed by the PTY loop, so reconcile the current intent in this
 // existing final model-lock scope. Later callers see the closed queue.
 fn close_worker_render(shared: &Shared, terminal: &Mutex<ghostty::Backend>) {
-    shared.close_commands();
+    // The worker has left its delivery loop. Close admission now, but retain
+    // outstanding physical release ownership until PTY/child handles retire.
+    mutex(&shared.commands).closed=true;
     let _snapshot_wake = SnapshotUnlockWake(shared);
     let mut term = mutex(terminal);
     term.release_hold();
@@ -801,6 +814,7 @@ fn worker(
     // No periodic idle timer when Linux pidfd is available. Poll only PTY,
     // commands and child exit; synchronized-output timeout follows VT semantics.
     let mut result = None;
+    let mut frontend_owners=pane_ui::MytermPaneUi::default();
     'run: loop {
         if shared.stop.load(Ordering::Acquire) {
             break;
@@ -811,6 +825,7 @@ fn worker(
             let mut term = mutex(&terminal);
             if shared.consume_render_release(release) { term.release_render(); }
         }
+        pane_ui::drain_frontend(&shared,&terminal,&mut frontend_owners);
         let (resize, has_input) = {
             let mut commands = mutex(&shared.commands);
             (commands.take_resize(size), !commands.input.is_empty())
@@ -845,6 +860,9 @@ fn worker(
                 ms.min(c_int::MAX as u128) as c_int
             })
             .unwrap_or(if pidfd.is_some() { -1 } else { 100 })
+        };
+        let timeout=match mutex(&shared.commands).frontend.retry_delay_ms(){
+            Some(retry) if timeout<0=>retry,Some(retry)=>timeout.min(retry),None=>timeout,
         };
         let mut fds = [
             libc::pollfd {
@@ -961,6 +979,7 @@ fn worker(
         drop(child);
     }
     drop(pidfd);
+    shared.close_commands(); // PTY closed; delivery now irrevocably impossible.
     // Reserve ownership before publishing exit: activity during the bounded
     // final PTY pass must coalesce behind it, not start a second worker.
     let _ = shared.retained_terminal.set(retained.clone());
@@ -1313,6 +1332,14 @@ pub unsafe extern "C" fn myterm_set_render_interest(session: *mut MytermSession,
     }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_take_frontend_rejected(session:*mut MytermSession)->i32{
+    unsafe{session.as_ref()}.is_some_and(|s|s.shared.frontend_rejected.swap(false,Ordering::AcqRel)) as i32
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn myterm_take_frontend_view_scrolled(session:*mut MytermSession)->i32{
+    unsafe{session.as_ref()}.is_some_and(|s|s.shared.frontend_view_scrolled.swap(false,Ordering::AcqRel)) as i32
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_input(
     session: *mut MytermSession,
     bytes: *const u8,
@@ -1352,7 +1379,9 @@ pub unsafe extern "C" fn myterm_resize(session: *mut MytermSession, cols: u32, r
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_scroll(session: *mut MytermSession, lines: i32) {
     if let Some(s) = unsafe { session.as_ref() } {
-        mutex(&s.terminal).scroll(Some(lines.clamp(-2000, 2000)));
+        let mut terminal=mutex(&s.terminal);
+        s.shared.frontend_view_epoch.fetch_add(1,Ordering::Release);
+        terminal.scroll(Some(lines.clamp(-2000, 2000)));
         s.shared.command.signal();
         s.shared.ready.signal();
     }
@@ -1360,14 +1389,18 @@ pub unsafe extern "C" fn myterm_scroll(session: *mut MytermSession, lines: i32) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_scroll_fraction(session:*mut MytermSession,numerator:u32,denominator:u32) {
     if let Some(s)=unsafe{session.as_ref()} {
-        let applied=mutex(&s.terminal).scroll_fraction(numerator,denominator);
+        let mut terminal=mutex(&s.terminal);
+        s.shared.frontend_view_epoch.fetch_add(1,Ordering::Release);
+        let applied=terminal.scroll_fraction(numerator,denominator);
         if applied {s.shared.command.signal();s.shared.ready.signal();}
     }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myterm_scroll_bottom(session: *mut MytermSession) {
     if let Some(s) = unsafe { session.as_ref() } {
-        mutex(&s.terminal).scroll(None);
+        let mut terminal=mutex(&s.terminal);
+        s.shared.frontend_view_epoch.fetch_add(1,Ordering::Release);
+        terminal.scroll(None);
         s.shared.command.signal();
         s.shared.ready.signal();
     }

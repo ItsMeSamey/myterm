@@ -472,6 +472,7 @@ pub(super) struct Backend {
     render: Option<Render>,
     keyboard: Option<Keyboard>,
     mouse: Option<MouseEncoder>,
+    #[cfg(test)] pointer_failures:u8,
     generation: u64,
     selection:HistorySelection,
     history: u32,
@@ -509,6 +510,7 @@ impl Backend {
             render: None,
             keyboard: None,
             mouse: None,
+            #[cfg(test)] pointer_failures:0,
             generation: 1,
             selection:HistorySelection::default(),
             history,
@@ -622,6 +624,7 @@ impl Backend {
         )?;
         t.limits(size.cols)?;
         t.resize(size)?;
+        t.publish_frontend_mode();
         Ok(t)
     }
     fn limits(&self, cols: u32) -> io::Result<()> {
@@ -676,6 +679,10 @@ impl Backend {
         // The terminal model may contain later, still-held bytes. A
         // boundary snapshot must not certify their selection/image owner.
         self.dirty();
+        // Commit protocol contract once after this complete model update,
+        // before publishing readiness. GUI may admit while an image/worker
+        // holds the model, but cannot see a partially parsed update.
+        self.publish_frontend_mode();
         self.observe_activity();
         let (command_finished, reset_seen, trailing_escape) =
             output_markers(bytes, self.trailing_escape);
@@ -750,6 +757,11 @@ impl Backend {
             && !term_get::<bool>(self.term, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING).unwrap_or(false)
     }
     pub(super) fn alternate_scroll(&self, lines: i32) {
+        self.prepare_alternate_scroll(lines, |bytes| self.shared.enqueue(bytes, 0));
+    }
+    /// Encode from the admission-time terminal mode exactly once. Caller
+    /// chooses the ordered byte destination without regenerating the gesture.
+    pub(super) fn prepare_alternate_scroll(&self, lines: i32, send: impl FnOnce(&[u8]) -> bool) -> bool {
         let seq = [b'\x1b', if self.mode(1) { b'O' } else { b'[' },
             if lines > 0 { b'A' } else { b'B' }];
         let count = lines.unsigned_abs().min(96) as usize;
@@ -759,17 +771,17 @@ impl Backend {
         }
         // Never emit a partial arrow sequence or a partially queued gesture.
         // A saturated PTY queue may drop the whole gesture as with wheel reports.
-        self.shared.enqueue(&bytes[..count * 3], 0);
+        send(&bytes[..count * 3])
     }
     pub(super) fn bracketed_paste(&self) -> bool {
         self.mode(2004)
     }
-    pub(super) fn focus_report(&self, gained: bool) {
+    pub(super) fn focus_report(&self, gained: bool) -> bool {
         if self.mode(1004) {
             // Protocol responses retain the reserved queue even if an
             // ordinary clipboard/key input has filled the normal budget.
-            self.shared.enqueue(if gained { b"\x1b[I" } else { b"\x1b[O" }, RESPONSE_LIMIT);
-        }
+            self.shared.enqueue(if gained { b"\x1b[I" } else { b"\x1b[O" }, RESPONSE_LIMIT)
+        } else { true }
     }
     pub(super) fn display_offset(&self) -> u64 {
         term_get::<GhosttyTerminalScrollbar>(self.term, GHOSTTY_TERMINAL_DATA_SCROLLBAR)
@@ -929,18 +941,20 @@ impl Backend {
         }
     }
     pub(super) fn modes(&self) -> u32 {
+        self.shared.frontend_mode.load(Ordering::Acquire)
+    }
+    fn publish_frontend_mode(&self){
+        self.shared.frontend_mode.store(self.read_mode_bits(),Ordering::Release);
+    }
+    fn read_mode_bits(&self) -> u32 {
         let alt = term_get::<GhosttyTerminalScreen>(self.term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN)
             == Some(GHOSTTY_TERMINAL_SCREEN_ALTERNATE);
+        let x10=self.mode(9);let normal=self.mode(1000);let button=self.mode(1002);let any=self.mode(1003);
         let flags = [
-            self.mode(1),
-            self.mode(66),
-            self.mode(2004),
-            alt,
-            self.mode(9) || self.mode(1000),
-            self.mode(1002),
-            self.mode(1003),
-            self.mode(1006),
-            self.mode(1004),
+            self.mode(1),self.mode(66),self.mode(2004),alt,
+            x10||normal,button,any,self.mode(1006),self.mode(1004),
+            x10,self.mode(1005),self.mode(1015),self.mode(1016),
+            self.mode(1007)&&alt&&!(x10||normal||button||any),
         ];
         flags
             .into_iter()
@@ -3123,6 +3137,7 @@ impl MouseEncoder {
     fn encode(
         &mut self,
         terminal: GhosttyTerminal,
+        contract: Option<(GhosttyMouseTrackingMode,GhosttyMouseFormat)>,
         action: u32,
         button: u32,
         mods: u16,
@@ -3133,10 +3148,10 @@ impl MouseEncoder {
         send: impl FnOnce(&[u8]) -> bool,
     ) -> i32 {
         let result = (|| unsafe {
-            checked(ghostty_mouse_encoder_set_from_terminal(
-                self.encoder,
-                terminal,
-            ))?;
+            if let Some((tracking,format))=contract{
+                checked(ghostty_mouse_encoder_set(self.encoder,GHOSTTY_MOUSE_ENCODER_OPT_EVENT,(&tracking as *const GhosttyMouseTrackingMode).cast()))?;
+                checked(ghostty_mouse_encoder_set(self.encoder,GHOSTTY_MOUSE_ENCODER_OPT_FORMAT,(&format as *const GhosttyMouseFormat).cast()))?;
+            }else{checked(ghostty_mouse_encoder_set_from_terminal(self.encoder,terminal))?;}
             checked(ghostty_mouse_encoder_set(
                 self.encoder,
                 GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
@@ -3205,6 +3220,50 @@ impl Backend {
         cell_width: u32,
         cell_height: u32,
     ) -> i32 {
+        let shared = self.shared.clone();
+        self.prepare_mouse(action, button, mods, pressed, x, y, cell_width, cell_height,
+            |bytes| shared.enqueue(bytes, if action == GHOSTTY_MOUSE_ACTION_RELEASE { RESPONSE_LIMIT } else { 0 }))
+    }
+    pub(super) fn pointer_encode_contract(&mut self,mode:u32,cols:u32,rows:u32,w:u32,h:u32,
+        action:u32,button:u32,mods:u16,pressed:bool,x:f32,y:f32,send:impl FnOnce(&[u8])->bool)->i32{
+        #[cfg(test)]
+        if self.pointer_failures!=0{self.pointer_failures-=1;return -1;}
+        if action>2||button>11||!x.is_finite()||!y.is_finite()||cols==0||cols>512||rows==0||rows>256||w==0||w>4096||h==0||h>4096{return -1;}
+        let tracking=if mode&(1<<6)!=0{GHOSTTY_MOUSE_TRACKING_ANY}
+            else if mode&(1<<5)!=0{GHOSTTY_MOUSE_TRACKING_BUTTON}
+            else if mode&(1<<9)!=0{GHOSTTY_MOUSE_TRACKING_X10}
+            else if mode&(1<<4)!=0{GHOSTTY_MOUSE_TRACKING_NORMAL}
+            else{GHOSTTY_MOUSE_TRACKING_NONE};
+        let format=if mode&(1<<12)!=0{GHOSTTY_MOUSE_FORMAT_SGR_PIXELS}
+            else if mode&(1<<7)!=0{GHOSTTY_MOUSE_FORMAT_SGR}
+            else if mode&(1<<11)!=0{GHOSTTY_MOUSE_FORMAT_URXVT}
+            else if mode&(1<<10)!=0{GHOSTTY_MOUSE_FORMAT_UTF8}
+            else{GHOSTTY_MOUSE_FORMAT_X10};
+        if tracking==GHOSTTY_MOUSE_TRACKING_NONE{self.reset_mouse_encoder();return 0;}
+        if self.mouse.is_none(){let Ok(mouse)=MouseEncoder::new()else{return -1;};self.mouse=Some(mouse);}
+        let g=GhosttyMouseEncoderSize{size:size_of::<GhosttyMouseEncoderSize>(),screen_width:cols*w,screen_height:rows*h,cell_width:w,cell_height:h,..Default::default()};
+        self.mouse.as_mut().unwrap().encode(self.term,Some((tracking,format)),action,button,mods,pressed,x,y,&g,send)
+    }
+    #[cfg(test)]
+    pub(super) fn fail_next_pointer_encoding(&mut self){self.pointer_failures+=1;}
+    pub(super) fn reset_mouse_encoder(&mut self) {
+        if let Some(mouse)=&mut self.mouse { unsafe{ghostty_mouse_encoder_reset(mouse.encoder);} }
+    }
+    /// Encode once against the present terminal/encoder mode. The callback
+    /// captures the exact bytes for FIFO admission; retry must never encode
+    /// again (the encoder's last-cell cache is stateful).
+    pub(super) fn prepare_mouse(
+        &mut self,
+        action: u32,
+        button: u32,
+        mods: u16,
+        pressed: bool,
+        x: f32,
+        y: f32,
+        cell_width: u32,
+        cell_height: u32,
+        send: impl FnOnce(&[u8]) -> bool,
+    ) -> i32 {
         if action > 2
             || button > 11
             || !x.is_finite()
@@ -3239,9 +3298,8 @@ impl Backend {
             cell_height,
             ..Default::default()
         };
-        let shared = &self.shared;
         self.mouse.as_mut().unwrap().encode(
-            self.term,
+            self.term,None,
             action,
             button,
             mods,
@@ -3249,16 +3307,7 @@ impl Backend {
             x,
             y,
             &geometry,
-            |bytes| {
-                shared.enqueue(
-                    bytes,
-                    if action == GHOSTTY_MOUSE_ACTION_RELEASE {
-                        RESPONSE_LIMIT
-                    } else {
-                        0
-                    },
-                )
-            },
+            send,
         )
     }
 }
@@ -3422,6 +3471,12 @@ impl Backend {
         text: &[u8],
         admission: KeyAdmission,
     ) -> i32 {
+        self.key_input_admitted_view(action,key,mods,consumed,unshifted,text,admission,true)
+    }
+    pub(super) fn key_input_admitted_view(
+        &mut self,action:u32,key:u32,mods:u16,consumed:u16,unshifted:u32,text:&[u8],
+        admission:KeyAdmission,follow_view:bool,
+    )->i32 {
         if action > 2
             || (admission == KeyAdmission::ReleaseOwner && (action != GHOSTTY_KEY_ACTION_RELEASE || !text.is_empty()))
             || (admission == KeyAdmission::NewOwner && action == GHOSTTY_KEY_ACTION_RELEASE)
@@ -3478,7 +3533,7 @@ impl Backend {
                 | GHOSTTY_KEY_NUM_LOCK
                 | GHOSTTY_KEY_SCROLL_LOCK
         );
-        if rc == 1 && had_bytes && !modifier && action != GHOSTTY_KEY_ACTION_RELEASE as u32 {
+        if follow_view && rc == 1 && had_bytes && !modifier && action != GHOSTTY_KEY_ACTION_RELEASE as u32 {
             let active=term_get::<bool>(self.term,GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE);
             self.follow_key_viewport(active);
         }

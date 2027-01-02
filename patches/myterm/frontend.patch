@@ -1,14 +1,18 @@
 --- a/main.cpp
 +++ b/main.cpp
-@@ -16,6 +16,7 @@
+@@ -14,8 +14,11 @@
+ #include "clipboard_pane_lease.hpp"
+ 
  #include <string_view>
++#include <deque>
++#include <QScopeGuard>
  #include <QAction>
  #include <QApplication>
 +#include <QCommonStyle>
  #include <QByteArray>
  #include <QClipboard>
  #include <QCommandLineParser>
-@@ -276,9 +277,20 @@
+@@ -276,9 +279,20 @@
          else ++it;
      }
  }
@@ -30,7 +34,32 @@
      normal.setStyleHint(QFont::Monospace);
      normal.setFixedPitch(true);
      normal.setKerning(false);
-@@ -442,7 +454,7 @@
+@@ -397,6 +411,8 @@
+                 // Drain the edge even for hidden panes. Hidden panes retain the
+                 // terminal model/PTY, but allocate no UI grid.
+                 myterm_drain(session_.get());
++                if(myterm_take_frontend_rejected(session_.get()))QApplication::beep();
++                if(myterm_take_frontend_view_scrolled(session_.get())&&isVisible()&&!visualSuspended_)queuedScrollThumb_=true;
+                 dispatchNotices();dispatchClipboard();dispatchTitle();
+                 // This atomic getter does not inspect output or poll /proc.
+                 // One final worker readiness edge announces child retirement.
+@@ -411,6 +427,7 @@
+                     armReleasedWorkerCacheRetry();
+                 }
+                 snapshotDirty_=true;exitFooterRetry_.readiness();
++                retryLocalMouse();
+                 if(visualSuspended_)return;
+                 if(isVisible()){
+                     if(refreshCallback_)refreshCallback_();
+@@ -434,6 +451,7 @@
+     // returns, but queued input and notifier work must not survive retirement.
+     void retire() {
+         if(retired_)return;
++        finishMouseGesture(); // enqueue owned releases before explicit session stop
+         retired_=true;
+         selectionScrollTimer_.stop();hideScrollThumb();
+         if(notifier_)notifier_->setEnabled(false);
+@@ -442,7 +460,7 @@
          if(session_){myterm_set_render_interest(session_.get(),false);myterm_stop(session_.get());}
          snapshotDirty_=false;
          graphemes_.reset();livePreview_=false;
@@ -39,7 +68,7 @@
          run_.clear();glyph_.clear();
          attachmentStore_.close();
          if(contextMenu_)contextMenu_->close();
-@@ -542,7 +554,7 @@
+@@ -542,7 +560,7 @@
          if(suspended){
              finishMouseGesture();selectionScrollTimer_.stop();hideScrollThumb();
              // Keep logical selection and PTY state. Only release GUI data.
@@ -48,7 +77,7 @@
              run_.clear();glyph_.clear();
              pruneFontSets();imageRevision_=0;snapshotDirty_=true;
              if(session_)requestRenderRelease();
-@@ -1652,6 +1664,11 @@
+@@ -1652,6 +1670,11 @@
          if(!wait(u"IMG_READY")){fprintf(stderr,"static image fixture not ready: image=%u revision=%llu text=%s\n",meta_.has_images,(unsigned long long)imageRevision_,visibleText().toUtf8().constData());return false;}
          const auto revision=imageRevision_;
          QImage old(size(),QImage::Format_ARGB32_Premultiplied);old.fill(Qt::black);
@@ -60,7 +89,7 @@
          {QPainter p(&old);paintContents(p,QRegion(rect()));}
          const QPoint pixel(margin+cellWidth_+cellWidth_/2,margin+2*cellHeight_+cellHeight_/2);
          auto red=old.pixelColor(pixel);
-@@ -1681,6 +1698,34 @@
+@@ -1681,6 +1704,34 @@
          const auto green=replaced.pixelColor(pixel);
          const bool exact=full==replaced&&green.green()>200&&green.red()<30;
          fprintf(stderr,"Changed image bounds parity=%d dirty=%dx%d / %dx%d, bg=%zu/%zu fg=%zu/%zu\n",int(exact),dirty.boundingRect().width(),dirty.boundingRect().height(),width(),height(),replacedPartial.bgCells,replacedFull.bgCells,replacedPartial.fgCells,replacedFull.fgCells);
@@ -95,7 +124,7 @@
          sendInput("\n",false);
          return exact&&replacedPartial.bgCells<replacedFull.bgCells&&replacedPartial.fgCells<replacedFull.fgCells;
      }
-@@ -1842,11 +1887,17 @@
+@@ -1842,11 +1893,17 @@
  #endif
      bool pasteForCodex() {
          if (retired_ || !session_ || !myterm_foreground_codex(session_.get())) return false;
@@ -116,18 +145,66 @@
              if (data.isEmpty()) continue;
              using codex_attachments::Result;
              const auto result=attachmentStore_.append(data,format.section('/',1),
-@@ -1955,7 +2006,10 @@
+@@ -1872,11 +1929,10 @@
+         paste(); return true;
+     }
+ 
+-    bool sendInput(const QByteArray &bytes, bool returnToBottom = true) {
++    bool sendInput(const QByteArray &bytes, bool returnToBottom = true, bool clear = false) {
+         if (!ready() || exited() || bytes.isEmpty()) return false;
+-        int rc=myterm_pane_input(paneUi_.get(),session_.get(),reinterpret_cast<const uint8_t*>(bytes.constData()),size_t(bytes.size()),returnToBottom,meta_.display_offset);
++        int rc=myterm_pane_post_raw(session_.get(),reinterpret_cast<const uint8_t*>(bytes.constData()),size_t(bytes.size()),returnToBottom,clear);
+         if(!rc){QApplication::beep();return false;}
+-        if(rc==2)refresh();
+         return true;
+     }
+ 
+@@ -1953,18 +2009,28 @@
+         myterm_ui_bytes_free(bytes);
+     }
      void paste(QClipboard::Mode source = QClipboard::Clipboard) {
-         if(retired_)return;
-         syncPending();
+-        if(retired_)return;
+-        syncPending();
+-        const auto text=QApplication::clipboard()->text(source);
++        if(retired_||!session_)return;
 +        const QPointer<TerminalView> alive(this);
++        auto *const recipient=session_.get();
++        const auto token=myterm_pane_reserve_paste(recipient);
++        if(!token){QApplication::beep();return;}
++        // Reserve before any possibly reentrant platform clipboard read.
++        // Worker independently expires unresolved intent after 2 seconds.
++        auto cancel=qScopeGuard([&]{if(alive&&alive->session_.get()==recipient)myterm_pane_resolve_paste(recipient,token,nullptr,0);});
 +        const auto epoch=++pasteEpoch_;
-         const auto text=QApplication::clipboard()->text(source);
-+        if(!alive||retired_||epoch!=pasteEpoch_)return;
++        QString text;
++        try{text=QApplication::clipboard()->text(source);}
++        catch(...){if(alive)QApplication::beep();return;}
++        if(!alive||retired_||session_.get()!=recipient||epoch!=pasteEpoch_)return;
          if(text.size()>maxPasteBytes){QApplication::beep();return;}
          const auto utf8=text.toUtf8();
-         if(utf8.isEmpty())return;
-@@ -2271,11 +2325,12 @@
+-        if(utf8.isEmpty())return;
+-        if(!submitPaste(utf8))QApplication::beep();
++        const int resolved=myterm_pane_resolve_paste(recipient,token,reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()));
++        cancel.dismiss();
++        if(resolved==0)QApplication::beep();
+     }
+     bool submitPaste(const QByteArray &utf8){
+         if(retired_||utf8.isEmpty())return false;
+-        const int rc=myterm_pane_paste(paneUi_.get(),session_.get(),reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()));
+-        if(rc==2)refresh();
++        const int rc=myterm_pane_post_paste(session_.get(),reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()));
+         return rc!=0;
+     }
+ 
+@@ -2249,7 +2315,7 @@
+         if(event->type()==QEvent::UngrabMouse){if(scrollDragging_)hideScrollThumb();finishMouseGesture();}
+         if(event->type()==QEvent::ContextMenu) {
+             auto *menu=static_cast<QContextMenuEvent*>(event);
+-            syncPending();
++            syncInputPending();
+             if(menu->reason()==QContextMenuEvent::Mouse) {
+                 const bool owned=myterm_pane_context_owned(paneUi_.get(),meta_.mode,meta_.exited,modBits(menu->modifiers()));
+                 if(owned){event->accept();return true;}
+@@ -2271,11 +2337,12 @@
      }
  
      void hideEvent(QHideEvent *event) override {
@@ -141,7 +218,7 @@
          run_.clear();glyph_.clear();
          graphemes_.reset();
          meta_ = {};exitFooterRetry_.clear();
-@@ -2294,23 +2349,43 @@
+@@ -2294,38 +2361,58 @@
          refresh();
      }
  
@@ -167,29 +244,123 @@
 +
      void focusInEvent(QFocusEvent *event) override {
          if(retired_){QWidget::focusInEvent(event);return;}
-         syncPending();
+-        syncPending();
 -        QWidget::focusInEvent(event);
++        syncInputPending();
 +        // QWidget defaults to update() on focus changes. Only our cursor uses focus.
          if(focusCallback_)focusCallback_();
-         myterm_pane_focus_report(session_.get(),1);
+-        myterm_pane_focus_report(session_.get(),1);
 -        schedulePaint();
++        if(session_&&!myterm_pane_post_focus(paneUi_.get(),session_.get(),1)&&!exited())QApplication::beep();
 +        repaintFocusCursor();
      }
  
      void focusOutEvent(QFocusEvent *event) override {
 +        ++pasteEpoch_;
          if(retired_){QWidget::focusOutEvent(event);return;}
-         syncPending();
+-        syncPending();
++        syncInputPending();
          if(scrollDragging_)hideScrollThumb();finishMouseGesture();
-         myterm_pane_release_keys(paneUi_.get(),session_.get());
-         myterm_pane_focus_report(session_.get(),0);
+-        myterm_pane_release_keys(paneUi_.get(),session_.get());
+-        myterm_pane_focus_report(session_.get(),0);
 -        QWidget::focusOutEvent(event);
 -        schedulePaint();
++        if(session_&&!myterm_pane_post_focus(paneUi_.get(),session_.get(),0)&&!exited())QApplication::beep();
 +        repaintFocusCursor();
      }
  
      bool focusNextPrevChild(bool) override { return false; }
-@@ -2502,6 +2577,21 @@
+ 
+     void keyPressEvent(QKeyEvent *event) override {
+-        syncPending();const auto mods=event->modifiers();updatePointer(mods);
++        syncInputPending();const auto mods=event->modifiers();updatePointer(mods);
++        const bool childExited=exited()||(session_&&myterm_worker_exited(session_.get()));
+         const auto bits=modBits(mods);
+         const bool keypad=mods.testFlag(Qt::KeypadModifier), backtab=event->key()==Qt::Key_Backtab;
+         const auto text=event->text();
+-        const auto k=termKey(*event,text,myterm_pane_right_mods(paneUi_.get()),false,meta_.exited);
++        const auto k=termKey(*event,text,myterm_pane_right_mods(paneUi_.get()),false,childExited);
+         const uint32_t key=k.logical,scalar=event->key()>=0&&event->key()<=0x10ffff?uint32_t(event->key()):0;
+         if(event->spontaneous()&&!event->isAutoRepeat()&&!myterm_pane_modifier_only(key)&&clipboardInput_)clipboardInput_();
+         const auto policy=k.policy;
+         switch(policy){
+-        case MYTERM_PANE_CLOSE_EXIT: if(!event->isAutoRepeat()&&exited()&&exitCallback_)exitCallback_();event->accept();return;
++        case MYTERM_PANE_CLOSE_EXIT: if(!event->isAutoRepeat()&&childExited&&exitCallback_)exitCallback_();event->accept();return;
+         case MYTERM_PANE_GROUP_NEXT:case MYTERM_PANE_GROUP_PREV:if(groupCallback_){if(!event->isAutoRepeat())groupCallback_(policy==MYTERM_PANE_GROUP_PREV?-1:1);event->accept();return;}break;
+         case MYTERM_PANE_OVERVIEW:if(zoomCallback_){if(!event->isAutoRepeat())zoomCallback_();event->accept();return;}break;
+         case MYTERM_PANE_CODEX_PASTE:if(pasteForCodex()){event->accept();return;}break;
+@@ -2337,22 +2424,23 @@
+         case MYTERM_PANE_IGNORE_EXIT:event->accept();return;
+         default:break;
+         }
+-        if(exited()){event->accept();return;}
+-        if(!event->key()&&text.size()>1){if(sendInput(text.toUtf8()))clearSelectionDamage();event->accept();return;}
++        if(childExited){event->accept();return;}
++        if(!event->key()&&text.size()>1){sendInput(text.toUtf8(),true,true);event->accept();return;}
+         const QByteArray original=k.text_kind==MYTERM_NATIVE_TEXT_ORIGINAL?text.toUtf8():QByteArray{};
+         const auto *protocolText=k.text_kind==MYTERM_NATIVE_TEXT_SYNTHESIZED
+             ?k.text_bytes:reinterpret_cast<const uint8_t*>(original.constData());
+         const size_t protocolLen=k.text_kind==MYTERM_NATIVE_TEXT_SYNTHESIZED?k.text_len:size_t(original.size());
+-        if(session_&&(k.key||protocolLen)){
+-            int rc=myterm_pane_key_send(paneUi_.get(),session_.get(),event->isAutoRepeat()?2:1,k.key,k.mods,k.consumed,k.base,protocolText,protocolLen);
+-            if(rc>=0){if(rc>0){if(!myterm_pane_modifier_only(key))clearSelectionDamage();}else QApplication::beep();event->accept();return;}
+-            if(myterm_kitty_keyboard_flags(session_.get())){event->accept();return;}
+-        }
+         const auto utf8=k.text_kind==MYTERM_NATIVE_TEXT_ORIGINAL?original:text.toUtf8();
+-        auto bytes=myterm_pane_legacy_key(key,scalar,bits,meta_.mode,backtab,keypad,reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()));
+-        if(bytes.len){if(sendInput(QByteArray::fromRawData(reinterpret_cast<const char*>(bytes.ptr),qsizetype(bytes.len))))clearSelectionDamage();event->accept();}
+-        else QWidget::keyPressEvent(event);
+-        myterm_ui_bytes_free(bytes);
++        if(session_&&(k.key||protocolLen||key||scalar||!utf8.isEmpty())){
++            // Preserve normalized protocol and legacy intent, not encoded bytes
++            // from a stale render snapshot. Existing PTY worker decides encoding.
++            const int rc=myterm_pane_post_key(paneUi_.get(),session_.get(),event->isAutoRepeat()?2:1,
++                k.key,k.mods,k.consumed,k.base,protocolText,protocolLen,key,scalar,bits,backtab,keypad,
++                reinterpret_cast<const uint8_t*>(utf8.constData()),size_t(utf8.size()));
++            if(!rc)QApplication::beep();
++            event->accept();return;
++        }
++        QWidget::keyPressEvent(event);
+     }
+     void keyReleaseEvent(QKeyEvent *event) override {
+         auto mods=event->modifiers();
+@@ -2361,12 +2449,13 @@
+         updatePointer(mods);
+         if(event->isAutoRepeat()){event->accept();return;}
+         const auto k=termKey(*event,{},myterm_pane_right_mods(paneUi_.get()),true);
+-        if(myterm_pane_key_release(paneUi_.get(),session_.get(),k.key,k.mods)){event->accept();return;}
++        const int rc=myterm_pane_post_release(paneUi_.get(),session_.get(),k.key,k.mods);
++        if(rc){if(rc<0&&!exited())QApplication::beep();event->accept();return;}
+         QWidget::keyReleaseEvent(event);
+     }
+     void inputMethodEvent(QInputMethodEvent *event) override {
+         if(event->spontaneous()&&!event->commitString().isEmpty()&&clipboardInput_)clipboardInput_();
+-        if (!exited() && !event->commitString().isEmpty() && sendInput(event->commitString().toUtf8())) clearSelectionDamage();
++        if (!exited() && !event->commitString().isEmpty()) sendInput(event->commitString().toUtf8(),true,true);
+         event->accept();
+     }
+ 
+@@ -2379,7 +2468,7 @@
+     }
+ 
+     bool beginThumbDrag(QMouseEvent *e){
+-        if(scrollThumbVisible_)syncPending();
++        if(scrollThumbVisible_)syncInputPending();
+         if(!scrollThumbVisible_||e->button()!=Qt::LeftButton||e->position().x()<width()-7||e->position().y()>=scrollTrackHeight()||!meta_.history_size||
+            !myterm_pane_scroll_thumb_allowed(paneUi_.get(),meta_.mode,meta_.exited,modBits(e->modifiers())))return false;
+         auto thumb=scrollThumbRect();
+@@ -2430,8 +2519,8 @@
+         QWidget::timerEvent(e);
+     }
+     void wheelEvent(QWheelEvent *e) override {
+-        syncPending();if(!ready())return;
+-        static_assert(sizeof(MytermPaneMouseEvent)==96&&offsetof(MytermPaneMouseEvent,x)==40,"mouse event ABI");
++        syncInputPending();if(!ready())return;
++        static_assert(sizeof(MytermPaneMouseEvent)==104&&offsetof(MytermPaneMouseEvent,x)==40,"mouse event ABI");
+         auto m=mouseEventBase(5,e->position(),e->modifiers());
+         m.angle_x=e->angleDelta().x();m.angle_y=e->angleDelta().y();m.pixel_x=e->pixelDelta().x();m.pixel_y=e->pixelDelta().y();
+         // Native continuous Wayland axes carry SynthesizedBySystem;
+@@ -2502,6 +2591,21 @@
          baseline_ = fontSet_->baseline;
      }
  
@@ -211,7 +382,7 @@
      struct ImageContext {
          QPainter &painter;
          QRectF grid;
-@@ -2511,6 +2601,8 @@
+@@ -2511,6 +2615,8 @@
  #ifdef MYTERM_QA_FIXTURES
          PaintWork *work=nullptr;
  #endif
@@ -220,7 +391,7 @@
      };
      static void visitImage(void *opaque, const MytermImage *image) noexcept {
          if (!opaque || !image || !image->pixels || !image->width || !image->height
-@@ -2538,6 +2630,19 @@
+@@ -2538,6 +2644,19 @@
                            image->dest_w * ctx.logicalPerPixelX, image->dest_h * ctx.logicalPerPixelY);
          const QRectF gridVisible=dest.intersected(ctx.grid);
          if(gridVisible.isEmpty())return;
@@ -240,7 +411,7 @@
          // Keep the original image origin and scaling. A logical-pixel fringe
          // is conservative at fractional DPR and nearest-sample boundaries.
          QRectF visible=gridVisible;
-@@ -2593,6 +2698,18 @@
+@@ -2593,6 +2712,18 @@
  #endif
      ) {
          if (!session_ || !meta_.cols || !meta_.rows || !meta_.has_images) return true;
@@ -259,7 +430,7 @@
          const QRectF grid(margin, margin, meta_.cols * cellWidth_, meta_.rows * cellHeight_);
          painter.save();
          painter.setClipRect(grid, Qt::IntersectClip);
-@@ -2603,9 +2720,26 @@
+@@ -2603,9 +2734,26 @@
                               ,work
  #endif
          };
@@ -286,7 +457,7 @@
          if(!stable){
              // A PTY mutation between snapshot and a paint layer must never
              // leave partial pixels from an unexpected image generation.
-@@ -2613,8 +2747,11 @@
+@@ -2613,8 +2761,11 @@
              if(!imageRecoveryQueued_){
                  imageRecoveryQueued_=true;
                  QTimer::singleShot(0,this,[this]{
@@ -300,18 +471,38 @@
                  });
              }
          }
-@@ -2712,9 +2849,9 @@
+@@ -2640,6 +2791,12 @@
+         }
+     }
+ 
++    void syncInputPending() {
++        // Input must never wait for the worker's model lock. A busy snapshot
++        // keeps the existing visual state; ordered input uses the live model
++        // when the worker consumes it. Worker exit is checked atomically.
++        if(snapshotDirty_&&!visualSuspended_)refresh(true,true);
++    }
+     void syncPending() {
+         if(!snapshotDirty_)return;
+         if(visualSuspended_&&ready()){
+@@ -2709,12 +2866,16 @@
+         const MytermSelection nextSelection{current.selection_visible,current.selection_first,current.selection_last};
+         const QRegion selectionDamage=(geometry||moved)?QRegion{}:selectionChange(nextSelection);
+         selection_=nextSelection;
++        if(previous.selection_state&&!current.selection_state){
++            myterm_pane_retire_local_selection(paneUi_.get());selectionScrollTimer_.stop();
++        }
          cells_.resize(required);
          if(cells_.capacity()>8192 && cells_.capacity()>required*3)std::vector<MytermCell>(cells_).swap(cells_);
          const auto imageRevision=graphics.revision;
 +        if(coverage_.revision&&coverage_.revision!=imageRevision)coverage_={};
          meta_=current;imageRevision_=imageRevision;updatePointer(QApplication::keyboardModifiers());
++        if(queuedScrollThumb_){queuedScrollThumb_=false;showScrollThumb();}
          QRegion damage=selectionDamage;
 -        const auto rowDamage=[&](uint32_t y){if(y<current.rows)damage+=QRect(0,margin+int(y)*cellHeight_,width(),cellHeight_);};
          const auto oldBg=defaultBg_;defaultBg_=rgb(current.default_bg);
          const bool imagesChanged=(current.has_images||previous.has_images)&&
              (current.has_images!=previous.has_images||!imageRevision||imageRevision!=previousImage);
-@@ -2735,24 +2872,18 @@
+@@ -2735,24 +2896,18 @@
                            "cursor color snapshot ABI");
              if(current.cursor_row!=previous.cursor_row||current.cursor_col!=previous.cursor_col||current.cursor_shape!=previous.cursor_shape
                      ||current.cursor_color!=previous.cursor_color){
@@ -345,7 +536,7 @@
          if(repaint)schedulePaint(damage);
      }
  
-@@ -2817,6 +2948,26 @@
+@@ -2817,6 +2972,26 @@
      QRegion rangeRows(std::pair<size_t,size_t> range) const {
          if(!meta_.cols)return {};
          const int first=int(range.first/meta_.cols),last=int(range.second/meta_.cols);
@@ -372,7 +563,127 @@
          return QRegion(QRect(0,margin+first*cellHeight_,width(),(last-first+1)*cellHeight_));
      }
  #ifdef MYTERM_QA_FIXTURES
-@@ -2933,7 +3084,11 @@
+@@ -2907,46 +3082,126 @@
+     static uint32_t modBits(Qt::KeyboardModifiers m){return (m.testFlag(Qt::ShiftModifier)?1:0)|(m.testFlag(Qt::ControlModifier)?2:0)|(m.testFlag(Qt::AltModifier)?4:0)|(m.testFlag(Qt::MetaModifier)?8:0);}
+     MytermPaneMouseEvent mouseEventBase(uint32_t kind,QPointF pos,Qt::KeyboardModifiers mods)const{
+         MytermPaneMouseEvent m{};m.kind=kind;m.mods=modBits(mods);m.mode=meta_.mode;m.exited=meta_.exited;m.display_offset=meta_.display_offset;
+-        m.cols=meta_.cols;m.rows=meta_.rows;m.x=pos.x()-margin;m.y=pos.y()-margin;m.cell_w=std::max(1,cellWidth_);m.cell_h=std::max(1,cellHeight_);
++        m.cols=meta_.cols;m.rows=meta_.rows;m.x=pos.x()-margin;m.y=pos.y()-margin;m.cell_w=std::max(1,cellWidth_);m.cell_h=std::max(1,cellHeight_);m.protocol_cell_w=std::max(1,sentCellWidth_);m.protocol_cell_h=std::max(1,sentCellHeight_);
+         m.double_click_ms=QApplication::doubleClickInterval();m.drag_distance=QApplication::startDragDistance();m.generation=meta_.generation;return m;
+     }
+     bool mouseEventPlan(uint32_t kind,QMouseEvent *e){
+-        syncPending();
++        syncInputPending();
+         if((kind==1||kind==2)&&exitFooterRect().contains(e->position().toPoint()))return true;
+         auto m=mouseEventBase(kind,e->position(),e->modifiers());m.button=uint32_t(e->button());m.buttons=uint32_t(e->buttons().toInt());
+         const bool handled=runMousePlan(m);updatePointer(e->modifiers());return handled;
+     }
+-    void finishMouseGesture(){if(!retired_)runMousePlan(mouseEventBase(6,{},QApplication::keyboardModifiers()));}
+-    bool runMousePlan(MytermPaneMouseEvent m){
++    std::deque<MytermPaneMouseEvent> deferredLocalMouse_;
++    uint32_t deferredLocalButtons_=0;
++    bool retryingLocalMouse_=false;
++    void deferLocalMouse(MytermPaneMouseEvent m){
++        constexpr uint32_t local=1u<<31,captured=1u<<30;
++        m.mode|=local;
++        if(m.kind==3&& !deferredLocalMouse_.empty()&&deferredLocalMouse_.back().kind==3){
++            deferredLocalButtons_&=m.buttons;deferredLocalMouse_.back()=m;return;
++        }
++        if(deferredLocalMouse_.size()>=512&&m.kind!=6&&!(m.kind==4&&deferredLocalMouse_.size()<1024)){QApplication::beep();return;}
++        if(m.kind==1||m.kind==2)deferredLocalButtons_|=m.button;
++        else if(m.kind==4)deferredLocalButtons_&=~m.button;
++        else if(m.kind==3)deferredLocalButtons_&=m.buttons;
++        else if(m.kind==6)deferredLocalButtons_=0;
++        const bool middle=(m.kind==1||m.kind==2)&&m.button==uint32_t(Qt::MiddleButton)&&!(m.mode&captured);
++        if(middle)m.mode|=captured;
++        deferredLocalMouse_.push_back(m);
++        // Clipboard wire intent is accepted now, not when delayed visual
++        // local button state plays back. The marker forbids a duplicate paste.
++        if(middle)paste(QApplication::clipboard()->supportsSelection()?QClipboard::Selection:QClipboard::Clipboard);
++    }
++    void retryLocalMouse(){
++        if(retryingLocalMouse_||retired_)return;
++        retryingLocalMouse_=true;
++        while(!deferredLocalMouse_.empty()){
++            syncInputPending();
++            auto m=deferredLocalMouse_.front();deferredLocalMouse_.pop_front();
++            if(meta_.cols&&meta_.rows){
++                m.generation=meta_.generation;m.cols=meta_.cols;m.rows=meta_.rows;m.mode=meta_.mode|(m.mode&((1u<<31)|(1u<<30)|(1u<<29)|(1u<<28)));m.exited=meta_.exited;m.display_offset=meta_.display_offset;
++                m.cell_w=std::max(1,cellWidth_);m.cell_h=std::max(1,cellHeight_);
++                m.protocol_cell_w=std::max(1,sentCellWidth_);m.protocol_cell_h=std::max(1,sentCellHeight_);
++            }
++            if(!runMousePlan(m,true)){deferredLocalMouse_.push_front(m);break;}
++        }
++        retryingLocalMouse_=false;
++    }
++    void finishMouseGesture(){
++        if(retired_)return;
++        auto m=mouseEventBase(6,{},QApplication::keyboardModifiers());
++        // The live app owner releases immediately into the global FIFO.
++        // Complete local actions already deferred retain their order; the
++        // deferred finish then cancels only any still-open local Arm.
++        runMousePlan(m);
++        if(!deferredLocalMouse_.empty()){
++            m.mode|=1u<<31;
++            if(deferredLocalMouse_.back().kind!=6)deferLocalMouse(m);
++            deferredLocalButtons_=0;
++        }
++    }
++    bool runMousePlan(MytermPaneMouseEvent m,bool retry=false){
++        if(!retry&&m.kind!=6&&session_){
++            const uint32_t route=myterm_pane_pointer_route(paneUi_.get(),session_.get(),m.kind,m.mods);
++            const bool localChain=deferredLocalButtons_!=0;
++            const bool app=!localChain&&(route&(1u<<31));
++            // Pure wheels can be logically planned before older visual-only
++            // zooms replay. Never bypass an actual deferred selection chain.
++            const bool visualOnlyWheel=m.kind==5&&!localChain&&!app&&std::all_of(deferredLocalMouse_.begin(),deferredLocalMouse_.end(),[](const auto &v){
++                return (v.kind==5&&(v.mode&(1u<<29)))||v.kind==6;
++            });
++            if(!deferredLocalMouse_.empty()&&!app&&!visualOnlyWheel){deferLocalMouse(m);return true;}
++            // Independent app gesture after completed/deferred local wheel
++            // goes through the real FIFO immediately with committed mode.
++            m.mode=route&~(1u<<31);
++            if(visualOnlyWheel&&!deferredLocalMouse_.empty())m.mode|=1u<<28;
++        }
+         MytermPaneMousePlan plan{};std::array<MytermPaneMouseReport,64> reports;
+         int rc=0;
+         for(int attempt=0;attempt<3;++attempt){
+             rc=myterm_pane_mouse(paneUi_.get(),session_.get(),&m,&plan,reports.data(),reports.size());
+             if(rc>=0)break;
+-            refresh();
+-            m.generation=meta_.generation;m.cols=meta_.cols;m.rows=meta_.rows;m.mode=meta_.mode;m.exited=meta_.exited;m.display_offset=meta_.display_offset;
+-            m.cell_w=std::max(1,cellWidth_);m.cell_h=std::max(1,cellHeight_);
+-        }
+-        if(rc<0){if(m.kind==4||m.kind==7)finishMouseGesture();return true;}
+-        if(!rc)return false;
++            refresh(true,true);
++            m.generation=meta_.generation;m.cols=meta_.cols;m.rows=meta_.rows;m.mode=meta_.mode|(m.mode&((1u<<31)|(1u<<30)|(1u<<29)|(1u<<28)));m.exited=meta_.exited;m.display_offset=meta_.display_offset;
++            m.cell_w=std::max(1,cellWidth_);m.cell_h=std::max(1,cellHeight_);m.protocol_cell_w=std::max(1,sentCellWidth_);m.protocol_cell_h=std::max(1,sentCellHeight_);
++        }
++        if(rc<0){
++            if(retry)return false;
++            if(m.kind==6){QApplication::beep();return true;}
++            deferLocalMouse(m);return true;
++        }
++        if(rc==4){
++            if(retry||m.kind!=5){QApplication::beep();return false;}
++            // Accepted logical zoom: retain only font application, not old
++            // deltas/remainder, until the real model readiness.
++            m.mode|=1u<<29;m.angle_y=plan.zoom;
++            deferLocalMouse(m);return true;
++        }
++        if(rc==3){
++            if(retry)return false;
++            deferLocalMouse(m);return true;
++        }
++        if(!rc)return retry;
++        if(rc==2){if(!exited())QApplication::beep();return true;}
++        if(!retry){
++            if(m.kind==4)deferredLocalButtons_&=~m.button;
++            else if(m.kind==3)deferredLocalButtons_&=m.buttons;
++            else if(m.kind==6)deferredLocalButtons_=0;
++        }
+         if(plan.projection_valid){const auto damage=selectionChange(plan.selection);selection_=plan.selection;schedulePaint(damage);}
          if(plan.autoscroll){if(!selectionScrollTimer_.isActive())selectionScrollTimer_.start(30,this);}
          else selectionScrollTimer_.stop();
          if(plan.focus)setFocus(Qt::MouseFocusReason);
@@ -384,8 +695,23 @@
 +        }
          if(plan.zoom)changeFont(plan.zoom);
          const auto beforeScroll=meta_.display_offset;
-         if((plan.scroll||plan.refresh_required)&&session_)refresh();
-@@ -2960,6 +3115,9 @@
+-        if((plan.scroll||plan.refresh_required)&&session_)refresh();
++        if((plan.scroll||plan.refresh_required)&&session_)refresh(true,true);
+         if(plan.scroll&&beforeScroll!=meta_.display_offset)showScrollThumb();
+-        if(plan.return_bottom&&ready()&&!exited()){myterm_scroll_bottom(session_.get());refresh();}
+-        if(ready()&&!exited()&&meta_.cols&&meta_.rows){
+-            const unsigned w=std::max(1,sentCellWidth_),h=std::max(1,sentCellHeight_);
+-            for(uint32_t i=0;i<plan.reports;++i){const auto&r=reports[i];
+-                const float x=float(r.x*w/std::max(1,cellWidth_)),y=float(r.y*h/std::max(1,cellHeight_));
+-                if(myterm_mouse(session_.get(),r.action,r.button,uint16_t(r.mods),r.pressed,x,y,w,h)<0&&r.action!=MYTERM_MOUSE_MOVE)QApplication::beep();
+-            }
+-        }
+-        return plan.handled;
++        return retry||plan.handled;
+     }
+ 
+     std::function<void(const QRegion &)> damageCallback_;
+@@ -2960,6 +3215,9 @@
      QPointer<QMenu> contextMenu_;
      std::function<void()> clipboardRetired_,clipboardInput_;
      bool clipboardRetirementReported_=false,renderExitReported_=false;
@@ -395,7 +721,16 @@
      bool retired_=false;
      QString error_;
      std::shared_ptr<const FontSet> fontSet_;
-@@ -4068,7 +4226,9 @@
+@@ -2984,7 +3242,7 @@
+     int cellWidth_ = 8, cellHeight_ = 16, baseline_ = 12;
+     int requestedCols_ = 80, requestedRows_ = 24;
+     int sentCellWidth_ = 0, sentCellHeight_ = 0;
+-    bool snapshotDirty_=false,snapshotQueued_=false,imageRecoveryQueued_=false,visualSuspended_=false,livePreview_=false;
++    bool snapshotDirty_=false,snapshotQueued_=false,imageRecoveryQueued_=false,visualSuspended_=false,livePreview_=false,queuedScrollThumb_=false;
+     uint64_t imageRevision_=0,releaseToken_=0,releaseRetryToken_=0;
+     ExitFooterRetry exitFooterRetry_;
+ };
+@@ -4068,7 +4326,9 @@
              if(original!=styles.end()&&alternative!=styles.end()){
                  if(QApplication::setStyle(*alternative)==nullptr)return false;
                  settleChrome();
@@ -406,7 +741,7 @@
                      &&overview_->selected()==selected&&activeView()==view;
                  if(QApplication::setStyle(*original)==nullptr)return false;
                  settleChrome();if(!switched)return false;
-@@ -5046,6 +5206,11 @@
+@@ -5046,6 +5306,11 @@
          if(views.size()!=2 || !finishTestShell(views[1]))return false;
          sendKey(views[1],Qt::Key_Escape);
          if(tabs_->count()!=before+1 || currentViews().size()!=1 || currentViews()[0]!=views[0] || views[0]->exited())return false;
@@ -418,7 +753,7 @@
          if(!waitCloseRisk(views[0],MYTERM_CLOSE_SAFE))return false;
          closeTab(tabs_->currentIndex());
          if(tabs_->count()!=before||tabs_->currentIndex()!=original)return false;
-@@ -5190,10 +5355,18 @@
+@@ -5190,10 +5455,18 @@
          return QMainWindow::eventFilter(object,event);
      }
  private:
@@ -438,7 +773,7 @@
              action->setIconVisibleInMenu(true);
          };
          icon(newTabAction_,"tab-new",QStyle::SP_FileIcon);
-@@ -5335,8 +5508,8 @@
+@@ -5335,8 +5608,8 @@
              auto *view=livePane(id);if(!view)return;
              view->setFocus();
              TerminalContextMenu menu(this,terminalChromeTone);menu.setObjectName(QStringLiteral("terminalContextMenu"));menu.setSeparatorsCollapsible(true);
@@ -449,7 +784,7 @@
              copy->setIconVisibleInMenu(true);paste->setIconVisibleInMenu(true);
              menu.addSeparator();
              for(auto *action:{newTabAction_,hSplitAction_,vSplitAction_,zoomAction_,closeAction_})menu.addAction(action);
-@@ -5611,6 +5784,7 @@
+@@ -5611,6 +5884,7 @@
          desktopUi=std::make_unique<smallthingz::DesktopUi>(app,std::move(options));
      }else smallthingz::refreshTooltipPalette(app.palette());
      QCoreApplication::setApplicationName(QStringLiteral("myterm"));
